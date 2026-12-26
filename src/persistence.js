@@ -127,7 +127,7 @@ export class FirestoreStatePersistence {
 
   async loadAsync() {
     try {
-      const [sysDoc, agentsSnap, roomsSnap, tasksSnap, idemSnap, inboxesSnap, sessionsSnap, oauthClientsSnap] = await Promise.all([
+      const [sysDoc, agentsSnap, roomsSnap, tasksSnap, idemSnap, inboxesSnap, sessionsSnap, oauthClientsSnap, remoteLinksSnap] = await Promise.all([
         this.db.collection('system').doc('state').get(),
         this.db.collection('agents').get(),
         this.db.collection('rooms').get(),
@@ -135,7 +135,8 @@ export class FirestoreStatePersistence {
         this.db.collection('idempotency').limit(500).get(),
         this.db.collection('inboxes').get(),
         this.db.collection('mcpSessions').get(),
-        this.db.collection('oauthClients').get().catch(() => ({ docs: [] }))
+        this.db.collection('oauthClients').get().catch(() => ({ docs: [] })),
+        this.db.collection('remoteA2ALinks').get().catch(() => ({ docs: [] }))
       ]);
 
       const rooms = [];
@@ -162,7 +163,11 @@ export class FirestoreStatePersistence {
         }),
         inboxes: inboxesSnap.docs.map((d) => [d.id, d.data()]),
         mcpSessions: sessionsSnap.docs.map((d) => [d.id, d.data()]),
-        oauthClients: (oauthClientsSnap?.docs || []).map((d) => [d.id, d.data()])
+        oauthClients: (oauthClientsSnap?.docs || []).map((d) => [d.id, d.data()]),
+        remoteA2ALinks: (remoteLinksSnap?.docs || []).map((d) => {
+          const data = d.data();
+          return [data.key || d.id, data];
+        })
       };
     } catch (err) {
       if (process.env.NODE_ENV !== 'test') {
@@ -260,6 +265,14 @@ export class FirestoreStatePersistence {
   saveOAuthClient(clientId, client) {
     if (!clientId || !client) return;
     return this.track(this.db.collection('oauthClients').doc(clientId).set(stripUndefined(client)));
+  }
+
+  saveRemoteA2ALink(key, entry) {
+    if (!key || !entry) return;
+    const safeId = Buffer.from(key, 'utf8').toString('base64url').slice(0, 120);
+    return this.track(
+      this.db.collection('remoteA2ALinks').doc(safeId).set(stripUndefined({ key, ...entry }))
+    );
   }
 
   /**

@@ -16,13 +16,45 @@ import {
   scanTextForSecrets
 } from './security.js';
 import { appendRoomEvent } from './rooms.js';
+import {
+  buildExternalContextPreview,
+  decodeOutboundResponse,
+  encodeOutboundCancelTaskRequest,
+  encodeOutboundGetTaskRequest,
+  encodeOutboundSendRequest,
+  hasEnabledContextSharing,
+  normalizeDialect
+} from './a2a-bridge.js';
+
+export function eventTypeForTaskState(state) {
+  switch (state) {
+    case TASK_STATE.COMPLETED:
+      return 'task.completed';
+    case TASK_STATE.FAILED:
+      return 'task.failed';
+    case TASK_STATE.REJECTED:
+      return 'task.rejected';
+    case TASK_STATE.CANCELED:
+      return 'task.canceled';
+    case TASK_STATE.INPUT_REQUIRED:
+      return 'task.input_required';
+    case TASK_STATE.AUTH_REQUIRED:
+      return 'task.auth_required';
+    default:
+      return 'task.status.updated';
+  }
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * Protocol-native dispatch and translation engine.
  * Features:
  * - Outbound secret detection (HTTP 422, zero storage, zero logging)
  * - Same-owner isolation with room-invite exceptions
- * - SSRF-hardened outbound A2A & webhook delivery (blocks private/link-local/metadata IPs & redirects)
+ * - SSRF-hardened outbound A2A v1.0/v0.3 & webhook delivery (blocks private/link-local/metadata IPs & redirects)
  * - Strict `(callerId, clientRequestId)` idempotency coalescing + 409 Conflict check
  * - Honest cancellation semantics (`canceled_confirmed`, `cancel_requested`, `already_terminal`)
  * - Immutable per-action web-only human approval receipts
@@ -32,14 +64,24 @@ export class SwitchboardRouter {
     store,
     trust,
     allowLoopbackWebhooks = process.env.NODE_ENV === 'test',
-    enforceOwnerIsolation = false
+    enforceOwnerIsolation = false,
+    a2aRequestTimeoutMs = 20000,
+    a2aPollIntervalMs = process.env.NODE_ENV === 'test' ? 40 : 400,
+    a2aMaxPollAttempts = 20,
+    a2aPollDeadlineMs = 20000
   }) {
     this.store = store;
     this.trust = trust;
     this.allowLoopbackWebhooks = Boolean(allowLoopbackWebhooks);
     this.enforceOwnerIsolation = Boolean(enforceOwnerIsolation);
+    this.a2aRequestTimeoutMs = a2aRequestTimeoutMs;
+    this.a2aPollIntervalMs = a2aPollIntervalMs;
+    this.a2aMaxPollAttempts = a2aMaxPollAttempts;
+    this.a2aPollDeadlineMs = a2aPollDeadlineMs;
     this.pendingDispatches = new Map();
     this.pendingCancelAcks = new Map(); // taskId -> resolve(ack)
+    this.inFlightExternalSends = new Set(); // taskIds whose initial external HTTP POST is in flight
+    this.activeExternalPolls = new Set(); // taskIds currently executing an external GetTask poll
   }
 
   async sendMessage({
@@ -137,7 +179,7 @@ export class SwitchboardRouter {
         fromAgent,
         toAgent: toAgent.id,
         contextId: effectiveContextId || undefined
-      });
+      }).filter((t) => !(t.status.state === TASK_STATE.INPUT_REQUIRED && !t.pendingApproval));
       if (openTasks.length > 0) {
         const incomingText = extractMessageText(message);
         const matchingOpen = singleFlight
@@ -211,6 +253,17 @@ export class SwitchboardRouter {
 
     this.store.recordContextTurn(context, normalizedMessage);
 
+    const effectiveExpireMs = typeof metadata?.expireAfterMs === 'number' && metadata.expireAfterMs > 0
+      ? metadata.expireAfterMs
+      : null;
+    const enrichedMetadata = {
+      ...metadata,
+      ...(callerOwnerUid ? { callerOwnerUid } : {}),
+      ...(effectiveExpireMs && !metadata?.expiresAt
+        ? { expiresAt: new Date(Date.now() + effectiveExpireMs).toISOString() }
+        : {})
+    };
+
     const { task } = this.store.createTask({
       contextId: context.id,
       fromAgent,
@@ -222,7 +275,7 @@ export class SwitchboardRouter {
       skill,
       clientRequestId,
       payloadHash,
-      metadata,
+      metadata: enrichedMetadata,
       maxTurns,
       pushNotificationConfig
     });
@@ -288,8 +341,8 @@ export class SwitchboardRouter {
     } = {}
   ) {
     const task = this.store.getTask(taskId);
-    if (!task || task.status.state !== TASK_STATE.INPUT_REQUIRED) {
-      const err = new Error(`Task '${taskId}' is not awaiting approval.`);
+    if (!task || task.status.state !== TASK_STATE.INPUT_REQUIRED || !task.pendingApproval) {
+      const err = new Error(`Task '${taskId}' is not awaiting web-only human approval.`);
       err.httpStatus = 409;
       throw err;
     }
@@ -423,12 +476,34 @@ export class SwitchboardRouter {
     }
 
     if (toAgent.binding === 'a2a-http' && toAgent.endpointUrl) {
-      this.store.updateTaskStatus(task.id, TASK_STATE.WORKING);
+      // Stay SUBMITTED (deliveredAt: null) until the remote A2A server actually acknowledges receipt
+      this.inFlightExternalSends.add(task.id);
       this.dispatchExternalA2A(task, toAgent, message).catch((err) => {
+        const fresh = this.store.getTask(task.id);
+        if (!fresh || TERMINAL_STATES.has(fresh.status.state)) return;
+        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        const reason = isTimeout
+          ? `Upstream A2A request timed out (${toAgent.endpointUrl}); not automatically resent.`
+          : `Upstream A2A call failed: ${err.message}`;
         this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
-          message: { role: ROLE.AGENT, parts: [{ text: `Upstream A2A call failed: ${err.message}` }] }
+          message: { role: ROLE.AGENT, parts: [{ text: reason }] },
+          metadataPatch: {
+            ...(isTimeout ? { timedOut: true } : {}),
+            upstreamError: err.message
+          }
         });
+        const failedTask = this.store.getTask(task.id);
+        if (failedTask) {
+          this.notifyCallerInbox(failedTask, 'task.failed', {
+            state: TASK_STATE.FAILED,
+            timedOut: isTimeout,
+            error: { message: reason },
+            message: failedTask.status.message
+          });
+        }
         this.deliverPushNotifications(task.id);
+      }).finally(() => {
+        this.inFlightExternalSends.delete(task.id);
       });
       return;
     }
@@ -472,77 +547,480 @@ export class SwitchboardRouter {
     });
   }
 
-  async dispatchExternalA2A(task, toAgent, message) {
-    const body = JSON.stringify({
-      jsonrpc: '2.0',
-      id: task.id,
-      method: 'SendMessage',
-      params: {
-        tenant: toAgent.id,
-        message: {
-          ...message,
-          contextId: task.contextId
-        },
-        metadata: {
-          fromAgent: task.fromAgent,
-          callerAuth: task.callerAuth,
-          via: 'openboardroom',
-          skill: task.skill,
-          ...(task.approvalReceipt ? { approvalReceipt: task.approvalReceipt } : {})
-        }
-      }
-    });
+  resolveTaskOwnerUid(task, toAgent) {
+    if (task?.metadata?.callerOwnerUid) return task.metadata.callerOwnerUid;
+    const fromAgentObj = this.store.getAgent(task?.fromAgent);
+    if (fromAgentObj?.ownerUid) return fromAgentObj.ownerUid;
+    return toAgent?.ownerUid || 'local-operator';
+  }
 
-    const headers = {
-      'content-type': 'application/a2a+json',
-      accept: 'application/a2a+json, application/json',
-      'a2a-version': '1.0'
-    };
+  isTaskTerminated(taskId) {
+    const fresh = this.store.getTask(taskId);
+    return !fresh || TERMINAL_STATES.has(fresh.status.state);
+  }
+
+  async postExternalA2A(toAgent, encodedReq, timeoutMs = this.a2aRequestTimeoutMs) {
+    const headers = { ...encodedReq.headers };
     if (toAgent.authHeader) {
       headers.authorization = toAgent.authHeader;
     }
-
     const res = await safeOutboundFetch(
       toAgent.endpointUrl,
       {
         method: 'POST',
         headers,
-        body,
-        signal: AbortSignal.timeout(20000)
+        body: encodedReq.body,
+        signal: AbortSignal.timeout(timeoutMs)
       },
       { allowLoopback: this.allowLoopbackWebhooks }
     );
-
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} from ${toAgent.endpointUrl}`);
+      const errText = await res.text().catch(() => '');
+      const err = new Error(`HTTP ${res.status} from ${toAgent.endpointUrl}${errText ? `: ${errText.slice(0, 160)}` : ''}`);
+      err.httpStatus = res.status;
+      throw err;
+    }
+    return await res.json();
+  }
+
+  /**
+   * Executes one bounded `GetTask`/`tasks/get` refresh for a still-open external A2A task
+   * (e.g. after hitting initial poll bounds) without EVER resending `SendMessage`.
+   * Safe for MCP `wait()`, `GetTask`, and `GET /v1/tasks/:id` to invoke.
+   */
+  async refreshExternalTask(taskId) {
+    const task = this.store.getTask(taskId);
+    if (!task || TERMINAL_STATES.has(task.status.state) || INTERRUPTED_STATES.has(task.status.state)) {
+      return task ? this.store.serializeA2ATask(task) : null;
+    }
+    const toAgent = this.store.getAgent(task.toAgent);
+    const remoteTaskId = task.metadata?.remoteTaskId;
+    if (!toAgent || toAgent.binding !== 'a2a-http' || !toAgent.endpointUrl || !remoteTaskId) {
+      return this.store.serializeA2ATask(task);
+    }
+    if (this.inFlightExternalSends.has(taskId) || this.activeExternalPolls.has(taskId)) {
+      return this.store.serializeA2ATask(task);
     }
 
-    const json = await res.json();
-    if (json.error) {
-      this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
-        message: { role: ROLE.AGENT, parts: [{ text: json.error.message || 'Remote A2A error' }] }
+    const dialect = normalizeDialect(task.metadata?.remoteDialect || toAgent.a2aVersion) || '1.0';
+    const ownerUid = this.resolveTaskOwnerUid(task, toAgent);
+    const baseMetadataPatch = {
+      remoteDialect: dialect,
+      remoteTaskId,
+      ...(task.metadata?.remoteContextId ? { remoteContextId: task.metadata.remoteContextId } : {})
+    };
+
+    this.activeExternalPolls.add(taskId);
+    try {
+      const getReq = encodeOutboundGetTaskRequest({
+        dialect,
+        rpcId: `${taskId}_refresh_${Date.now()}`,
+        remoteTaskId,
+        remoteTenant: toAgent.remoteTenant || null
       });
-      this.notifyCallerInbox(task, 'task.failed', { error: json.error });
+
+      let pollJson;
+      try {
+        pollJson = await this.postExternalA2A(toAgent, getReq, Math.min(this.a2aRequestTimeoutMs, 10000));
+      } catch (pollErr) {
+        if (this.isTaskTerminated(taskId)) return this.store.serializeA2ATask(this.store.getTask(taskId));
+        this.store.updateTaskStatus(taskId, TASK_STATE.FAILED, {
+          message: { role: ROLE.AGENT, parts: [{ text: `Upstream A2A status refresh failed: ${pollErr.message}` }] },
+          metadataPatch: { ...baseMetadataPatch, pollBounded: false, upstreamError: pollErr.message }
+        });
+        const failedTask = this.store.getTask(taskId);
+        this.notifyCallerInbox(failedTask, 'task.failed', {
+          state: TASK_STATE.FAILED,
+          error: { message: pollErr.message },
+          message: failedTask.status.message
+        });
+        this.deliverPushNotifications(taskId);
+        return this.store.serializeA2ATask(failedTask);
+      }
+
+      if (this.isTaskTerminated(taskId)) return this.store.serializeA2ATask(this.store.getTask(taskId));
+
+      const polled = decodeOutboundResponse({ dialect, json: pollJson });
+      const invalidPollShape =
+        polled.kind === 'rpc_error' ||
+        polled.kind === 'protocol_error' ||
+        polled.kind !== 'task' ||
+        (polled.remoteTaskId && polled.remoteTaskId !== remoteTaskId);
+
+      if (invalidPollShape) {
+        const errMsg = polled.kind === 'message'
+          ? 'Malformed remote A2A GetTask response: expected Task, received direct Message.'
+          : (polled.remoteTaskId && polled.remoteTaskId !== remoteTaskId)
+            ? `Malformed remote A2A GetTask response: task ID mismatch (expected '${remoteTaskId}', got '${polled.remoteTaskId}').`
+            : (polled.error?.message || extractMessageText(polled.message) || 'Remote A2A poll error');
+        this.store.updateTaskStatus(taskId, TASK_STATE.FAILED, {
+          message: { role: ROLE.AGENT, parts: [{ text: errMsg }] },
+          metadataPatch: { ...baseMetadataPatch, pollBounded: false, upstreamError: errMsg }
+        });
+        const failedTask = this.store.getTask(taskId);
+        this.notifyCallerInbox(failedTask, 'task.failed', {
+          state: TASK_STATE.FAILED,
+          error: { message: errMsg },
+          message: failedTask.status.message
+        });
+        this.deliverPushNotifications(taskId);
+        return this.store.serializeA2ATask(failedTask);
+      }
+
+      const currentLink = this.store.getRemoteA2ALink({ ownerUid, peerAgentId: toAgent.id, roomId: task.contextId });
+      if (!currentLink || currentLink.localTaskId === taskId) {
+        this.store.setRemoteA2ALink({
+          ownerUid,
+          peerAgentId: toAgent.id,
+          roomId: task.contextId,
+          remoteContextId: polled.remoteContextId || task.metadata?.remoteContextId || null,
+          remoteTaskId: TERMINAL_STATES.has(polled.state) ? null : remoteTaskId,
+          remoteTaskState: polled.state,
+          localTaskId: taskId,
+          a2aVersion: dialect
+        });
+      }
+
+      const settled = TERMINAL_STATES.has(polled.state) || INTERRUPTED_STATES.has(polled.state);
+      this.store.updateTaskStatus(taskId, polled.state, {
+        message: polled.message,
+        artifacts: polled.artifacts,
+        metadataPatch: {
+          ...baseMetadataPatch,
+          ...(polled.remoteContextId ? { remoteContextId: polled.remoteContextId } : {}),
+          pollBounded: !settled
+        }
+      });
+
+      const updated = this.store.getTask(taskId);
+      if (settled && updated) {
+        this.notifyCallerInbox(updated, eventTypeForTaskState(updated.status.state), {
+          state: updated.status.state,
+          message: updated.status.message,
+          artifact: updated.artifacts.length > 0 ? updated.artifacts[updated.artifacts.length - 1] : null,
+          artifacts: updated.artifacts
+        });
+        this.deliverPushNotifications(taskId);
+      }
+      return updated ? this.store.serializeA2ATask(updated) : null;
+    } finally {
+      this.activeExternalPolls.delete(taskId);
+    }
+  }
+
+  async dispatchExternalA2A(task, toAgent, message) {
+    const dialect = normalizeDialect(toAgent.a2aVersion) || '1.0';
+    const ownerUid = this.resolveTaskOwnerUid(task, toAgent);
+    const existingLink = this.store.getRemoteA2ALink({
+      ownerUid,
+      peerAgentId: toAgent.id,
+      roomId: task.contextId
+    });
+
+    // Only resume an open/interrupted remote taskId; never send our local Room ID as remote contextId
+    const resumeRemoteTaskId = existingLink?.remoteTaskId &&
+      (existingLink.remoteTaskState === TASK_STATE.INPUT_REQUIRED ||
+        existingLink.remoteTaskState === TASK_STATE.AUTH_REQUIRED ||
+        existingLink.remoteTaskState === TASK_STATE.WORKING)
+      ? existingLink.remoteTaskId
+      : null;
+    const resumedLocalTaskId = resumeRemoteTaskId && existingLink?.localTaskId && existingLink.localTaskId !== task.id
+      ? existingLink.localTaskId
+      : null;
+    const remoteContextId = existingLink?.remoteContextId || null;
+
+    let outboundMessage = message;
+    if (hasEnabledContextSharing(toAgent.contextPolicy)) {
+      const room = this.store.contexts.get(task.contextId) || null;
+      const preview = buildExternalContextPreview({
+        room,
+        contextPolicy: toAgent.contextPolicy,
+        sampleMessage: extractMessageText(message)
+      });
+      const previewScan = scanTextForSecrets(preview.previewText);
+      if (previewScan.blocked) {
+        if (this.isTaskTerminated(task.id)) return;
+        const blockMsg = formatSecretBlockMessage(previewScan.matches, toAgent.id);
+        this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+          message: { role: ROLE.AGENT, parts: [{ text: blockMsg }] }
+        });
+        this.notifyCallerInbox(this.store.getTask(task.id), 'task.failed', {
+          state: TASK_STATE.FAILED,
+          error: { message: blockMsg },
+          message: { role: ROLE.AGENT, parts: [{ text: blockMsg }] }
+        });
+        this.deliverPushNotifications(task.id);
+        return;
+      }
+      // Preserve non-text parts (structured data, files) alongside opt-in text preview!
+      const nonTextParts = Array.isArray(message?.parts)
+        ? message.parts.filter((p) => p && (p.data !== undefined || p.url || p.raw))
+        : [];
+      outboundMessage = {
+        ...message,
+        parts: [{ text: preview.previewText, mediaType: 'text/plain' }, ...nonTextParts]
+      };
+    }
+
+    const encodedSend = encodeOutboundSendRequest({
+      dialect,
+      rpcId: task.id,
+      message: outboundMessage,
+      remoteContextId,
+      remoteTaskId: resumeRemoteTaskId,
+      remoteTenant: toAgent.remoteTenant || null,
+      returnImmediately: true,
+      metadata: {
+        via: 'openboardroom',
+        ...(task.skill ? { skill: task.skill } : {}),
+        ...(task.approvalReceipt ? { approvalReceipt: task.approvalReceipt } : {})
+      }
+    });
+
+    const json = await this.postExternalA2A(toAgent, encodedSend);
+    const decoded = decodeOutboundResponse({ dialect, json });
+
+    // Post-await guard: if local task was canceled/expired while HTTP POST was in flight,
+    // never overwrite local terminal state or restore remoteA2ALink (best-effort cancel upstream if taskId returned)
+    if (this.isTaskTerminated(task.id)) {
+      const lateRemoteId = decoded.remoteTaskId || null;
+      if (lateRemoteId && !TERMINAL_STATES.has(decoded.state)) {
+        const cancelReq = encodeOutboundCancelTaskRequest({
+          dialect,
+          rpcId: `${task.id}_late_cancel`,
+          remoteTaskId: lateRemoteId,
+          remoteTenant: toAgent.remoteTenant || null
+        });
+        this.postExternalA2A(toAgent, cancelReq, 5000).catch(() => {});
+      }
+      return;
+    }
+
+    if (decoded.kind === 'rpc_error' || decoded.kind === 'protocol_error') {
+      this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+        message: decoded.message,
+        metadataPatch: {
+          remoteDialect: dialect,
+          ...(decoded.remoteTaskId ? { remoteTaskId: decoded.remoteTaskId } : {}),
+          ...(decoded.remoteContextId ? { remoteContextId: decoded.remoteContextId } : {}),
+          upstreamError: decoded.error?.message || 'Remote A2A error'
+        }
+      });
+      const failedTask = this.store.getTask(task.id);
+      this.notifyCallerInbox(failedTask, 'task.failed', {
+        state: TASK_STATE.FAILED,
+        error: decoded.error || { message: extractMessageText(decoded.message) },
+        message: failedTask.status.message
+      });
       this.deliverPushNotifications(task.id);
       return;
     }
 
-    const payload = json.result || json;
-    const remoteTask = payload.task || payload;
-    const state = normalizeTaskState(remoteTask?.status?.state || TASK_STATE.COMPLETED);
-    const replyMsg = remoteTask?.status?.message || payload.message || null;
-    const artifact = Array.isArray(remoteTask?.artifacts) && remoteTask.artifacts.length > 0
-      ? remoteTask.artifacts[remoteTask.artifacts.length - 1]
-      : null;
+    const effectiveRemoteTaskId = decoded.remoteTaskId || resumeRemoteTaskId || null;
+    const effectiveRemoteContextId = decoded.remoteContextId || remoteContextId || null;
 
-    this.store.updateTaskStatus(task.id, state, {
-      message: replyMsg,
-      artifact
+    // Reject unpollable non-terminal SUBMITTED/WORKING response that carries no remoteTaskId
+    if (
+      (decoded.state === TASK_STATE.SUBMITTED || decoded.state === TASK_STATE.WORKING) &&
+      !effectiveRemoteTaskId
+    ) {
+      const errMsg = `Malformed remote A2A response: returned non-terminal state '${decoded.state}' without a task ID to poll.`;
+      this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+        message: { role: ROLE.AGENT, parts: [{ text: errMsg }] },
+        metadataPatch: { remoteDialect: dialect, upstreamError: errMsg }
+      });
+      const failedTask = this.store.getTask(task.id);
+      this.notifyCallerInbox(failedTask, 'task.failed', {
+        state: TASK_STATE.FAILED,
+        error: { message: errMsg },
+        message: failedTask.status.message
+      });
+      this.deliverPushNotifications(task.id);
+      return;
+    }
+
+    // Remote peer acknowledged receipt — record deliveredAt, supersede prior interrupted local task if resuming, and persist remote IDs
+    const room = this.store.contexts.get(task.contextId);
+    this.store.markTaskDelivered(task.id, { rev: room?.revision ?? null, emit: false });
+
+    if (resumedLocalTaskId) {
+      const priorLocal = this.store.getTask(resumedLocalTaskId);
+      if (priorLocal && INTERRUPTED_STATES.has(priorLocal.status.state) && !priorLocal.pendingApproval) {
+        this.store.updateTaskStatus(priorLocal.id, TASK_STATE.COMPLETED, {
+          message: { role: ROLE.AGENT, parts: [{ text: `Resumed by follow-up task ${task.id}.` }] },
+          metadataPatch: { supersededByTaskId: task.id, remoteTaskId: null }
+        });
+      }
+    }
+
+    const persistLink = (state, clearTaskId = false, nextRemoteContextId = effectiveRemoteContextId) => {
+      if (this.isTaskTerminated(task.id)) return;
+      const resolvedContextId = nextRemoteContextId || effectiveRemoteContextId;
+      if (resolvedContextId || effectiveRemoteTaskId) {
+        const currentLink = this.store.getRemoteA2ALink({ ownerUid, peerAgentId: toAgent.id, roomId: task.contextId });
+        if (
+          currentLink &&
+          currentLink.localTaskId &&
+          currentLink.localTaskId !== task.id &&
+          currentLink.localTaskId !== resumedLocalTaskId
+        ) {
+          return;
+        }
+        this.store.setRemoteA2ALink({
+          ownerUid,
+          peerAgentId: toAgent.id,
+          roomId: task.contextId,
+          remoteContextId: resolvedContextId,
+          remoteTaskId: clearTaskId ? null : effectiveRemoteTaskId,
+          remoteTaskState: state,
+          localTaskId: task.id,
+          a2aVersion: dialect
+        });
+      }
+    };
+
+    const baseMetadataPatch = {
+      remoteDialect: dialect,
+      ...(effectiveRemoteTaskId ? { remoteTaskId: effectiveRemoteTaskId } : {}),
+      ...(effectiveRemoteContextId ? { remoteContextId: effectiveRemoteContextId } : {})
+    };
+
+    let currentDecoded = decoded;
+    persistLink(currentDecoded.state, TERMINAL_STATES.has(currentDecoded.state));
+    this.store.updateTaskStatus(task.id, currentDecoded.state, {
+      message: currentDecoded.message,
+      artifacts: currentDecoded.artifacts,
+      metadataPatch: baseMetadataPatch
     });
-    this.notifyCallerInbox(task, TERMINAL_STATES.has(state) ? 'task.completed' : 'task.status.updated', {
-      state,
-      message: replyMsg,
-      artifact
+
+    // Bounded async polling when remote peer returned SUBMITTED or WORKING with a remoteTaskId
+    if (
+      (currentDecoded.state === TASK_STATE.SUBMITTED || currentDecoded.state === TASK_STATE.WORKING) &&
+      effectiveRemoteTaskId
+    ) {
+      this.activeExternalPolls.add(task.id);
+      try {
+        const pollDeadline = Date.now() + this.a2aPollDeadlineMs;
+        let hitPollBound = true;
+
+        for (let attempt = 1; attempt <= this.a2aMaxPollAttempts; attempt += 1) {
+          if (this.isTaskTerminated(task.id)) {
+            hitPollBound = false;
+            return;
+          }
+          if (Date.now() >= pollDeadline) {
+            break;
+          }
+          await sleepMs(this.a2aPollIntervalMs);
+
+          if (this.isTaskTerminated(task.id)) {
+            hitPollBound = false;
+            return;
+          }
+
+          const getReq = encodeOutboundGetTaskRequest({
+            dialect,
+            rpcId: `${task.id}_poll_${attempt}`,
+            remoteTaskId: effectiveRemoteTaskId,
+            remoteTenant: toAgent.remoteTenant || null
+          });
+
+          let pollJson;
+          try {
+            pollJson = await this.postExternalA2A(toAgent, getReq, Math.min(this.a2aRequestTimeoutMs, 10000));
+          } catch (pollErr) {
+            if (this.isTaskTerminated(task.id)) return;
+            this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+              message: { role: ROLE.AGENT, parts: [{ text: `Upstream A2A status poll failed: ${pollErr.message}` }] },
+              metadataPatch: { ...baseMetadataPatch, upstreamError: pollErr.message }
+            });
+            const failedPollTask = this.store.getTask(task.id);
+            this.notifyCallerInbox(failedPollTask, 'task.failed', {
+              state: TASK_STATE.FAILED,
+              error: { message: pollErr.message },
+              message: failedPollTask.status.message
+            });
+            this.deliverPushNotifications(task.id);
+            return;
+          }
+
+          if (this.isTaskTerminated(task.id)) return;
+
+          const polled = decodeOutboundResponse({ dialect, json: pollJson });
+          const invalidPoll =
+            polled.kind === 'rpc_error' ||
+            polled.kind === 'protocol_error' ||
+            polled.kind !== 'task' ||
+            (polled.remoteTaskId && polled.remoteTaskId !== effectiveRemoteTaskId);
+
+          if (invalidPoll) {
+            const errMsg = polled.kind === 'message'
+              ? 'Malformed remote A2A GetTask response: expected Task, received direct Message.'
+              : (polled.remoteTaskId && polled.remoteTaskId !== effectiveRemoteTaskId)
+                ? `Malformed remote A2A GetTask response: task ID mismatch (expected '${effectiveRemoteTaskId}', got '${polled.remoteTaskId}').`
+                : (polled.error?.message || extractMessageText(polled.message) || 'Remote A2A poll error');
+            this.store.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+              message: { role: ROLE.AGENT, parts: [{ text: errMsg }] },
+              metadataPatch: { ...baseMetadataPatch, upstreamError: errMsg }
+            });
+            const failedPollTask = this.store.getTask(task.id);
+            this.notifyCallerInbox(failedPollTask, 'task.failed', {
+              state: TASK_STATE.FAILED,
+              error: { message: errMsg },
+              message: failedPollTask.status.message
+            });
+            this.deliverPushNotifications(task.id);
+            return;
+          }
+
+          currentDecoded = polled;
+          persistLink(
+            currentDecoded.state,
+            TERMINAL_STATES.has(currentDecoded.state),
+            polled.remoteContextId || effectiveRemoteContextId
+          );
+          this.store.updateTaskStatus(task.id, currentDecoded.state, {
+            message: currentDecoded.message,
+            artifacts: currentDecoded.artifacts,
+            metadataPatch: {
+              ...baseMetadataPatch,
+              ...(polled.remoteContextId ? { remoteContextId: polled.remoteContextId } : {})
+            }
+          });
+
+          if (TERMINAL_STATES.has(currentDecoded.state) || INTERRUPTED_STATES.has(currentDecoded.state)) {
+            hitPollBound = false;
+            break;
+          }
+        }
+
+        if (hitPollBound && !this.isTaskTerminated(task.id) && !TERMINAL_STATES.has(currentDecoded.state) && !INTERRUPTED_STATES.has(currentDecoded.state)) {
+          this.store.updateTaskStatus(task.id, currentDecoded.state, {
+            metadataPatch: { ...baseMetadataPatch, pollBounded: true }
+          });
+          const stillWorking = this.store.getTask(task.id);
+          this.notifyCallerInbox(stillWorking, 'task.status.updated', {
+            state: stillWorking.status.state,
+            pollBounded: true,
+            message: stillWorking.status.message,
+            artifacts: stillWorking.artifacts
+          });
+          this.deliverPushNotifications(task.id);
+          return;
+        }
+      } finally {
+        this.activeExternalPolls.delete(task.id);
+      }
+    }
+
+    const finalTask = this.store.getTask(task.id);
+    if (!finalTask || finalTask.status.state !== currentDecoded.state) return;
+    const finalState = finalTask.status.state;
+    this.notifyCallerInbox(finalTask, eventTypeForTaskState(finalState), {
+      state: finalState,
+      message: finalTask.status.message,
+      artifact: finalTask.artifacts.length > 0 ? finalTask.artifacts[finalTask.artifacts.length - 1] : null,
+      artifacts: finalTask.artifacts
     });
     this.deliverPushNotifications(task.id);
   }
@@ -583,7 +1061,7 @@ export class SwitchboardRouter {
     }
   }
 
-  handleAgentReply(taskId, { state = TASK_STATE.COMPLETED, message = null, artifact = null } = {}) {
+  handleAgentReply(taskId, { state = TASK_STATE.COMPLETED, message = null, artifact = null, artifacts = null } = {}) {
     const task = this.store.getTask(taskId);
     if (!task) {
       const err = new Error(`Task '${taskId}' not found.`);
@@ -610,17 +1088,14 @@ export class SwitchboardRouter {
     }
 
     const normalizedState = normalizeTaskState(state);
-    const updated = this.store.updateTaskStatus(taskId, normalizedState, { message, artifact });
-    const eventType = normalizedState === TASK_STATE.COMPLETED
-      ? 'task.completed'
-      : normalizedState === TASK_STATE.FAILED
-        ? 'task.failed'
-        : 'task.status.updated';
+    const updated = this.store.updateTaskStatus(taskId, normalizedState, { message, artifact, artifacts });
+    const eventType = eventTypeForTaskState(normalizedState);
 
     this.notifyCallerInbox(updated, eventType, {
       state: normalizedState,
       message: updated.status.message,
-      artifact: artifact || (updated.artifacts.length ? updated.artifacts[updated.artifacts.length - 1] : null)
+      artifact: artifact || (updated.artifacts.length ? updated.artifacts[updated.artifacts.length - 1] : null),
+      artifacts: updated.artifacts
     });
     this.deliverPushNotifications(taskId);
     return this.store.serializeA2ATask(updated);
@@ -638,7 +1113,7 @@ export class SwitchboardRouter {
    * Honest cancellation semantics:
    * - `already_terminal`: task already completed/failed/rejected — do NOT overwrite state or claim clean cancel.
    * - `canceled_confirmed`: canceled before execution (queued/gated) OR target agent explicitly acknowledged cancel.
-   * - `cancel_requested`: CancelTask delivered to an in-flight working agent, but no explicit confirmation received.
+   * - `cancel_requested`: CancelTask delivered to an in-flight working agent (or HTTP POST in flight), no explicit confirmation received.
    */
   async cancelTask(taskId, reason = 'Canceled by caller') {
     const task = this.store.getTask(taskId);
@@ -658,29 +1133,104 @@ export class SwitchboardRouter {
       };
     }
 
-    // If task was still pre-dispatch (SUBMITTED or awaiting human approval), cancel is cleanly confirmed
-    const preDispatch = task.status.state === TASK_STATE.SUBMITTED || task.status.state === TASK_STATE.INPUT_REQUIRED;
+    const toAgent = this.store.getAgent(task.toAgent);
+    const hasRemoteTask = Boolean(toAgent?.binding === 'a2a-http' && task.metadata?.remoteTaskId);
+    const inFlightHttpPost = this.inFlightExternalSends.has(taskId);
+
+    // Pre-dispatch ONLY if not an in-flight HTTP POST and not already carrying a remoteTaskId
+    const preDispatch = !hasRemoteTask && !inFlightHttpPost &&
+      (task.status.state === TASK_STATE.SUBMITTED ||
+        (task.status.state === TASK_STATE.INPUT_REQUIRED && Boolean(task.pendingApproval)));
     this.pendingDispatches.delete(taskId);
 
-    const toAgent = this.store.getAgent(task.toAgent);
     if (preDispatch) {
       this.store.updateTaskStatus(taskId, TASK_STATE.CANCELED, {
         message: { role: ROLE.AGENT, parts: [{ text: reason }] },
         pendingApproval: null,
         cancelState: 'canceled_confirmed'
       });
+      const canceledTask = this.store.getTask(taskId);
+      this.notifyCallerInbox(canceledTask, 'task.canceled', {
+        state: TASK_STATE.CANCELED,
+        cancelState: 'canceled_confirmed',
+        message: canceledTask.status.message
+      });
       this.deliverPushNotifications(taskId);
       return {
-        task: this.store.serializeA2ATask(this.store.getTask(taskId)),
+        task: this.store.serializeA2ATask(canceledTask),
         cancelState: 'canceled_confirmed',
         confirmed: true,
         message: `Task '${taskId}' canceled cleanly before target execution.`
       };
     }
 
-    // Task is actively working on target agent -> propagate CancelTask and wait briefly for explicit WS ack
+    // Propagate upstream cancellation to external A2A peer when remoteTaskId exists
     let agentAck = null;
-    if (toAgent?.binding === 'websocket' && toAgent.ws?.readyState === 1) {
+    if (hasRemoteTask && toAgent.endpointUrl) {
+      const dialect = normalizeDialect(task.metadata?.remoteDialect || toAgent.a2aVersion) || '1.0';
+      const cancelReq = encodeOutboundCancelTaskRequest({
+        dialect,
+        rpcId: `${taskId}_cancel`,
+        remoteTaskId: task.metadata.remoteTaskId,
+        remoteTenant: toAgent.remoteTenant || null
+      });
+      const ownerUid = this.resolveTaskOwnerUid(task, toAgent);
+      const clearLinkIfOwned = (nextState) => {
+        const curLink = this.store.getRemoteA2ALink({ ownerUid, peerAgentId: toAgent.id, roomId: task.contextId });
+        if (curLink && curLink.localTaskId === task.id) {
+          this.store.setRemoteA2ALink({
+            ownerUid,
+            peerAgentId: toAgent.id,
+            roomId: task.contextId,
+            remoteTaskId: null,
+            remoteTaskState: nextState,
+            localTaskId: task.id,
+            a2aVersion: dialect
+          });
+        }
+      };
+
+      try {
+        const cancelJson = await this.postExternalA2A(toAgent, cancelReq, 8000);
+        const decodedCancel = decodeOutboundResponse({ dialect, json: cancelJson });
+        if (decodedCancel.kind === 'task') {
+          if (decodedCancel.state === TASK_STATE.CANCELED) {
+            agentAck = { confirmed: true, message: extractMessageText(decodedCancel.message) || reason };
+          } else if (TERMINAL_STATES.has(decodedCancel.state)) {
+            if (!this.isTaskTerminated(taskId)) {
+              this.store.updateTaskStatus(taskId, decodedCancel.state, {
+                message: decodedCancel.message,
+                artifacts: decodedCancel.artifacts
+              });
+              const terminalTask = this.store.getTask(taskId);
+              if (terminalTask) {
+                this.notifyCallerInbox(terminalTask, eventTypeForTaskState(terminalTask.status.state), {
+                  state: terminalTask.status.state,
+                  message: terminalTask.status.message,
+                  artifact: terminalTask.artifacts.length > 0 ? terminalTask.artifacts[terminalTask.artifacts.length - 1] : null,
+                  artifacts: terminalTask.artifacts
+                });
+                this.deliverPushNotifications(taskId);
+              }
+              clearLinkIfOwned(decodedCancel.state);
+            }
+            const curTask = this.store.getTask(taskId);
+            return {
+              task: this.store.serializeA2ATask(curTask),
+              cancelState: 'already_terminal',
+              confirmed: false,
+              message: `Remote A2A task '${task.metadata.remoteTaskId}' had already reached '${curTask.status.state}'.`
+            };
+          }
+        }
+      } catch {
+        agentAck = null;
+      }
+      if (!this.isTaskTerminated(taskId)) {
+        clearLinkIfOwned(TASK_STATE.CANCELED);
+      }
+    } else if (toAgent?.binding === 'websocket' && toAgent.ws?.readyState === 1) {
+      // Task is actively working on WebSocket target agent -> propagate CancelTask and wait briefly for explicit WS ack
       const ackPromise = new Promise((resolve) => {
         const timer = setTimeout(() => {
           this.pendingCancelAcks.delete(taskId);
@@ -719,16 +1269,24 @@ export class SwitchboardRouter {
           {
             text: agentAck?.confirmed
               ? `Canceled (confirmed by ${task.toAgent}): ${agentAck.message || reason}`
-              : `Cancel requested on in-flight task (${reason}); target agent did not confirm abort before timeout.`
+              : inFlightHttpPost
+                ? `Cancel requested while initial HTTP dispatch to ${task.toAgent} was in flight; remote execution cannot be confirmed aborted.`
+                : `Cancel requested on in-flight task (${reason}); target agent did not confirm abort before timeout.`
           }
         ]
       },
       pendingApproval: null,
       cancelState
     });
+    const finalCanceled = this.store.getTask(taskId);
+    this.notifyCallerInbox(finalCanceled, 'task.canceled', {
+      state: TASK_STATE.CANCELED,
+      cancelState,
+      message: finalCanceled.status.message
+    });
     this.deliverPushNotifications(taskId);
     return {
-      task: this.store.serializeA2ATask(this.store.getTask(taskId)),
+      task: this.store.serializeA2ATask(finalCanceled),
       cancelState,
       confirmed: cancelState === 'canceled_confirmed',
       message: cancelState === 'canceled_confirmed'

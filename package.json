@@ -33,5 +33,8 @@
     "self-hosted",
     "human-in-the-loop",
     "openboardroom"
-  ]
+  ],
+  "devDependencies": {
+    "@a2a-js/sdk": "1.3.0"
+  }
 }
