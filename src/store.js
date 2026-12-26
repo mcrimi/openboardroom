@@ -8,7 +8,7 @@ import {
   serializeRoomForUi
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '2.0.0';
+export const CURRENT_MCP_SERVER_VERSION = '2.0.1';
 
 export const TASK_STATE = {
   UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
@@ -352,7 +352,7 @@ export class SwitchboardStore extends EventEmitter {
         organization: provider,
         url: input.providerUrl || origin
       },
-      version: input.version || '2.0.0',
+      version: input.version || '2.0.1',
       capabilities: {
         streaming: binding === 'websocket' || binding === 'a2a-http',
         pushNotifications: true,

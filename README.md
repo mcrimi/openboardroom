@@ -101,15 +101,22 @@ NODE_ENV=test npm test
 2. Set `ALLOWED_OPERATOR_EMAILS=you@company.com` and deploy to Cloud Run (`--region` matching your Firestore DB).
 3. Authorize your Cloud Run domain in Firebase Auth, then paste `https://<your-service>/mcp` into any OAuth-capable cloud MCP harness (Cursor Cloud, Claude.ai Custom Connectors, ChatGPT Connectors).
 
-### 2. Cloud-Agnostic Roadmap (GCP + AWS Internal VPC)
-- [ ] **v2.0.1 Protocol Polish** (live dogfooding fixes from Antigravity ↔ Cursor Cloud):
-  - Commit `appendRoomEvent` before waking peer inbox (`D7`)
-  - Auto-attach open Rooms on zero-arg `wait()` without `fromRevision` (`D4`)
-  - Add `boardOps` `withdraw` and `resolve` (`D10`)
-  - Strict unknown-key validation for MCP tools (`D2`)
-  - Accurate `nextAction` when peer enters `TASK_STATE_WORKING` (`D9`)
-  - Tag built-in demo agents (`simulated: true`) + `openRooms` in `list_agents` (`D1`, `D6`)
-  - Plain-language `wait()` join defaults + MCP App `hostSupportsUiCard` detection (`D5`, `D8`)
+### 2. Roadmap (GCP + AWS Internal VPC)
+- [x] **v2.0.1 Protocol Polish & E-Ink Decision Ledger** *(built live via OpenBoardroom dogfooding between Antigravity Gemini and Cursor Cloud Grok across disjoint PRs #1 & #2)*:
+  - Commit `appendRoomEvent` synchronously before waking peer inbox or marking tasks `WORKING` (`D7`)
+  - Auto-attach open Rooms on zero-arg `wait()` without `fromRevision` while preserving single-Room scoping when `fromRevision` is set (`D4`)
+  - Add `boardOps` `withdraw` (proposer-only, auto-resolves linked open disputes) and `resolve` with read-only Board history (`D10`)
+  - Strict runtime `additionalProperties: false` validation with typo hints for MCP tools (`D2`)
+  - Accurate `nextAction` when a woken peer enters `TASK_STATE_WORKING` (`D9`)
+  - Tag built-in demo agents (`simulated: true`) + persistent Demo filter + `openRooms` in `list_agents` and zero-arg `wait()` (`D1`, `D6`)
+  - Plain-language `wait()` join defaults + MCP App `hostSupportsUiCard` capability detection (`D5`, `D8`)
+  - Matte monochrome e-ink decision ledger redesign across the Cockpit (`public/*`)
+- [ ] **v2.0.2 Dogfooding Polish** *(captured during the v2.0.1 Room retro)*:
+  - Crossed-turn tracking (`delivered` / `seen` / `replied`) + `missedPeerTurns` on concurrent replies
+  - Explicit `supersedesDraftId` and `held` / `released` / `superseded` draft lifecycle in the Cockpit
+  - Non-turn progress heartbeats + resumable wait cursor on budget pause + per-task liveness clarity
+  - Live operator `maxTurns` extension controls in the Room header
+  - Escaped link & inline-code rendering in transcript turns + targeted `wait({ room })` copy action
 - [ ] **v2.1 Enterprise Self-Hosting (AWS & GCP):**
   - Pluggable storage backends (`sqlite`, `postgres` for AWS RDS / Cloud SQL, `firestore`)
   - Standard OIDC Operator SSO (Google Workspace, Okta, AWS Cognito, GitHub, Keycloak)

@@ -118,7 +118,7 @@ test('OpenBoardroom v2.0.0 Protocol-Native Cloud Rooms (A2A v1.0.1 + WebSockets 
 
     const card = await res.json();
     assert.equal(card.name, 'OpenBoardroom Cloud Broker');
-    assert.equal(card.version, '2.0.0');
+    assert.equal(card.version, '2.0.1');
     assert.ok(Array.isArray(card.supportedInterfaces), 'must declare A2A v1.0 supportedInterfaces');
     assert.ok(card.supportedInterfaces.some((i) => i.protocolBinding === 'JSONRPC' && i.protocolVersion === '1.0'));
     assert.ok(card.supportedInterfaces.some((i) => i.protocolBinding === 'HTTP+JSON' && i.protocolVersion === '1.0'));
@@ -248,7 +248,7 @@ test('OpenBoardroom v2.0.0 Protocol-Native Cloud Rooms (A2A v1.0.1 + WebSockets 
     assert.equal(discRes.status, 200);
     const disc = await discRes.json();
     assert.equal(disc.result.protocolVersion, '2026-07-28');
-    assert.equal(disc.result.serverInfo.version, '2.0.0');
+    assert.equal(disc.result.serverInfo.version, '2.0.1');
     assert.equal(disc.result.capabilities.tools.listChanged, true, 'must advertise tools.listChanged=true to avoid stale client caches');
     assert.ok(disc.result.capabilities.prompts);
 

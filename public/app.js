@@ -13,7 +13,7 @@ const state = {
   settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false },
   endpoints: { mcp: '', a2a: '', a2aCard: '', a2aWs: '' },
   persistenceKind: 'memory',
-  currentServerVersion: '2.0.0',
+  currentServerVersion: '2.0.1',
   authRequired: false,
   firebaseAuth: null,
   firebaseProvider: null,
