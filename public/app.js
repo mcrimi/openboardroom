@@ -743,6 +743,8 @@ function renderProgress(room) {
     for (const [id, progress] of Object.entries(room.agentProgress || {})) {
       const last = (room.events || []).findLast((ev) => ev.authorId === id && ev.type === 'room.turn');
       if (last && Date.parse(last.createdAt) >= Date.parse(progress.updatedAt)) continue;
+      const latest = tasks.findLast((task) => task.toAgent === id);
+      if (latest && Date.parse(latest.pickedUpAt || latest.queuedAt) > Date.parse(progress.updatedAt)) continue;
       notes.push(`<div><strong>${escapeHtml(id)}</strong> · ${escapeHtml(progress.text)} · ${relativeTime(progress.updatedAt)}</div>`);
     }
     for (const task of tasks) {

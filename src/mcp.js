@@ -1461,10 +1461,16 @@ function peerLiveness(store, agentId, contextId, taskId) {
   const task = !detail.handoffPhase && taskId ? store.getTask(taskId) : null;
   const pickedUpAt = detail.pickedUpAt ?? task?.deliveredAt ?? null;
   const working = peerStatus === 'working';
+  // A Room heartbeat can outlive the peer's previous turn. Never attach it
+  // to a newer pickup or report progress the store could not attribute.
+  const progressBaseline = pickedUpAt || detail.queuedAt || task?.createdAt;
+  const currentProgress = peerProgress
+    && (!progressBaseline || Date.parse(peerProgress.updatedAt) >= Date.parse(progressBaseline))
+    && (!working || !detail.handoffPhase || Boolean(detail.lastProgressAt));
   let phase = detail.handoffPhase;
   let silenceSeconds = detail.silenceSeconds ?? null;
   if (!phase) {
-    if (working && peerProgress) phase = 'progress';
+    if (working && currentProgress) phase = 'progress';
     else if (working && pickedUpAt) phase = 'picked_up';
     else if (working || taskState === TASK_STATE.SUBMITTED) phase = 'queued';
     else if (taskState === TASK_STATE.COMPLETED) phase = 'replied';
@@ -1484,7 +1490,7 @@ function peerLiveness(store, agentId, contextId, taskId) {
     silenceSeconds,
     gentleNudge: detail.gentleNudge ?? (working && phase !== 'queued' && silenceSeconds >= 90),
     staleWorking: detail.staleWorking ?? (working && silenceSeconds >= 300),
-    ...(peerProgress ? { peerProgress } : {})
+    ...(currentProgress ? { peerProgress } : {})
   };
 }
 

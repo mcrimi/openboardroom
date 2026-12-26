@@ -151,6 +151,7 @@ test('Studio separates queued, picked up, progress and replied; check-ins never 
   store.updateTaskStatus(task.id, TASK_STATE.WORKING);
   const old = new Date(Date.now() - 91000).toISOString();
   task.createdAt = task.updatedAt = task.status.timestamp = task.deliveredAt = old;
+  room.agentProgress = { b: { text: 'Prior turn', updatedAt: new Date(Date.now() - 120000).toISOString() } };
   const picked = snapshot();
   assert.equal(picked.tasks[0].handoffPhase, 'picked_up');
   assert.equal(picked.tasks[0].gentleNudge, true);
@@ -158,6 +159,7 @@ test('Studio separates queued, picked up, progress and replied; check-ins never 
   assert.match(picked.liveness.text, /no progress/);
   ui.renderProgress(picked);
   assert.match(ui.$('roomProgress').innerHTML, /90 seconds.*Copy check-in/);
+  assert.doesNotMatch(ui.$('roomProgress').innerHTML, /Prior turn/);
   ui.renderProgress({ ...picked, tasks: [{ ...picked.tasks[0], metadata: { expectReply: false } }] });
   assert.equal(ui.$('roomProgress').innerHTML, '');
   assert.equal(ui.requests.length, 0);
@@ -455,12 +457,14 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     task.createdAt = task.updatedAt = task.deliveredAt = task.seenAt = task.status.timestamp = old;
     if (task.pickedUpAt) task.pickedUpAt = old;
     if (task.lastActivityAt) task.lastActivityAt = old;
+    context.agentProgress = { 'm1-bob': { text: 'Earlier task', updatedAt: new Date(Date.now() - 200000).toISOString() } };
     for (const [args, expected] of [[{}, 'no_new_events'], [{ waitMs: 100 }, 'waiting'], [{ waitMs: 100, maxWaitSlices: 1 }, 'wait_budget_reached']]) {
       const result = await wait(args);
       assert.equal(result.status, expected);
       assert.equal(result.handoffPhase, 'picked_up');
       assert.equal(result.pickedUpAt, old);
       assert.equal(result.lastProgressAt, null);
+      assert.equal(result.peerProgress, undefined);
       assert.ok(result.silenceSeconds >= 90);
       assert.equal(result.gentleNudge, true);
       assert.equal(result.staleWorking, false);
