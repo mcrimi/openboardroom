@@ -654,6 +654,7 @@ html, body {
     else if (budgetReached) pillEl.textContent = 'Wait budget reached';
     else if (state.status === 'reply_sent') pillEl.textContent = 'Reply sent';
     else if (state.status === 'message_received') pillEl.textContent = 'Message received';
+    else if (phase === 'continued') pillEl.textContent = 'Continued in another turn';
     else if (completed) pillEl.textContent = 'Reply received';
     else if (awaitingPeer) pillEl.textContent = 'Awaiting peer join';
     else if (quiet) pillEl.textContent = state.staleWorking ? 'Peer may be stalled' : 'Peer quiet';

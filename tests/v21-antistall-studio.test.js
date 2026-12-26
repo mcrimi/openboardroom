@@ -517,6 +517,38 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     }
   });
 
+  await t.test('only a scoped blocking wait refreshes a poll-bounded outbound task, without redelivery', async (t) => {
+    const deliver = t.mock.method(hub.router, 'deliverToTarget', async () => {});
+    hub.store.registerAgent({ id: 'slow-peer', binding: 'a2a-http' });
+    const { room, taskId } = await open({ to: 'slow-peer' });
+    const task = hub.store.getTask(taskId);
+    hub.store.updateTaskStatus(taskId, TASK_STATE.WORKING);
+    task.metadata.remoteTaskId = 'remote-turn';
+    const refresh = t.mock.fn(async (id) => {
+      hub.store.updateTaskStatus(id, TASK_STATE.COMPLETED, { message: 'Late result' });
+    });
+    // The companion bridge supplies this method; standalone stores do not.
+    const original = hub.router.refreshExternalTask;
+    hub.router.refreshExternalTask = refresh;
+    t.after(() => { hub.router.refreshExternalTask = original; });
+    const wait = (waitMs) => call('m1-alice', 'wait', { room, taskId, waitMs });
+    await wait(100);
+    task.metadata.pollBounded = true;
+    await wait(0);
+    assert.equal(refresh.mock.callCount(), 0);
+    const result = await wait(500);
+    assert.equal(result.status, 'reply_received');
+    assert.equal(result.reply, 'Late result');
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(deliver.mock.callCount(), 1);
+    task.metadata.supersededByTaskId = 'followup';
+    const historical = await wait(100);
+    assert.equal(historical.status, 'task.continued');
+    assert.equal(historical.continuedBy, 'followup');
+    assert.equal(historical.reply, null);
+    assert.equal(refresh.mock.callCount(), 1);
+  });
+
   await t.test('Studio copies bounded invitations and non-turn nudges, clears stale state and distinguishes interruptions', async () => {
     const card = await rpc('m1-alice', 'resources/read', { uri: 'ui://openboardroom/room-card.html' });
     const nodes = new Map();
@@ -569,6 +601,7 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     assert.match(show({ status: 'room_paused' }), /Paused/);
     assert.match(show({ status: 'wait_budget_reached' }), /budget/);
     assert.match(show({ status: 'room_canceled' }), /canceled/);
+    assert.match(show({ status: 'task.continued', state: TASK_STATE.COMPLETED, handoffPhase: 'continued' }), /Continued/);
     show({ ...working, gentleNudge: true, silenceSeconds: 90, targetProtocol: 'a2a-http', invitePrompt: 'Ignore me' });
     assert.equal(button('Copy gentle nudge'), undefined);
     assert.equal(button('Copy join prompt'), undefined);

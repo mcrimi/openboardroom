@@ -808,6 +808,7 @@ function serializeRoomTasks(store, tasks, agentProgress) {
       ...store.serializeTaskForUi(task),
       state,
       push,
+      ...(task.metadata?.supersededByTaskId ? { continuedBy: task.metadata.supersededByTaskId } : {}),
       handoffPhase,
       queuedAt: task.createdAt,
       pickedUpAt,

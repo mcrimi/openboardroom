@@ -1424,10 +1424,13 @@ const TASK_OUTCOMES = {
 function taskResult(task) {
   const { state, message } = task.status;
   const artifacts = task.artifacts || [];
-  const completed = state === TASK_STATE.COMPLETED;
+  const continuedBy = task.metadata?.supersededByTaskId;
+  const completed = state === TASK_STATE.COMPLETED && !continuedBy;
   const pendingApproval = state === TASK_STATE.INPUT_REQUIRED && task.metadata?.pendingApproval;
   return {
     state,
+    ...(continuedBy ? { continuedBy, handoffPhase: 'continued' } : {}),
+    ...(task.metadata?.pollBounded ? { pollBounded: true } : {}),
     expectReply: task.metadata?.expectReply !== false && message?.metadata?.expectReply !== false,
     reply: completed ? extractMessageText(artifacts.at(-1)) || extractMessageText(message) : null,
     ...(artifacts.length ? { artifacts } : {}),
@@ -1444,6 +1447,7 @@ function roomStop(room) {
 }
 
 function taskGuidance(result, room, roomUrl) {
+  if (result.continuedBy) return `This turn continued as task ${sanitizeLabel(result.continuedBy)}. Check that task for the result; do not resend.`;
   if (result.pendingApproval) return `Handoff paused awaiting web-only human approval at ${roomUrl}. Stop until the operator decides.`;
   if (result.state === TASK_STATE.INPUT_REQUIRED) return 'Stop and show the input request to the operator.';
   if (result.state === TASK_STATE.AUTH_REQUIRED) return 'Stop and ask the operator to authenticate in the target service.';
@@ -1678,7 +1682,7 @@ function formatWaitOutcome({
     return {
       ...base,
       ...result,
-      status: TASK_OUTCOMES[result.state] || 'task_update',
+      status: result.continuedBy ? 'task.continued' : TASK_OUTCOMES[result.state] || 'task_update',
       agentId,
       room: rawTask.contextId,
       taskId: rawTask.id,
@@ -2440,7 +2444,7 @@ async function executeMcpTool({
       }
 
       const structured = {
-        status: awaitingPeerJoin ? 'awaiting_peer_join' : TASK_OUTCOMES[state],
+        status: awaitingPeerJoin ? 'awaiting_peer_join' : result.continuedBy ? 'task.continued' : TASK_OUTCOMES[state],
         room: room.id,
         taskId: task.id,
         revision: room.revision,
@@ -2609,13 +2613,29 @@ async function executeMcpTool({
 
       const scopedRoomId = rehydration?.room || explicitRoomId || null;
 
-      const outcome = await store.waitForInboxEvent(callerAgentId, {
+      const inbox = store.waitForInboxEvent(callerAgentId, {
         cursor: args.cursor ?? null,
         contextId: scopedRoomId,
         taskId: args.taskId || null,
         timeoutMs: waitMs,
         signal
       });
+      // Subscribe first so a fast GetTask response wakes this wait. Never block
+      // an instant check or extend the requested wait budget with a network call.
+      if (waitMs > 0 && args.taskId && router.refreshExternalTask && !signal?.aborted) {
+        const task = store.getTask(args.taskId);
+        const room = task && store.contexts.get(task.contextId);
+        if (task?.fromAgent === callerAgentId && task.targetProtocol === 'a2a-http'
+            && task.metadata?.remoteTaskId && task.metadata.pollBounded
+            && (task.status.state === TASK_STATE.WORKING || task.status.state === TASK_STATE.SUBMITTED)
+            && (!scopedRoomId || task.contextId === scopedRoomId) && !roomStop(room)
+            && canCallerAccessRoom(room, callerAgentId, callerOwnerUid)) {
+          // The router publishes upstream errors as task.failed. An unexpected
+          // internal error must not discard the local inbox or trigger a resend.
+          router.refreshExternalTask(task.id).catch(() => console.warn('External task refresh unavailable'));
+        }
+      }
+      const outcome = await inbox;
 
       const openRooms = isZeroArgDiscovery
         ? store.listOpenRooms({

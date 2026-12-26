@@ -731,9 +731,9 @@ function renderProgress(room) {
   const tasks = room.tasks || [];
   $('taskDetails').hidden = !tasks.length;
   $('taskList').innerHTML = tasks.map((task) => {
-    const status = (task.handoffPhase || task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
+    const status = task.continuedBy ? 'continued' : (task.handoffPhase || task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
     const delivery = task.deliveredRev == null ? '' : ` · ${task.push ? 'acknowledged' : 'picked up'} at rev ${escapeHtml(task.deliveredRev)}`;
-    const outcome = task.continuedBy ? ' · continued' : task.expired ? ' · expired' : task.pollBounded ? ' · polling stopped' : '';
+    const outcome = task.expired ? ' · expired' : task.pollBounded ? ' · polling stopped' : '';
     const artifacts = task.artifacts?.length ? ` · ${task.artifacts.length} artifact${task.artifacts.length === 1 ? '' : 's'}` : '';
     return `<p>${escapeHtml(task.fromAgent)} → ${escapeHtml(task.toAgent)} · ${escapeHtml(status)}
       <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}${outcome}${artifacts}</span></p>`;
