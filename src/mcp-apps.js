@@ -586,6 +586,32 @@ html, body {
     reportSize();
   }
 
+  function mergeRoomState(prev, next) {
+    if (!next || typeof next !== 'object') return prev;
+    if (!prev || !(prev.room || prev.contextId)) return next;
+    if (next.room && prev.room && next.room !== prev.room) return next;
+    const merged = { ...prev, ...next };
+    const isWaitSnapshot = next.status === 'no_new_events'
+      || next.status === 'waiting'
+      || next.status === 'wait_budget_reached'
+      || next.status === 'message_received'
+      || next.status === 'reply_received'
+      || next.status === 'room_closed'
+      || next.status === 'room_canceled'
+      || next.status === 'conversation_ended';
+    if (isWaitSnapshot) {
+      if (next.taskState) merged.state = next.taskState;
+      else if (!next.state) delete merged.state;
+      if (next.peerStatus) delete merged.peerPresence;
+      if (!next.peerProgress) delete merged.peerProgress;
+      if (next.staleWorking === undefined) delete merged.staleWorking;
+      if (!next.pendingApproval && next.state !== 'TASK_STATE_INPUT_REQUIRED') delete merged.pendingApproval;
+    } else if (next.state && !next.taskState) {
+      merged.taskState = next.state;
+    }
+    return merged;
+  }
+
   function renderRoom() {
     document.getElementById('launcher-view').hidden = true;
     document.getElementById('room-view').hidden = false;
@@ -595,12 +621,17 @@ html, body {
     const goal = state.brief?.goal || state.goal || state.reply?.slice(0, 120) || 'Active collaboration room';
     const roomUrl = state.roomUrl || (CONTROL_PLANE_URL ? CONTROL_PLANE_URL + '/#room/' + encodeURIComponent(roomId) : '');
     const peerName = state.toAgent || state.fromAgent || 'peer';
+    const effectiveTaskState = state.taskState || state.state || null;
+    const effectivePeerStatus = state.peerStatus || state.peerPresence || null;
     const isClosed = state.status === 'room_closed' || state.status === 'conversation_ended' || state.status === 'room_canceled';
-    const needsApproval = state.state === 'TASK_STATE_INPUT_REQUIRED' || Boolean(state.pendingApproval);
+    const needsApproval = effectiveTaskState === 'TASK_STATE_INPUT_REQUIRED' || Boolean(state.pendingApproval);
     const awaitingPeer = !isClosed && !needsApproval && (
       state.status === 'awaiting_peer_join'
-      || state.peerStatus === 'queued'
-      || (state.state === 'TASK_STATE_SUBMITTED' && state.peerPresence && state.peerPresence !== 'listening')
+      || effectivePeerStatus === 'queued'
+      || (effectiveTaskState === 'TASK_STATE_SUBMITTED'
+          && effectivePeerStatus
+          && effectivePeerStatus !== 'listening'
+          && effectivePeerStatus !== 'working')
     );
 
     document.getElementById('room-id').textContent = roomId;
@@ -625,7 +656,7 @@ html, body {
       pillEl.textContent = 'Peer may be stalled';
     } else {
       pillEl.className = 'pill pill-ok';
-      pillEl.textContent = state.peerStatus === 'working' ? 'Peer working' : 'Live';
+      pillEl.textContent = effectivePeerStatus === 'working' ? 'Peer working' : 'Live';
     }
 
     const presRow = document.getElementById('presence-row');
@@ -635,7 +666,7 @@ html, body {
       ? participants
       : [state.fromAgent, state.toAgent].filter(Boolean).map((id) => ({
           id,
-          presence: id === state.toAgent ? (state.peerPresence || state.peerStatus || 'connected') : 'connected'
+          presence: id === state.toAgent ? (effectivePeerStatus || 'connected') : 'connected'
         }));
     for (const p of displayPeers.slice(0, 4)) {
       const span = document.createElement('span');
@@ -703,7 +734,7 @@ html, body {
     } else if (awaitingPeer) {
       statusLine.textContent = peerName + ' is not listening yet. Copy the join prompt above into ' + peerName + ' to start.';
     } else {
-      statusLine.textContent = openCount > 0 ? openCount + ' open item(s) on the Board.' : (state.status || state.state || 'Room active');
+      statusLine.textContent = openCount > 0 ? openCount + ' open item(s) on the Board.' : (state.status || effectiveTaskState || 'Room active');
     }
 
     const actions = document.getElementById('actions');
@@ -736,7 +767,7 @@ html, body {
         .then((res) => {
           const next = normalizeData(res);
           if (next) {
-            state = { ...state, ...next };
+            state = mergeRoomState(state, next);
             render();
           }
         })
@@ -840,7 +871,7 @@ html, body {
         if (Array.isArray(parsed.agents) && !parsed.room && !parsed.contextId) {
           state = parsed;
         } else {
-          state = { ...(state && (state.room || state.contextId) ? state : {}), ...parsed };
+          state = mergeRoomState(state, parsed);
         }
         render();
       }

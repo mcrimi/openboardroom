@@ -1683,14 +1683,30 @@ export class SwitchboardStore extends EventEmitter {
     };
 
     if (focusedTask && focusedTask.toAgent !== agentId) {
+      considerTs(focusedTask.createdAt);
       considerTs(focusedTask.updatedAt);
-    }
-    for (const peerId of activePeers) {
-      considerTs(progressMap?.[peerId]?.updatedAt);
-      const agent = this.agents.get(peerId);
-      if (agent) {
-        considerTs(agent.lastToolCallAt);
-        considerTs(agent.lastSeenAt);
+      considerTs(focusedTask.status?.timestamp);
+      considerTs(focusedTask.deliveredAt);
+      if (focusedTask.status.state === TASK_STATE.WORKING) {
+        let workingForPeer = 0;
+        for (const t of this.tasks.values()) {
+          if (effectiveRoomId && t.contextId !== effectiveRoomId) continue;
+          if (t.toAgent === focusedTask.toAgent && t.status.state === TASK_STATE.WORKING) {
+            workingForPeer += 1;
+          }
+        }
+        if (workingForPeer === 1) {
+          considerTs(progressMap?.[focusedTask.toAgent]?.updatedAt);
+        }
+      }
+    } else {
+      for (const peerId of activePeers) {
+        considerTs(progressMap?.[peerId]?.updatedAt);
+        const agent = this.agents.get(peerId);
+        if (agent) {
+          considerTs(agent.lastToolCallAt);
+          considerTs(agent.lastSeenAt);
+        }
       }
     }
 

@@ -2813,13 +2813,16 @@ function findOpenInboundTask(store, roomOrId, callerAgentId, explicitTaskId = nu
       .sort((a, b) => (b.deliveredRev - a.deliveredRev) || (b.createdAtMs - a.createdAtMs));
     if (deliveredEligible.length > 0) return deliveredEligible[0];
 
-    const revEligible = openTasks
+    // Legacy fallback ONLY for pre-upgrade WORKING tasks that lack deliveredRev metadata;
+    // never auto-close an undelivered SUBMITTED task by event revision alone.
+    const legacyWorkingEligible = openTasks
       .filter((t) => {
+        if (t.status.state !== TASK_STATE.WORKING || t.deliveredRev != null) return false;
         const r = turnRevOf(t);
         return typeof r === 'number' && r <= basedOnRevision;
       })
       .sort((a, b) => (turnRevOf(b) - turnRevOf(a)) || (b.createdAtMs - a.createdAtMs));
-    if (revEligible.length > 0) return revEligible[0];
+    if (legacyWorkingEligible.length > 0) return legacyWorkingEligible[0];
 
     return null;
   }

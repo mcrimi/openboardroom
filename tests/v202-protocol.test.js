@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { createSwitchboardServer } from '../server.js';
 import { TASK_STATE } from '../src/store.js';
 import { appendRoomEvent } from '../src/rooms.js';
@@ -125,6 +126,21 @@ test('OpenBoardroom v2.0.2 Protocol, Liveness, Start-Room Prompt & Studio MCP Ap
     assert.equal(hub.store.getTask(taskBId).status.state, TASK_STATE.SUBMITTED, 'unseen taskB still MUST remain open');
     assert.equal(bobSecondSend.parsed.missedPeerTurns.length, 1);
     assert.equal(bobSecondSend.parsed.missedPeerTurns[0].rev, 2);
+
+    // Strict D2 check: even if Bob passes basedOnRevision >= 2 (e.g. learned rev 2 via list_agents or send),
+    // an undelivered SUBMITTED taskB (deliveredRev === null) MUST NOT be auto-closed without wait() delivery!
+    const bobCrossedAtRev2 = await callTool('bob-v1', 'send', {
+      room: roomId,
+      basedOnRevision: 2,
+      message: 'Crossed message without ever pulling taskB via wait()',
+      waitMs: 0
+    });
+    assert.notEqual(bobCrossedAtRev2.parsed.taskId, taskBId);
+    assert.equal(
+      hub.store.getTask(taskBId).status.state,
+      TASK_STATE.SUBMITTED,
+      'undelivered SUBMITTED task MUST NOT be auto-closed by event revision alone'
+    );
   });
 
   await t.test('2. V2 Explicit supersedesDraftId supersedes ONLY the named held draft', async () => {
@@ -287,19 +303,35 @@ test('OpenBoardroom v2.0.2 Protocol, Liveness, Start-Room Prompt & Studio MCP Ap
     assert.equal(aliceCheck.parsed.peerProgress.agentId, 'bob-v3');
     assert.equal(aliceCheck.parsed.peerProgress.text, 'Running integration suite (3/4 green)');
 
-    // Zombie working detection: backdate Bob's activity > 5 minutes -> staleWorking: true
+    // Zombie working detection: backdate Bob's task + Room progress > 5 minutes -> staleWorking: true
+    // EVEN IF Bob performs fresh tool activity in ANOTHER Room (agent-global lastToolCallAt/lastSeenAt must not mask it!)
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-    hub.store.getTask(taskId).updatedAt = tenMinAgo;
+    const bobTask = hub.store.getTask(taskId);
+    bobTask.createdAt = tenMinAgo;
+    bobTask.updatedAt = tenMinAgo;
+    bobTask.status.timestamp = tenMinAgo;
+    bobTask.deliveredAt = tenMinAgo;
     room.agentProgress['bob-v3'].updatedAt = tenMinAgo;
-    const bobAgent = hub.store.getAgent('bob-v3');
-    bobAgent.lastToolCallAt = tenMinAgo;
-    bobAgent.lastSeenAt = tenMinAgo;
+
+    // Fresh activity by bob-v3 in an unrelated Room
+    await callTool('bob-v3', 'list_agents');
+    await callTool('bob-v3', 'send', {
+      to: 'charlie-v3',
+      brief: { goal: 'Unrelated Room B', done_when: 'Done' },
+      message: 'Activity in another Room must not hide stale working in Room A',
+      forceNew: true,
+      waitMs: 0
+    });
 
     const aliceStale = await callTool('alice-v3', 'wait', { room: roomId, waitMs: 0 });
     assert.equal(aliceStale.parsed.peerStatus, 'working');
-    assert.equal(aliceStale.parsed.staleWorking, true, 'working peer silent >5m MUST set staleWorking=true');
+    assert.equal(
+      aliceStale.parsed.staleWorking,
+      true,
+      'working peer silent >5m in THIS Room MUST set staleWorking=true even after activity in another Room'
+    );
 
-    // Fresh progress heartbeat clears staleWorking immediately
+    // Fresh progress heartbeat in THIS Room clears staleWorking immediately
     await callTool('bob-v3', 'send', { room: roomId, kind: 'progress', message: 'Still alive, finishing final check' });
     const aliceFresh = await callTool('alice-v3', 'wait', { room: roomId, waitMs: 0 });
     assert.equal(aliceFresh.parsed.staleWorking, false);
@@ -434,5 +466,149 @@ test('OpenBoardroom v2.0.2 Protocol, Liveness, Start-Room Prompt & Studio MCP Ap
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, 'must include inline script');
     assert.doesNotThrow(() => new Function(scriptMatch[1]), 'inline MCP App JS must parse cleanly');
+
+    // Executable transition test: Launcher -> awaiting_peer_join -> Refresh (wait: TASK_STATE_WORKING / peerStatus: working)
+    const makeEl = (id = '') => {
+      const el = {
+        id,
+        hidden: false,
+        disabled: false,
+        value: '',
+        checked: false,
+        className: '',
+        textContent: '',
+        offsetHeight: 200,
+        children: [],
+        listeners: {},
+        style: { setProperty() {} },
+        setAttribute() {},
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+        click() {
+          if (typeof this.onclick === 'function') this.onclick();
+          for (const fn of this.listeners.click || []) fn({ preventDefault() {} });
+        }
+      };
+      Object.defineProperty(el, 'innerHTML', {
+        get() { return ''; },
+        set(v) { if (v === '') this.children = []; }
+      });
+      return el;
+    };
+
+    const byId = new Map();
+    const getEl = (id) => {
+      if (!byId.has(id)) byId.set(id, makeEl(id));
+      return byId.get(id);
+    };
+    const posted = [];
+    const winListeners = {};
+    const timers = [];
+    const sandbox = {
+      document: {
+        documentElement: { setAttribute() {}, style: { setProperty() {} } },
+        body: makeEl('body'),
+        getElementById: getEl,
+        createElement: (tag) => makeEl(tag),
+        createTextNode: (text) => ({ nodeType: 3, textContent: String(text) })
+      },
+      window: null,
+      navigator: { clipboard: { writeText: async () => {} } },
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout: () => {},
+      console
+    };
+    sandbox.window = {
+      addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
+      open() {},
+      parent: {
+        postMessage(msg) { posted.push(msg); }
+      }
+    };
+    const deliverMessage = (data) => {
+      for (const fn of winListeners.message || []) fn({ data });
+    };
+
+    runInNewContext(scriptMatch[1], sandbox);
+    // Only ui/initialize should have been requested on boot — NEVER background polling wait()!
+    assert.equal(posted.filter((m) => m.method === 'tools/call').length, 0, 'must not auto-poll tools/call on boot');
+
+    // 1. list_agents -> Launcher view
+    deliverMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: {
+        structuredContent: {
+          callerIdentity: 'gemini',
+          agents: [{ id: 'cursor-agent', name: 'Cursor Agent', presence: 'offline', simulated: false }],
+          openRooms: []
+        }
+      }
+    });
+    assert.equal(getEl('launcher-view').hidden, false);
+    assert.equal(getEl('room-view').hidden, true);
+
+    // 2. send returns awaiting_peer_join (state=TASK_STATE_SUBMITTED, peerPresence=offline) -> Invite box visible
+    deliverMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: {
+        structuredContent: {
+          status: 'awaiting_peer_join',
+          room: 'room_transition_1',
+          revision: 1,
+          fromAgent: 'gemini',
+          toAgent: 'cursor-agent',
+          state: TASK_STATE.SUBMITTED,
+          peerPresence: 'offline',
+          brief: { goal: 'Verify Studio card transition' },
+          invitePrompt: 'Join OpenBoardroom room room_transition_1 by calling wait({ room: "room_transition_1" }) and collaborate with gemini.',
+          roomUrl: 'https://example.test/#room/room_transition_1'
+        }
+      }
+    });
+    assert.equal(getEl('launcher-view').hidden, true);
+    assert.equal(getEl('room-view').hidden, false);
+    assert.equal(getEl('invite-box').hidden, false, 'awaiting_peer_join must show invite-box');
+    assert.equal(getEl('room-state-pill').textContent, 'Awaiting peer join');
+
+    // 3. User clicks Refresh -> host responds with wait snapshot { status: no_new_events, taskState: WORKING, peerStatus: working }
+    const refreshBtn = getEl('actions').children.find((b) => b.textContent === 'Refresh');
+    assert.ok(refreshBtn, 'Refresh button must be rendered');
+    const beforeCalls = posted.length;
+    refreshBtn.click();
+    const waitCall = posted.slice(beforeCalls).find((m) => m.method === 'tools/call' && m.params?.name === 'wait');
+    assert.ok(waitCall, 'clicking Refresh must invoke wait({ waitMs: 0 })');
+
+    deliverMessage({
+      jsonrpc: '2.0',
+      id: waitCall.id,
+      result: {
+        structuredContent: {
+          status: 'no_new_events',
+          room: 'room_transition_1',
+          revision: 1,
+          taskState: TASK_STATE.WORKING,
+          peerStatus: 'working',
+          staleWorking: false,
+          peerProgress: { agentId: 'cursor-agent', text: 'Running Studio tests', updatedAt: new Date().toISOString() },
+          participants: [
+            { id: 'gemini', presence: 'connected' },
+            { id: 'cursor-agent', presence: 'connected' }
+          ],
+          invitePrompt: 'Join OpenBoardroom room room_transition_1 by calling wait({ room: "room_transition_1" }) and collaborate with gemini.'
+        }
+      }
+    });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(
+      getEl('invite-box').hidden,
+      true,
+      'stale send.state=SUBMITTED + peerPresence=offline must NOT keep invite-box visible once wait reports WORKING/working'
+    );
+    assert.equal(getEl('room-state-pill').textContent, 'Peer working');
+    assert.equal(getEl('progress-box').hidden, false);
+    assert.equal(getEl('progress-text').textContent, 'Running Studio tests');
   });
 });
