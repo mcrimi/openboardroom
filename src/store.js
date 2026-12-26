@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { constantTimeHashEqual, hashBearerToken, isAgentBearerToken, mintAgentBearerToken } from './security.js';
+import {
+  constantTimeHashEqual,
+  formatSecretBlockMessage,
+  hashBearerToken,
+  isAgentBearerToken,
+  mintAgentBearerToken,
+  scanTextForSecrets
+} from './security.js';
 import {
   ROOMS_EXTENSION_URI,
   buildHomeSummary,
@@ -8,7 +15,7 @@ import {
   serializeRoomForUi
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '2.0.1';
+export const CURRENT_MCP_SERVER_VERSION = '2.0.2';
 
 export const TASK_STATE = {
   UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
@@ -110,7 +117,9 @@ export class SwitchboardStore extends EventEmitter {
     this.settings = {
       defaultMaxTurns,
       maxPayloadBytes,
-      requireCrossProviderApproval: false
+      requireCrossProviderApproval: false,
+      defaultInstructions: '',
+      defaultContext: ''
     };
 
     if (this.persistence) {
@@ -217,7 +226,54 @@ export class SwitchboardStore extends EventEmitter {
     return { ...this.settings };
   }
 
+  getWorkspaceSetup() {
+    const instructions = typeof this.settings.defaultInstructions === 'string'
+      ? this.settings.defaultInstructions.trim()
+      : '';
+    const context = typeof this.settings.defaultContext === 'string'
+      ? this.settings.defaultContext.trim()
+      : '';
+    if (!instructions && !context) return null;
+    return {
+      ...(instructions ? { instructions } : {}),
+      ...(context ? { context } : {})
+    };
+  }
+
+  applyWorkspaceDefaultsToBrief(briefInput = {}) {
+    const setup = this.getWorkspaceSetup();
+    if (!setup) return briefInput;
+    const base = briefInput && typeof briefInput === 'object' ? { ...briefInput } : {};
+    if (setup.context) {
+      const existingKnown = typeof base.known === 'string' ? base.known.trim() : '';
+      if (!existingKnown) {
+        base.known = setup.context;
+      } else if (!existingKnown.includes(setup.context)) {
+        base.known = `${setup.context}\n\n${existingKnown}`.slice(0, 4000);
+      }
+    }
+    if (setup.instructions) {
+      const existingConstraints = typeof base.constraints === 'string' ? base.constraints.trim() : '';
+      if (!existingConstraints) {
+        base.constraints = setup.instructions;
+      } else if (!existingConstraints.includes(setup.instructions)) {
+        base.constraints = `${setup.instructions}\n\n${existingConstraints}`.slice(0, 2000);
+      }
+    }
+    return base;
+  }
+
   updateSettings(patch = {}) {
+    if (typeof patch.defaultInstructions === 'string' || typeof patch.defaultContext === 'string') {
+      const scanText = [patch.defaultInstructions || '', patch.defaultContext || ''].join('\n');
+      const secretScan = scanTextForSecrets(scanText);
+      if (secretScan.blocked) {
+        const err = new Error(formatSecretBlockMessage(secretScan.matches, 'workspace setup'));
+        err.httpStatus = 422;
+        err.secretMatches = secretScan.matches;
+        throw err;
+      }
+    }
     if (typeof patch.defaultMaxTurns === 'number' && patch.defaultMaxTurns >= 1 && patch.defaultMaxTurns <= 50) {
       this.settings.defaultMaxTurns = Math.floor(patch.defaultMaxTurns);
     }
@@ -226,6 +282,12 @@ export class SwitchboardStore extends EventEmitter {
     }
     if (typeof patch.requireCrossProviderApproval === 'boolean') {
       this.settings.requireCrossProviderApproval = patch.requireCrossProviderApproval;
+    }
+    if (typeof patch.defaultInstructions === 'string') {
+      this.settings.defaultInstructions = patch.defaultInstructions.trim().slice(0, 2000);
+    }
+    if (typeof patch.defaultContext === 'string') {
+      this.settings.defaultContext = patch.defaultContext.trim().slice(0, 4000);
     }
     this.persist();
     this.emitObserver('settings.updated', this.getSettings());
@@ -352,7 +414,7 @@ export class SwitchboardStore extends EventEmitter {
         organization: provider,
         url: input.providerUrl || origin
       },
-      version: input.version || '2.0.1',
+      version: input.version || '2.0.2',
       capabilities: {
         streaming: binding === 'websocket' || binding === 'a2a-http',
         pushNotifications: true,

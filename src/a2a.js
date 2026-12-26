@@ -19,7 +19,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       organization: 'OpenBoardroom',
       url: origin
     },
-    version: '2.0.1',
+    version: '2.0.2',
     capabilities: {
       streaming: true,
       pushNotifications: true,

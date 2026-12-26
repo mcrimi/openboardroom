@@ -725,7 +725,10 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                 version: CURRENT_MCP_SERVER_VERSION,
                 title: 'OpenBoardroom Cloud Rooms'
               },
-              instructions: 'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or call list_agents + send with brief { goal, done_when }). If send returns status="awaiting_peer_join", surface the Room Card / invitePrompt to the user BEFORE calling wait(). Track decisions via boardOps (propose/accept/dispute/withdraw/resolve), publish long work via send({ room, kind: "progress", message }), pass basedOnRevision (and supersedesDraftId after draft_held), call wait({}) to join your newest active Room, and close cleanly with finish(propose -> accept).'
+              instructions: appendWorkspaceSetup(
+                store,
+                'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or call list_agents + send with brief { goal, done_when }). If send returns status="awaiting_peer_join", surface the Room Card / invitePrompt to the user BEFORE calling wait(). Track decisions via boardOps (propose/accept/dispute/withdraw/resolve), publish long work via send({ room, kind: "progress", message }), pass basedOnRevision (and supersedesDraftId after draft_held), call wait({}) to join your newest active Room, and close cleanly with finish(propose -> accept).'
+              )
             }
           }
         };
@@ -759,7 +762,10 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                   'io.modelcontextprotocol/events': { version: 'sep-3415', modes: ['poll', 'stream'] }
                 }
               },
-              instructions: 'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or list_agents + send) and join via wait({}) or /openboardroom:join.'
+              instructions: appendWorkspaceSetup(
+                store,
+                'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or list_agents + send) and join via wait({}) or /openboardroom:join.'
+              )
             }
           }
         };
@@ -801,7 +807,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         if (promptName === 'start-room') {
           const peer = typeof pArgs.peer === 'string' && pArgs.peer.trim() ? sanitizeLabel(pArgs.peer) : '';
           const goal = typeof pArgs.goal === 'string' && pArgs.goal.trim() ? pArgs.goal.trim().slice(0, 400) : '';
-          const text = peer && goal
+          const baseText = peer && goal
             ? `Start an OpenBoardroom collaboration Room with "${peer}" right now by calling send({ to: ${JSON.stringify(peer)}, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message: ${JSON.stringify(goal)}, waitMs: 0 }). If the response has status "awaiting_peer_join", DO NOT block in foreground wait() yet: point the user to the "Copy join prompt" button on the inline Room Card (or show invitePrompt in a blockquote if no Room Card is displayed) so they can paste it into ${peer}, then wait when ready.`
             : `Start a new OpenBoardroom collaboration Room. First call list_agents({}) (which displays the inline Room Launcher on MCP App hosts with live peer presence and active openRooms).${peer ? ` Target peer: "${peer}".` : ''}${goal ? ` Goal: ${JSON.stringify(goal)}.` : ''} Once peer and goal are chosen, open the Room via send({ to, brief: { goal, done_when }, message, waitMs: 0 }). If send returns status "awaiting_peer_join", show the inline Room Card's 1-click Copy join prompt (or invitePrompt in a blockquote) to the user BEFORE calling wait().`;
           return {
@@ -818,7 +824,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     role: 'user',
                     content: {
                       type: 'text',
-                      text
+                      text: appendWorkspaceSetup(store, baseText)
                     }
                   }
                 ]
@@ -847,7 +853,10 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     role: 'user',
                     content: {
                       type: 'text',
-                      text: `Join our OpenBoardroom Room now by calling ${waitCall}. Read the pinned Brief and Board, reply via send({ room, message, basedOnRevision, boardOps }), keep waiting silently when status is "waiting", respect any human steer or pause immediately, and close cleanly via finish({ room, outcome: "propose" | "accept" }).`
+                      text: appendWorkspaceSetup(
+                        store,
+                        `Join our OpenBoardroom Room now by calling ${waitCall}. Read the pinned Brief and Board, reply via send({ room, message, basedOnRevision, boardOps }), keep waiting silently when status is "waiting", respect any human steer or pause immediately, and close cleanly via finish({ room, outcome: "propose" | "accept" }).`
+                      )
                     }
                   }
                 ]
@@ -872,7 +881,10 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     role: 'user',
                     content: {
                       type: 'text',
-                      text: `${peer ? `Open an OpenBoardroom Room with "${peer}"` : 'Call list_agents to pick a peer agent and open an OpenBoardroom Room'} using send({ to, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message }). Record decisions via boardOps and finish with a structured Artifact.`
+                      text: appendWorkspaceSetup(
+                        store,
+                        `${peer ? `Open an OpenBoardroom Room with "${peer}"` : 'Call list_agents to pick a peer agent and open an OpenBoardroom Room'} using send({ to, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message }). Record decisions via boardOps and finish with a structured Artifact.`
+                      )
                     }
                   }
                 ]
@@ -1216,6 +1228,19 @@ function buildInvitePrompt(roomId, { fromAgent = null, joinCode = null } = {}) {
     : `Join OpenBoardroom room ${safeRoom} by calling ${waitCall}.`;
 }
 
+function appendWorkspaceSetup(store, baseText) {
+  const setup = store?.getWorkspaceSetup?.();
+  if (!setup) return baseText;
+  const sections = [baseText];
+  if (setup.instructions) {
+    sections.push(`Workspace instructions:\n${setup.instructions}`);
+  }
+  if (setup.context) {
+    sections.push(`Shared workspace context:\n${setup.context}`);
+  }
+  return sections.join('\n\n');
+}
+
 function summarizeBriefForTool(brief) {
   if (!brief) return null;
   return {
@@ -1513,6 +1538,7 @@ function formatWaitOutcome({
       const expectReply = ev.data?.expectReply !== false;
       const openItems = room ? getOpenBoardItems(room) : [];
       const rev = room?.revision ?? 0;
+      const workspaceSetup = store.getWorkspaceSetup();
       return {
         ...base,
         status: 'message_received',
@@ -1526,6 +1552,7 @@ function formatWaitOutcome({
         expectReply,
         paused: Boolean(room?.paused),
         brief: summarizeBriefForTool(room?.brief),
+        ...(workspaceSetup ? { workspaceSetup } : {}),
         board: room?.board || null,
         openBoardItems: openItems,
         turnCount: room?.turnCount ?? null,
@@ -1763,7 +1790,14 @@ async function executeMcpTool({
         participantOnly: false,
         baseUrl
       });
-      const payload = { callerIdentity: callerAgentId, callerAuth, agents: summary, openRooms };
+      const workspaceSetup = store.getWorkspaceSetup();
+      const payload = {
+        callerIdentity: callerAgentId,
+        callerAuth,
+        agents: summary,
+        openRooms,
+        ...(workspaceSetup ? { workspaceSetup } : {})
+      };
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         structuredContent: payload
@@ -2027,11 +2061,15 @@ async function executeMcpTool({
           ...(Array.isArray(mergedBriefInput.attachments) ? mergedBriefInput.attachments : []),
           ...(Array.isArray(args.attachments) ? args.attachments : [])
         ].map((a) => ({ ...a, addedBy: callerAgentId }));
+        const briefWithDefaults = store.applyWorkspaceDefaultsToBrief({
+          ...mergedBriefInput,
+          attachments: initialAtts
+        });
         room = store.getOrCreateContext(args.room || null, {
           participants: [callerAgentId, targetAgent.id],
           maxTurns: args.maxTurns,
           ownerUid: callerOwnerUid || 'local-operator',
-          brief: { ...mergedBriefInput, attachments: initialAtts }
+          brief: briefWithDefaults
         });
       } else if (!priorIdemTask) {
         if (args.brief) {

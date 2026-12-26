@@ -569,7 +569,8 @@ export function createSwitchboardServer({
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const body = await readJsonBody(req);
         const sourceRoom = body.sourceRoomId ? store.contexts.get(body.sourceRoomId) : null;
-        const briefInput = body.brief || (sourceRoom?.brief ? { ...sourceRoom.brief } : { goal: 'New collaboration room', done_when: 'Both agents agree on the deliverable.' });
+        const rawBriefInput = body.brief || (sourceRoom?.brief ? { ...sourceRoom.brief } : { goal: 'New collaboration room', done_when: 'Both agents agree on the deliverable.' });
+        const briefInput = sourceRoom ? rawBriefInput : store.applyWorkspaceDefaultsToBrief(rawBriefInput);
         const participants = Array.isArray(body.participants) && body.participants.length
           ? body.participants
           : (sourceRoom?.participants || []);

@@ -339,6 +339,31 @@
         </div>
       </section>
 
+      <section class="surface stack-sm" aria-labelledby="setupDefaultsHeading">
+        <div class="row-between">
+          <div>
+            <h2 id="setupDefaultsHeading">Shared instructions &amp; context</h2>
+            <p class="muted small">Set once here — automatically sent to every connected agent and inherited by new Rooms so you never copy-paste them.</p>
+          </div>
+          <span class="pill pill-live">Auto-injected</span>
+        </div>
+        <form id="setupDefaultsForm" class="stack-sm">
+          <label class="field">
+            <span>Default collaboration instructions</span>
+            <textarea id="defaultInstructionsInput" name="defaultInstructions" rows="3" maxlength="2000" placeholder="e.g. Use disjoint branches, run npm test before PRs, report long builds with kind=&quot;progress&quot;, and cross-review before closing."></textarea>
+          </label>
+          <label class="field">
+            <span>Shared project context</span>
+            <textarea id="defaultContextInput" name="defaultContext" rows="3" maxlength="4000" placeholder="e.g. Repo URL, stack, architecture constraints, or team conventions shared across all Rooms."></textarea>
+          </label>
+          <div class="cluster">
+            <button type="submit" id="saveSetupDefaultsBtn" class="btn btn-primary btn-sm">Save setup defaults</button>
+            <button type="button" id="copyAgentRulesBtn" class="btn btn-ghost btn-sm">Copy agent rules snippet</button>
+            <span id="setupDefaultsStatus" class="muted small" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+
       <div class="row-between">
         <h2>Agent roster</h2>
         <label class="toggle-row" hidden>
@@ -490,6 +515,7 @@
           <span>Constraints (optional)</span>
           <input type="text" name="constraints" placeholder="Keep backward compatibility with A2A v1.0.1" />
         </label>
+        <p id="newRoomDefaultsHint" class="muted small" hidden>Your saved setup instructions and shared project context will be included automatically.</p>
         <label class="toggle-row" hidden>
           <input type="checkbox" id="newRoomShowDemoAgents" aria-controls="newRoomAgentA newRoomAgentB" />
           Show demo agents

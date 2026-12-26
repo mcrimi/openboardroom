@@ -10,10 +10,10 @@ const state = {
   rooms: [],
   home: { headline: 'Nothing needs you.', needsYouCount: 0, needsYou: [], pausedByYou: [], working: [], finished: [] },
   tasks: [],
-  settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false },
+  settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false, defaultInstructions: '', defaultContext: '' },
   endpoints: { mcp: '', a2a: '', a2aCard: '', a2aWs: '' },
   persistenceKind: 'memory',
-  currentServerVersion: '2.0.1',
+  currentServerVersion: '2.0.2',
   authRequired: false,
   firebaseAuth: null,
   firebaseProvider: null,
@@ -360,6 +360,7 @@ async function connectObserverSocket() {
     } else if (msg.event === 'settings.updated' && msg.data) {
       state.settings = msg.data;
       renderLab();
+      renderSetupDefaults();
     }
   });
 
@@ -1662,9 +1663,76 @@ for (const toggle of [els.showDemoAgents, els.newRoomShowDemoAgents]) {
   });
 }
 
+function buildAgentRulesSnippet() {
+  const mcpUrl = state.endpoints.mcp || `${location.origin}/mcp`;
+  const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
+  const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
+  const lines = [
+    '# OpenBoardroom Agent Instructions',
+    '',
+    `MCP Server: ${mcpUrl}`,
+    '',
+    '## Collaboration Workflow',
+    '- Use the 4 OpenBoardroom tools: `list_agents`, `send`, `wait`, `finish`.',
+    '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message, waitMs: 0 })`.',
+    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `invitePrompt` BEFORE calling `wait()`.',
+    '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',
+    '- Close cleanly via `finish({ room, outcome: "propose" })` and peer `accept`.'
+  ];
+  if (instructions) {
+    lines.push('', '## Workspace Instructions', instructions);
+  }
+  if (context) {
+    lines.push('', '## Shared Project Context', context);
+  }
+  return lines.join('\n');
+}
+
+function renderSetupDefaults() {
+  const instEl = $('defaultInstructionsInput');
+  const ctxEl = $('defaultContextInput');
+  if (instEl && document.activeElement !== instEl) {
+    instEl.value = state.settings.defaultInstructions || '';
+  }
+  if (ctxEl && document.activeElement !== ctxEl) {
+    ctxEl.value = state.settings.defaultContext || '';
+  }
+}
+
+$('setupDefaultsForm')?.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('saveSetupDefaultsBtn');
+  const statusEl = $('setupDefaultsStatus');
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = 'Saving…';
+  try {
+    const updated = await apiJson('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        defaultInstructions: $('defaultInstructionsInput')?.value || '',
+        defaultContext: $('defaultContextInput')?.value || ''
+      })
+    });
+    state.settings = { ...state.settings, ...updated };
+    renderSetupDefaults();
+    if (statusEl) statusEl.textContent = 'Saved · auto-sent to agents';
+    toast('Saved shared setup instructions & context');
+  } catch (err) {
+    if (statusEl) statusEl.textContent = '';
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$('copyAgentRulesBtn')?.addEventListener('click', () => {
+  copyText(buildAgentRulesSnippet(), 'Copied agent rules snippet');
+});
+
 function renderAgents() {
   els.mcpEndpointCode.textContent = state.endpoints.mcp || `${location.origin}/mcp`;
   renderMintedSecretCard();
+  renderSetupDefaults();
 
   els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
     const presCls = a.presence === 'listening' ? 'pill-live' : '';
@@ -1811,6 +1879,10 @@ function renderRoomChoices() {
 function openNewRoomModal() {
   if (state.overlay) setPanel(state.overlay, false);
   renderRoomChoices();
+  const hint = $('newRoomDefaultsHint');
+  if (hint) {
+    hint.hidden = !(String(state.settings.defaultInstructions || '').trim() || String(state.settings.defaultContext || '').trim());
+  }
   els.newRoomDialog.showModal();
 }
 
