@@ -1226,6 +1226,10 @@ const COLLABORATION_LIMITS = 'Stop at agreement, a need for operator input, paus
 const COLLABORATION_GUIDE = `Read the Brief and Board. If expectReply:false, stop without replying or waiting. Otherwise keep collaborating in the same Room beyond one reply: send({ room, message, basedOnRevision, boardOps }) when a turn is needed, then wait using the returned nextAction while awaiting the peer. For long work use send({ room, kind: "progress", message }). Settle open items and use finish(propose → accept) for mutual agreement. ${COLLABORATION_LIMITS}`;
 const FINAL_TURN = 'Final turn (expectReply:false). No reply requested. Stop without sending a follow-up or waiting.';
 
+function isPushProtocol(binding) {
+  return binding === 'a2a-http' || binding === 'websocket';
+}
+
 function inviteFields(roomId, fromAgent, joinCode, expectReply = true) {
   const safeRoom = sanitizeLabel(roomId, 'room');
   const safeFrom = fromAgent ? sanitizeLabel(fromAgent) : null;
@@ -1649,7 +1653,8 @@ function formatWaitOutcome({
         openBoardItems: openItems,
         turnCount: room?.turnCount ?? null,
         maxTurns: room?.maxTurns ?? null,
-        ...(evRoomId ? inviteFields(evRoomId, agentId, room?.inviteCode, expectReply) : {}),
+        ...(evRoomId && !isPushProtocol(store.getAgent(ev.data?.fromAgent)?.binding)
+          ? inviteFields(evRoomId, agentId, room?.inviteCode, expectReply) : {}),
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
@@ -1675,6 +1680,7 @@ function formatWaitOutcome({
       paused: Boolean(r?.paused),
       fromAgent: rawTask.fromAgent,
       toAgent: rawTask.toAgent,
+      targetProtocol: rawTask.targetProtocol,
       brief: summarizeBriefForTool(r?.brief),
       board: r?.board || null,
       openBoardItems: r ? getOpenBoardItems(r) : [],
@@ -1691,9 +1697,14 @@ function formatWaitOutcome({
   const safeCursor = sanitizeLabel(outcome.cursor, '');
   const safeRoom = roomId ? sanitizeLabel(roomId) : null;
   const safeTask = taskId ? sanitizeLabel(taskId) : null;
-  const expectReply = !taskId || store.getTask(taskId)?.metadata?.expectReply !== false;
+  const task = taskId ? store.getTask(taskId) : null;
+  const expectReply = task?.metadata?.expectReply !== false;
   if (!expectReply) base.expectReply = false;
-  if (roomId) Object.assign(base, inviteFields(roomId, agentId, room?.inviteCode, expectReply));
+  const peers = (room?.participants || []).filter((id) => id !== agentId);
+  const pushOnly = task?.targetProtocol ? isPushProtocol(task.targetProtocol)
+    : peers.length > 0 && peers.every((id) => isPushProtocol(store.getAgent(id)?.binding));
+  base.pushOnly = pushOnly;
+  if (roomId && !pushOnly) Object.assign(base, inviteFields(roomId, agentId, room?.inviteCode, expectReply));
   const roomParticipants = room
     ? (room.participants || []).map((id) => ({ id, presence: store.getAgentPresence(id) }))
     : null;
@@ -1740,7 +1751,7 @@ function formatWaitOutcome({
       cursor: outcome.cursor,
       waitedMs: outcome.waitedMs,
       nextAction: !expectReply ? FINAL_TURN : roomStop(room)
-        || `KEEP_WAITING (${waitSlice}/${maxWaitSlices}, peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}): If still awaiting a reply, use wait(${JSON.stringify(nextArgs)}). ${base.gentleNudge ? 'Check the peer tab if needed; do not resend. ' : ''}${COLLABORATION_LIMITS}`
+        || `KEEP_WAITING (${waitSlice}/${maxWaitSlices}, peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}): If still awaiting a reply, use wait(${JSON.stringify(nextArgs)}). ${base.gentleNudge && !pushOnly ? 'Check the peer tab if needed; do not resend. ' : ''}${COLLABORATION_LIMITS}`
     };
   }
 
@@ -2261,7 +2272,7 @@ async function executeMcpTool({
           brief: summarizeBriefForTool(room.brief),
           board: room.board,
           openBoardItems: getOpenBoardItems(room),
-          ...inviteFields(room.id, callerAgentId, room.inviteCode, expectReply),
+          ...(!isPushProtocol(targetAgent?.binding) ? inviteFields(room.id, callerAgentId, room.inviteCode, expectReply) : {}),
           roomUrl: buildRoomUrl(baseUrl, room.id),
           cursor: store.getInboxCursor(callerAgentId),
           nextAction: (missedPeerTurns.length

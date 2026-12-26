@@ -592,6 +592,7 @@ html, body {
     if (!prev || !(prev.room || prev.contextId)) return next;
     if (next.room && prev.room && next.room !== prev.room) return next;
     const merged = { ...prev, ...next };
+    if (next.targetProtocol && next.pushOnly === undefined) delete merged.pushOnly;
     // A fresh handoff snapshot replaces transient state, including fields now absent.
     if (next.error || next.state || next.taskState || next.handoffPhase || (next.status && next.status !== 'progress_recorded')) {
       for (const key of ['status', 'taskState', 'state', 'peerStatus', 'peerPresence', 'peerProgress',
@@ -633,7 +634,8 @@ html, body {
     const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && phase === 'replied');
     const active = !isClosed && !issue && !paused && !completed;
     const working = phase === 'picked_up' || phase === 'progress' || (!phase && effectivePeerStatus === 'working');
-    const awaitingPeer = active && !working && !budgetReached && (
+    const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http' || state.targetProtocol === 'websocket');
+    const awaitingPeer = !pushOnly && active && !working && !budgetReached && (
       state.status === 'awaiting_peer_join'
       || (state.targetProtocol === 'mcp-pull' && effectivePeerStatus === 'queued')
     );
@@ -739,7 +741,7 @@ html, body {
     } else if (budgetReached) {
       statusLine.textContent = 'Waiting stopped. Resume only if requested.';
     } else if (quiet) {
-      statusLine.textContent = 'No peer activity' + silence + '. Check the peer tab; do not resend the turn.';
+      statusLine.textContent = 'No peer activity' + silence + (pushOnly ? '. Check the remote service.' : '. Check the peer tab; do not resend the turn.');
     } else if (awaitingPeer) {
       statusLine.textContent = peerName + ' is not listening yet. Copy the join prompt above into ' + peerName + ' to start.';
     } else if (state.expectReply === false) {
@@ -763,7 +765,7 @@ html, body {
       actions.appendChild(openBtn);
     }
 
-    if (quiet && !budgetReached) {
+    if (!pushOnly && quiet && !budgetReached) {
       const nudge = document.createElement('button');
       nudge.type = 'button';
       nudge.className = 'btn';
@@ -771,7 +773,7 @@ html, body {
       const text = 'If still working in this active Room, share a progress update without consuming a turn: send({ room: ' + JSON.stringify(roomId) + ', kind: "progress", message: "..." }).';
       nudge.addEventListener('click', () => copyText(text, nudge, 'Copy gentle nudge'));
       actions.appendChild(nudge);
-    } else if (!awaitingPeer && active && !budgetReached && state.expectReply !== false && invitePrompt) {
+    } else if (!pushOnly && !awaitingPeer && active && !budgetReached && state.expectReply !== false && invitePrompt) {
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'btn';
