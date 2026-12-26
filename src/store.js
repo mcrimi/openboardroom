@@ -2015,6 +2015,12 @@ export class SwitchboardStore extends EventEmitter {
     };
 
     let taskProgressAt = null;
+    const isPushTask = (task) => {
+      if (!task) return false;
+      const binding = task.targetProtocol || this.agents.get(task.toAgent)?.binding;
+      return binding === 'a2a-http' || binding === 'websocket';
+    };
+
     if (focusedTask && focusedTask.toAgent !== agentId) {
       considerTs(focusedTask.createdAt);
       considerTs(focusedTask.updatedAt);
@@ -2030,9 +2036,12 @@ export class SwitchboardStore extends EventEmitter {
         }
         if (workingForPeer === 1) {
           const peerProgTs = progressMap?.[focusedTask.toAgent]?.updatedAt || null;
-          if (peerProgTs) {
-            taskProgressAt = peerProgTs;
-            considerTs(peerProgTs);
+          const progMs = peerProgTs ? Date.parse(peerProgTs) : NaN;
+          const baselineIso = focusedTask.deliveredAt || focusedTask.createdAt;
+          const baselineMs = baselineIso ? Date.parse(baselineIso) : 0;
+          if (Number.isFinite(progMs) && progMs >= (Number.isFinite(baselineMs) ? baselineMs : 0)) {
+            taskProgressAt = new Date(progMs).toISOString();
+            considerTs(taskProgressAt);
           }
         }
       }
@@ -2049,8 +2058,13 @@ export class SwitchboardStore extends EventEmitter {
 
     const phaseTask = focusedTask || latestPeerTask;
     const queuedAt = phaseTask?.createdAt || null;
-    const pickedUpAt = phaseTask?.deliveredAt || (phaseTask?.status?.state === TASK_STATE.WORKING ? (phaseTask.status.timestamp || phaseTask.updatedAt || null) : null);
-    const lastProgressAt = taskProgressAt || peerProgress?.updatedAt || null;
+    const pushPhaseTask = isPushTask(phaseTask);
+    // For push bindings (a2a-http/websocket), WORKING dispatch without deliveredAt is NOT proof of pickup
+    const pickedUpAt = phaseTask?.deliveredAt ||
+      (!pushPhaseTask && phaseTask?.status?.state === TASK_STATE.WORKING
+        ? (phaseTask.status.timestamp || phaseTask.updatedAt || null)
+        : null);
+    const lastProgressAt = phaseTask ? taskProgressAt : (peerProgress?.updatedAt || null);
     const repliedAt = phaseTask?.repliedAt || null;
 
     let handoffPhase = 'idle';
@@ -2059,11 +2073,15 @@ export class SwitchboardStore extends EventEmitter {
       if (st === TASK_STATE.SUBMITTED) {
         handoffPhase = 'queued';
       } else if (st === TASK_STATE.WORKING) {
-        const pickedMs = pickedUpAt ? Date.parse(pickedUpAt) : 0;
-        const progMs = taskProgressAt ? Date.parse(taskProgressAt) : -1;
-        handoffPhase = Number.isFinite(progMs) && progMs > (Number.isFinite(pickedMs) ? pickedMs : 0)
-          ? 'progress'
-          : 'picked_up';
+        const pickedMs = pickedUpAt ? Date.parse(pickedUpAt) : NaN;
+        const progMs = taskProgressAt ? Date.parse(taskProgressAt) : NaN;
+        if (!pickedUpAt) {
+          handoffPhase = 'queued';
+        } else if (Number.isFinite(progMs) && Number.isFinite(pickedMs) && progMs > pickedMs) {
+          handoffPhase = 'progress';
+        } else {
+          handoffPhase = 'picked_up';
+        }
       } else if (st === TASK_STATE.COMPLETED) {
         handoffPhase = 'replied';
       } else if (st === TASK_STATE.INPUT_REQUIRED) {
@@ -2088,7 +2106,7 @@ export class SwitchboardStore extends EventEmitter {
     const effectiveNudgeMs = typeof nudgeMs === 'number' && nudgeMs > 0 ? nudgeMs : 90000;
     const thresholdMs = typeof staleMs === 'number' && staleMs > 0 ? staleMs : 300000;
     const gentleNudge = Boolean(activeWaitPhase && elapsedMs !== null && elapsedMs >= effectiveNudgeMs);
-    const staleWorking = Boolean(peerStatus === 'working' && elapsedMs !== null && elapsedMs > thresholdMs);
+    const staleWorking = Boolean(peerStatus === 'working' && elapsedMs !== null && elapsedMs >= thresholdMs);
 
     return {
       peerStatus,

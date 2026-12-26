@@ -635,9 +635,27 @@ export function createSwitchboardServer({
         const agentId = decodeURIComponent(ctxPreviewMatch[1]);
         const agent = store.getAgent(agentId);
         if (!agent) return sendJson(res, 404, { error: 'Agent not found.' });
+        if (
+          operatorAuth.enabled &&
+          !agent.simulated &&
+          agent.ownerUid &&
+          agent.ownerUid !== 'local-operator' &&
+          agent.ownerUid !== auth.user.uid
+        ) {
+          return sendJson(res, 403, { error: 'Forbidden: agent belongs to a different owner.' });
+        }
         const body = await readJsonBody(req);
         const room = body.roomId ? store.contexts.get(body.roomId) : null;
         if (body.roomId && !room) return sendJson(res, 404, { error: `Room '${body.roomId}' not found.` });
+        if (
+          room &&
+          operatorAuth.enabled &&
+          room.ownerUid &&
+          room.ownerUid !== 'local-operator' &&
+          room.ownerUid !== auth.user.uid
+        ) {
+          return sendJson(res, 403, { error: 'Forbidden: room belongs to a different owner.' });
+        }
         const preview = buildExternalContextPreview({
           room,
           contextPolicy: body.contextPolicy !== undefined ? body.contextPolicy : agent.contextPolicy,
@@ -689,14 +707,6 @@ export function createSwitchboardServer({
         const auth = await operatorAuth.verifyHttpRequest(req);
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const body = await readJsonBody(req);
-        if (body.createOnly === true) {
-          const candidateId = sanitizeAgentId(body.id || body.name || '');
-          if (candidateId && store.getAgent(candidateId)) {
-            return sendJson(res, 409, {
-              error: `Agent '${candidateId}' already exists. Use PATCH /api/agents/${encodeURIComponent(candidateId)}/policy to update it without rotating credentials.`
-            });
-          }
-        }
         if (body.endpointUrl) {
           await assertSafeOutboundUrl(body.endpointUrl, { allowLoopback: allowLoopbackWebhooks });
         }
@@ -705,6 +715,15 @@ export function createSwitchboardServer({
         }
         if (body.webhookUrl) {
           await assertSafeOutboundUrl(body.webhookUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        // Check createOnly synchronously immediately before register+mint (no await between check & commit)
+        if (body.createOnly === true) {
+          const candidateId = sanitizeAgentId(body.id || body.name || '');
+          if (candidateId && store.getAgent(candidateId)) {
+            return sendJson(res, 409, {
+              error: `Agent '${candidateId}' already exists. Use PATCH /api/agents/${encodeURIComponent(candidateId)}/policy to update it without rotating credentials.`
+            });
+          }
         }
         const ownerUid = operatorAuth.enabled ? auth.user.uid : (body.ownerUid || auth.user.uid);
         const agent = store.registerAgent({ ...body, ownerUid }, baseUrl);

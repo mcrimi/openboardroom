@@ -727,10 +727,12 @@ export function buildExternalContextPreview({ room = null, contextPolicy = null,
   }
 
   if (policy.includeBoard && room?.board) {
-    const agreed = (room.board.decisions || []).filter((d) => d.status === 'agreed' || d.status === 'decided');
+    const settled = (room.board.decisions || []).filter(
+      (d) => d.status === 'agreed' || d.status === 'you_decided' || d.status === 'decided'
+    );
     const open = (room.board.decisions || []).filter((d) => d.status === 'proposed' || d.status === 'disputed');
     const lines = [];
-    for (const d of agreed) lines.push(`- ${d.id} [${d.status}]: ${d.text}`);
+    for (const d of settled) lines.push(`- ${d.id} [${d.status}]: ${d.text}`);
     for (const d of open) lines.push(`- ${d.id} [${d.status}]: ${d.text}`);
     if (lines.length > 0) {
       sections.push(`[Decision Board]\n${lines.join('\n')}`);

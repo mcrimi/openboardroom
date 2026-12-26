@@ -943,4 +943,111 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       await authSw.stop();
     }
   });
+
+  await t.test('8. Cross-review regressions: you_decided preview, push pickup/task-scoped progress, concurrent createOnly, and context-preview ownership', async () => {
+    // 8a. Operator-decided (`you_decided`) Board verdicts included in opt-in Board preview
+    const boardRoom = sw.store.getOrCreateContext('room_board_preview_m1', { participants: ['mcp-reviewer', 'planner-v1'] });
+    boardRoom.board.decisions.push({
+      id: 'D1',
+      text: 'Require zero-downtime canary rollout.',
+      status: 'you_decided',
+      proposedBy: 'mcp-reviewer',
+      decidedBy: 'operator'
+    });
+    const boardPrevRes = await fetch(`${baseUrl}/api/agents/planner-v1/context-preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        roomId: boardRoom.id,
+        contextPolicy: { includeBrief: false, includeBoard: true, includeAttachments: false },
+        sampleMessage: 'Proceed'
+      })
+    });
+    assert.equal(boardPrevRes.status, 200);
+    const boardPrev = await boardPrevRes.json();
+    assert.match(boardPrev.previewText, /D1 \[you_decided\]: Require zero-downtime canary rollout\./);
+
+    // 8b. Push task WORKING without deliveredAt is NOT picked up, and prior heartbeat cannot bleed into new task
+    const pushRoom = sw.store.getOrCreateContext('room_push_liveness_m1', { participants: ['alpha', 'ws-peer'] });
+    sw.store.registerAgent({ id: 'ws-peer', name: 'WS Peer', binding: 'websocket' }, baseUrl);
+    // Old heartbeat from 10s ago
+    sw.store.recordRoomProgress(pushRoom.id, 'ws-peer', 'Old task progress');
+    pushRoom.agentProgress['ws-peer'].updatedAt = new Date(Date.now() - 10000).toISOString();
+    const { task: wsTask } = sw.store.createTask({
+      contextId: pushRoom.id,
+      fromAgent: 'alpha',
+      toAgent: 'ws-peer',
+      originProtocol: 'mcp',
+      targetProtocol: 'websocket',
+      message: 'New dispatched task'
+    });
+    sw.store.updateTaskStatus(wsTask.id, TASK_STATE.WORKING);
+    const pushDetail = sw.store.getPeerLivenessDetail('alpha', { contextId: pushRoom.id, taskId: wsTask.id });
+    assert.equal(pushDetail.pickedUpAt, null, 'Push WORKING without deliveredAt must not fabricate pickedUpAt');
+    assert.equal(pushDetail.handoffPhase, 'queued');
+    assert.equal(pushDetail.lastProgressAt, null, 'Prior task heartbeat must not bleed into new task lastProgressAt');
+
+    // 8c. Concurrent createOnly:true requests yield strictly one 201 and one 409
+    const [rA, rB] = await Promise.all([
+      fetch(`${baseUrl}/v1/agents/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'race-peer',
+          name: 'Race Peer',
+          binding: 'a2a-http',
+          endpointUrl: `${sdkV1.baseUrl}/a2a`,
+          createOnly: true
+        })
+      }),
+      fetch(`${baseUrl}/v1/agents/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'race-peer',
+          name: 'Race Peer',
+          binding: 'a2a-http',
+          endpointUrl: `${sdkV1.baseUrl}/a2a`,
+          createOnly: true
+        })
+      })
+    ]);
+    assert.deepEqual([rA.status, rB.status].sort((a, b) => a - b), [201, 409]);
+
+    // 8d. Operator-auth context-preview enforces ownership on BOTH agent and room
+    const opSw = createSwitchboardServer({
+      connectDemoAgents: false,
+      authEnabled: true,
+      allowedEmails: ['op-a@example.com', 'op-b@example.com'],
+      verifyIdTokenFn: async (tok) => (tok === 'tok-a'
+        ? { uid: 'uid-a', email: 'op-a@example.com' }
+        : { uid: 'uid-b', email: 'op-b@example.com' }),
+      allowLoopbackWebhooks: true
+    });
+    const { port: opPort } = await opSw.start({ port: 0 });
+    const opBase = `http://127.0.0.1:${opPort}`;
+    try {
+      opSw.store.registerAgent({ id: 'peer-a', ownerUid: 'uid-a', binding: 'a2a-http', endpointUrl: `${sdkV1.baseUrl}/a2a` }, opBase);
+      opSw.store.registerAgent({ id: 'peer-b', ownerUid: 'uid-b', binding: 'a2a-http', endpointUrl: `${sdkV1.baseUrl}/a2a` }, opBase);
+      const roomA = opSw.store.getOrCreateContext('room_owner_a', { participants: ['peer-a'], ownerUid: 'uid-a' });
+
+      // Operator B cannot preview Operator A's agent
+      const crossAgent = await fetch(`${opBase}/api/agents/peer-a/context-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer tok-b' },
+        body: JSON.stringify({ sampleMessage: 'peek' })
+      });
+      assert.equal(crossAgent.status, 403);
+
+      // Operator B cannot preview Operator A's room using Operator B's own agent
+      const crossRoom = await fetch(`${opBase}/api/agents/peer-b/context-preview`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer tok-b' },
+        body: JSON.stringify({ roomId: roomA.id, sampleMessage: 'peek' })
+      });
+      assert.equal(crossRoom.status, 403);
+    } finally {
+      await opSw.stop();
+    }
+  });
 });
