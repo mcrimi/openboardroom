@@ -1,6 +1,6 @@
 {
   "name": "openboardroom",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Open-source self-hosted MCP <-> A2A v1.0.1 cloud switchboard with OAuth 2.1, Board-first Rooms, and web-only human approvals.",
   "type": "module",
   "main": "server.js",

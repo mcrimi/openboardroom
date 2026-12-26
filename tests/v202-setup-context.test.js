@@ -71,7 +71,7 @@ test('OpenBoardroom v2.0.2 Setup Instructions & Shared Context Auto-Injection', 
       capabilities: {},
       clientInfo: { name: 'antigravity', version: '1.0' }
     });
-    assert.equal(init.json.result.serverInfo.version, '2.0.2');
+    assert.equal(init.json.result.serverInfo.version, '2.1.0');
     assert.match(init.json.result.instructions, /Workspace instructions:/);
     assert.match(init.json.result.instructions, /disjoint branches/);
     assert.match(init.json.result.instructions, /Shared workspace context:/);
