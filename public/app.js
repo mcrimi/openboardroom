@@ -1586,7 +1586,7 @@ for (const btn of document.querySelectorAll('[data-cli]')) {
 for (const btn of document.querySelectorAll('[data-mint]')) {
   btn.addEventListener('click', () => {
     const antigravity = btn.dataset.mint === 'antigravity';
-    registerAgent({
+    return registerAgent({
       id: `${btn.dataset.mint}-${crypto.randomUUID().slice(0, 12)}`,
       harness: antigravity ? 'Antigravity / Remote MCP' : 'Custom MCP',
       provider: antigravity ? 'google' : 'custom',
