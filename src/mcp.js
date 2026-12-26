@@ -1496,17 +1496,18 @@ function formatWaitOutcome({
     if (ev.type === 'agent.message.received') {
       const inboundTaskId = ev.data?.taskId || null;
       const inboundTask = inboundTaskId ? store.getTask(inboundTaskId) : null;
-      if (inboundTask && inboundTask.status.state === TASK_STATE.SUBMITTED) {
-        store.updateTaskStatus(inboundTask.id, TASK_STATE.WORKING, {
-          message: { role: ROLE.AGENT, parts: [{ text: `Picked up by ${agentId}` }] }
-        });
-      }
+      const willTransitionToWorking = Boolean(inboundTask && inboundTask.status.state === TASK_STATE.SUBMITTED);
       if (inboundTaskId) {
         const turnEvent = (room?.events || []).find(
           (e) => e.type === 'room.turn' && e.payload?.taskId === inboundTaskId
         );
         const deliveredRev = typeof turnEvent?.rev === 'number' ? turnEvent.rev : (room?.revision ?? null);
-        store.markTaskDelivered(inboundTaskId, { rev: deliveredRev });
+        store.markTaskDelivered(inboundTaskId, { rev: deliveredRev, emit: !willTransitionToWorking });
+      }
+      if (willTransitionToWorking) {
+        store.updateTaskStatus(inboundTask.id, TASK_STATE.WORKING, {
+          message: { role: ROLE.AGENT, parts: [{ text: `Picked up by ${agentId}` }] }
+        });
       }
       const text = extractMessageText(ev.data?.message);
       const expectReply = ev.data?.expectReply !== false;

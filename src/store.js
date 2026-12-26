@@ -947,11 +947,12 @@ export class SwitchboardStore extends EventEmitter {
   /**
    * V1: Records when an inbound A2A task was actually delivered/seen by its recipient agent.
    */
-  markTaskDelivered(taskId, { rev = null, at = new Date().toISOString() } = {}) {
+  markTaskDelivered(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
     const task = this.tasks.get(taskId);
     if (!task) return null;
     const room = this.contexts.get(task.contextId);
-    if (!task.deliveredAt) task.deliveredAt = at;
+    const firstDelivery = !task.deliveredAt;
+    if (firstDelivery) task.deliveredAt = at;
     if (typeof rev === 'number') {
       task.deliveredRev = rev;
     } else if (task.deliveredRev === null || task.deliveredRev === undefined) {
@@ -960,6 +961,9 @@ export class SwitchboardStore extends EventEmitter {
     task.seenAt = at;
     task.updatedAt = at;
     this.persistTask(task);
+    if (emit && firstDelivery && room) {
+      this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    }
     return task;
   }
 

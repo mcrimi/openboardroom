@@ -57,8 +57,14 @@ test('OpenBoardroom v2.0.2 Protocol, Liveness, Start-Room Prompt & Studio MCP Ap
     const taskAId = turn1.parsed.taskId;
     assert.equal(turn1.parsed.revision, 1);
 
-    // Bob receives Turn 1 -> marks taskA delivered at rev 1
+    // Bob receives Turn 1 -> marks taskA delivered at rev 1 BEFORE broadcasting WORKING room.updated
+    const observedPickups = [];
+    const onObs = (ev) => {
+      if (ev.event === 'room.updated' && ev.data?.id === roomId) observedPickups.push(ev.data);
+    };
+    hub.store.on('observer', onObs);
     const bobRecv1 = await callTool('bob-v1', 'wait', { room: roomId, waitMs: 0 });
+    hub.store.off('observer', onObs);
     assert.equal(bobRecv1.parsed.status, 'message_received');
     assert.equal(bobRecv1.parsed.taskId, taskAId);
     assert.equal(bobRecv1.parsed.revision, 1);
@@ -67,6 +73,8 @@ test('OpenBoardroom v2.0.2 Protocol, Liveness, Start-Room Prompt & Studio MCP Ap
     assert.ok(taskARecord.deliveredAt, 'taskA.deliveredAt must be recorded on delivery');
     assert.equal(taskARecord.deliveredRev, 1, 'taskA.deliveredRev must be 1');
     assert.ok(taskARecord.seenAt, 'taskA.seenAt must be recorded');
+    const broadcastTaskA = observedPickups.at(-1)?.tasks?.find((tk) => tk.id === taskAId);
+    assert.equal(broadcastTaskA?.deliveredRev, 1, 'live room.updated observer event must already carry deliveredRev=1');
 
     // Before Bob replies, Alice sends a crossed Turn 2 (rev 2, taskB) that Bob has NOT seen yet
     const turn2 = await callTool('alice-v1', 'send', {
