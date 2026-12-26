@@ -205,7 +205,7 @@ export class SwitchboardRouter {
     }
 
     const context = this.store.getOrCreateContext(effectiveContextId, {
-      participants: [fromAgent, toAgent.id],
+      participants: fromAgent === 'human-operator' ? [toAgent.id] : [fromAgent, toAgent.id],
       maxTurns
     });
     const normalizedMessage = normalizeA2AMessage(message, {
@@ -445,6 +445,8 @@ export class SwitchboardRouter {
   async deliverToTarget(task, toAgent, message) {
     if (toAgent.binding === 'websocket') {
       if (toAgent.ws && toAgent.ws.readyState === 1) {
+        const room = this.store.contexts.get(task.contextId);
+        this.store.markTaskDelivered(task.id, { rev: room?.revision ?? null, emit: false });
         this.store.updateTaskStatus(task.id, TASK_STATE.WORKING);
         const rpcFrame = {
           jsonrpc: '2.0',

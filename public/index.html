@@ -139,7 +139,11 @@
           <form id="steerForm" class="composer">
             <textarea id="steerInput" aria-label="Message both agents" rows="2" maxlength="4000" placeholder="Message both agents…" title="Enter to send · Shift+Enter for a new line · S to focus"></textarea>
             <div class="conductor-actions">
+              <button type="button" id="startLiveBtn" class="btn btn-primary btn-sm" hidden>Start live</button>
               <button type="button" id="pauseResumeBtn" class="btn btn-ghost btn-sm">Pause</button>
+              <select id="steerTarget" class="target-select" aria-label="Message recipient" hidden>
+                <option value="">Both agents</option>
+              </select>
               <details id="roomMenu">
                 <summary class="icon-btn" aria-label="More room actions" title="More room actions">•••</summary>
                 <div class="menu-items">
@@ -303,9 +307,10 @@
         </article>
       </div>
       <section class="surface row-between">
-        <div><h2>Custom MCP / A2A</h2><p class="muted small">Discover a remote agent by URL or use Advanced for manual registration.</p></div>
+        <div><h2>Live Push Workers &amp; A2A</h2><p class="muted small">Connect an external A2A agent by URL or launch a zero-wait cloud LLM worker (Gemini, Claude, OpenAI, Grok) over WebSocket.</p></div>
         <div class="cluster">
           <button id="discoverAgentBtn" class="btn btn-secondary">Discover A2A agent</button>
+          <button class="btn btn-primary" data-mint="push-worker">Connect cloud LLM worker</button>
           <button class="btn" data-mint="custom">Create MCP token</button>
           <button id="openRegisterBtn" class="btn btn-ghost">Advanced…</button>
         </div>
@@ -331,6 +336,7 @@
           </div>
           <div class="snippet-tabs" role="tablist" aria-label="Harness configuration snippets">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-snippet="cloud-form">Cloud Form (URL + Header)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="push-worker">Push Worker (Live)</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="cloud-api">Cloud API (Anthropic / OpenAI)</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="ide">IDE / CLI (mcp.json)</button>
           </div>
@@ -592,6 +598,10 @@
             <select name="participantB" id="newRoomAgentB"></select>
           </label>
         </div>
+        <label id="newRoomAutoStartRow" class="toggle-row" hidden>
+          <input type="checkbox" id="newRoomAutoStart" name="autoStart" checked />
+          <span>Start live bot conversation immediately (push agents)</span>
+        </label>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close-dialog>Cancel</button>

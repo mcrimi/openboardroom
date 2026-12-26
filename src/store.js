@@ -15,7 +15,7 @@ import {
   serializeRoomForUi
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '2.1.0';
+export const CURRENT_MCP_SERVER_VERSION = '2.2.0';
 
 export const TASK_STATE = {
   UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
@@ -509,7 +509,7 @@ export class SwitchboardStore extends EventEmitter {
         organization: provider,
         url: input.providerUrl || origin
       },
-      version: input.version || '2.1.0',
+      version: input.version || '2.2.0',
       capabilities: {
         streaming: binding === 'websocket' || binding === 'a2a-http',
         pushNotifications: true,
@@ -906,6 +906,11 @@ export class SwitchboardStore extends EventEmitter {
     agent.status = ws ? 'online' : 'offline';
     agent.lastSeenAt = new Date().toISOString();
     this.emitObserver('agent.updated', this.serializeAgent(agent));
+    for (const room of this.contexts.values()) {
+      if (!room.closed && Array.isArray(room.participants) && room.participants.includes(agentId)) {
+        this.emitObserver('room.updated', serializeRoomForUi(this, room));
+      }
+    }
     return agent;
   }
 
@@ -995,6 +1000,7 @@ export class SwitchboardStore extends EventEmitter {
         // ignore
       }
     }
+    this.emit('drain');
     return resolvers.length;
   }
 
@@ -1217,12 +1223,13 @@ export class SwitchboardStore extends EventEmitter {
 
   getOrCreateContext(contextId, { participants = [], maxTurns, ownerUid = 'local-operator', brief = null } = {}) {
     const id = contextId || `room_${crypto.randomBytes(6).toString('hex')}`;
+    const agentParticipants = participants.filter((p) => p && p !== 'human-operator');
     let ctx = this.contexts.get(id);
     if (!ctx) {
       ctx = ensureRoomFields({
         id,
         ownerUid,
-        participants: Array.from(new Set(participants.filter(Boolean))),
+        participants: Array.from(new Set(agentParticipants)),
         turnCount: 0,
         maxTurns: typeof maxTurns === 'number' && maxTurns > 0 ? maxTurns : this.settings.defaultMaxTurns,
         recentFingerprints: [],
@@ -1238,7 +1245,7 @@ export class SwitchboardStore extends EventEmitter {
       this.persistRoom(ctx);
     } else {
       ensureRoomFields(ctx, { ownerUid, brief });
-      for (const p of participants) {
+      for (const p of agentParticipants) {
         if (p && !ctx.participants.includes(p)) ctx.participants.push(p);
       }
       if (typeof maxTurns === 'number' && maxTurns > 0 && maxTurns < ctx.maxTurns) {
@@ -1667,6 +1674,7 @@ export class SwitchboardStore extends EventEmitter {
         status: task.status
       }
     });
+    this.emit('task:changed', task);
 
     this.recordTrace({
       kind: 'task.status',
@@ -1817,6 +1825,7 @@ export class SwitchboardStore extends EventEmitter {
     }
     this.persistInbox(agentId);
     this.emit(`inbox:${agentId}`, item);
+    this.emit('inbox:any', { agentId, item });
     return item;
   }
 

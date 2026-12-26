@@ -44,6 +44,9 @@ export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = nul
   if (ctx.inviteExpiresAt === undefined) ctx.inviteExpiresAt = null;
   if (typeof ctx.retentionDays !== 'number') ctx.retentionDays = 14;
   if (ctx.stayOpenUntil === undefined) ctx.stayOpenUntil = null;
+  if (typeof ctx.liveRelay !== 'boolean') ctx.liveRelay = false;
+  if (ctx.liveLastSpeaker === undefined) ctx.liveLastSpeaker = null;
+  if (ctx.livePreferredTarget === undefined) ctx.livePreferredTarget = null;
   return ctx;
 }
 
@@ -877,10 +880,17 @@ export function serializeRoomForUi(store, room) {
   const participants = (room.participants || []).map((id) => {
     const a = store.getAgent(id);
     const presence = store.getAgentPresence(id);
+    const binding = a?.binding || 'mcp-pull';
+    const push = isPushBinding(binding);
+    const pushReady = (binding === 'a2a-http' && Boolean(a?.endpointUrl)) ||
+      (binding === 'websocket' && Boolean(a?.ws && a.ws.readyState === 1));
     return {
       id,
       name: a?.card?.name || id,
       provider: a?.provider || 'custom',
+      binding,
+      push,
+      pushReady,
       simulated: Boolean(a?.simulated),
       model: a?.model || null,
       harness: a?.harness || null,
@@ -946,6 +956,8 @@ export function serializeRoomForUi(store, room) {
     closed: Boolean(room.closed),
     closedBy: room.closedBy || null,
     closedAt: room.closedAt || null,
+    liveRelay: Boolean(room.liveRelay),
+    pushParticipantsReady: participants.filter((p) => p.pushReady).map((p) => p.id),
     bucket,
     liveness,
     participants,

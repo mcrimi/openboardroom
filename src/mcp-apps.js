@@ -906,7 +906,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '2.1.0' },
+    appInfo: { name: 'openboardroom-room-card', version: '2.2.0' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

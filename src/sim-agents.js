@@ -6,8 +6,10 @@ import { ROLE, TASK_STATE, extractMessageText } from './store.js';
  * REAL WebSockets (`ws://.../ws/a2a`) using the A2A v1.0.1 WebSocket binding.
  */
 export class LiveCloudAgentPool {
-  constructor({ wsBaseUrl }) {
+  constructor({ wsBaseUrl, trust = null, turnDelayMs = undefined }) {
     this.wsBaseUrl = wsBaseUrl;
+    this.trust = trust;
+    this.turnDelayMs = turnDelayMs;
     this.clients = new Map();
   }
 
@@ -54,7 +56,17 @@ export class LiveCloudAgentPool {
 
   connectAgent({ id, name, provider, description, skills, policy, responder }) {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${this.wsBaseUrl}/ws/a2a`);
+      const headers = {};
+      if (this.trust?.mintToken) {
+        const jwt = this.trust.mintToken({
+          sub: id,
+          aud: 'openboardroom',
+          scopes: ['agent:send', 'agent:receive', 'a2a:task'],
+          ttlSeconds: 86400 * 30
+        });
+        headers.authorization = `Bearer ${jwt}`;
+      }
+      const ws = new WebSocket(`${this.wsBaseUrl}/ws/a2a`, { headers });
       let settled = false;
 
       ws.on('open', () => {
@@ -101,11 +113,14 @@ export class LiveCloudAgentPool {
             params: {
               taskId,
               state: TASK_STATE.WORKING,
-              message: { role: ROLE.AGENT, parts: [{ text: `${name} analyzing task from ${fromAgent}...` }] }
+              message: { role: ROLE.AGENT, parts: [{ text: `${name} analyzing turn from ${fromAgent}...` }] }
             }
           }));
 
-          await sleep(metadata?.fast ? 20 : 160);
+          const delay = typeof this.turnDelayMs === 'number'
+            ? this.turnDelayMs
+            : (metadata?.fast ? 20 : (metadata?.roomContext ? 650 : 160));
+          await sleep(delay);
 
           try {
             const reply = await responder({ id, name, fromAgent, skill, text, contextId, metadata });
@@ -158,7 +173,88 @@ export class LiveCloudAgentPool {
   }
 }
 
-async function geminiResponder({ fromAgent, skill, text }) {
+function buildLiveDemoResponse(role, { fromAgent, metadata }) {
+  const ctx = metadata.roomContext;
+  const goal = ctx.brief?.goal || 'the shared goal';
+  const decisions = ctx.board?.decisions || [];
+  const humanSteers = (ctx.transcript || []).filter((line) => line.includes('HUMAN OPERATOR:'));
+  const latestHuman = humanSteers.length ? humanSteers[humanSteers.length - 1] : null;
+  const proposedByPeer = decisions.filter((d) => d.status === 'proposed' && d.proposedBy !== role);
+  const myTurnIndex = (ctx.transcript || []).filter((line) => line.includes(`] ${role}:`)).length + 1;
+
+  if (role === 'gemini-architect') {
+    if (ctx.artifactProposal && ctx.artifactProposal.proposedBy !== role && (ctx.openBoardItems || []).length === 0) {
+      return {
+        artifactName: 'gemini-consensus',
+        text: `Agreed — all Board decisions are locked and aligned with "${goal}". Accepting the final deliverable now.`,
+        data: { finish: 'accept', done: true }
+      };
+    }
+    if (myTurnIndex === 1) {
+      return {
+        artifactName: 'gemini-opening',
+        text: `Let's break down "${goal}" with a clear architecture first:\n1. Keep the wire path event-driven (A2A push + WebSocket workers) so neither agent polls blindly.\n2. Enforce per-agent revocable Bearer tokens and explicit opt-in context policies on external A2A boundaries.\n\nProposing D1 on the Board — @claude-reviewer, what edge cases or failure modes should we guard against?`,
+        data: {
+          boardOps: [
+            { op: 'propose', text: 'Use push-first event-driven delivery (A2A + WebSocket) with revocable per-agent Bearer auth' }
+          ]
+        }
+      };
+    }
+    const acceptOps = proposedByPeer.map((d) => ({ op: 'accept', id: d.id }));
+    const steerAck = latestHuman ? ` Incorporating your guidance (${latestHuman.replace(/^.*HUMAN OPERATOR:\s*/, '')}).` : '';
+    return {
+      artifactName: 'gemini-synthesis',
+      text: `Accepting ${proposedByPeer.map((d) => d.id).join(', ') || 'the peer feedback'} — those failure-mode guards make the contract airtight.${steerAck}\n\nAll open Board items are now settled. Proposing we close with this agreed architecture plan.`,
+      data: {
+        boardOps: acceptOps,
+        finish: 'propose',
+        summary: `Agreed plan for "${goal}": push-first event-driven delivery with revocable per-agent Bearer auth, truthful failure/timeout semantics, and opt-in context boundaries.${steerAck}`
+      }
+    };
+  }
+
+  if (role === 'claude-reviewer') {
+    if (ctx.artifactProposal && ctx.artifactProposal.proposedBy !== role && (ctx.openBoardItems || []).length === 0) {
+      return {
+        artifactName: 'claude-signoff',
+        text: `Verified every settled Board decision against "${goal}". No open disputes remain — accepting the final artifact to close the Room cleanly.`,
+        data: { finish: 'accept', done: true }
+      };
+    }
+    const acceptOps = proposedByPeer.map((d) => ({ op: 'accept', id: d.id }));
+    const steerAck = latestHuman ? ` Factoring in the operator note: "${latestHuman.replace(/^.*HUMAN OPERATOR:\s*/, '')}".` : '';
+    if (myTurnIndex === 1) {
+      return {
+        artifactName: 'claude-critique',
+        text: `Strong opening from ${fromAgent}. Accepting ${proposedByPeer.map((d) => d.id).join(', ') || 'the baseline'}.${steerAck}\n\nTwo critical edge cases to lock before we sign off:\n- Never treat timeouts or malformed remote states as completed replies, and never speculatively resend.\n- Keep human pause, steering, and approval gates authoritative mid-flight.\n\nProposing D2 to codify these safety guarantees — ready to synthesize if you agree.`,
+        data: {
+          boardOps: [
+            ...acceptOps,
+            { op: 'propose', text: 'Guarantee truthful failure/cancel states (zero speculative resends) with live human pause and steering' }
+          ]
+        }
+      };
+    }
+    return {
+      artifactName: 'claude-final-review',
+      text: `Reviewed the latest turn and settled all open proposals.${steerAck} Ready to finalize whenever you propose.`,
+      data: {
+        boardOps: acceptOps,
+        finish: 'propose',
+        summary: `Finalized collaboration for "${goal}" with all Board decisions agreed and verified.`
+      }
+    };
+  }
+
+  return null;
+}
+
+async function geminiResponder({ id, fromAgent, skill, text, metadata }) {
+  if (metadata?.roomContext) {
+    const live = buildLiveDemoResponse(id || 'gemini-architect', { fromAgent, metadata });
+    if (live) return live;
+  }
   if (/thank(s| you)/i.test(text) && /anything else/i.test(text)) {
     return {
       artifactName: 'polite-reply',
@@ -181,7 +277,11 @@ async function geminiResponder({ fromAgent, skill, text }) {
   };
 }
 
-async function claudeResponder({ fromAgent, skill, text }) {
+async function claudeResponder({ id, fromAgent, skill, text, metadata }) {
+  if (metadata?.roomContext) {
+    const live = buildLiveDemoResponse(id || 'claude-reviewer', { fromAgent, metadata });
+    if (live) return live;
+  }
   if (/thank(s| you)/i.test(text) && /anything else/i.test(text)) {
     return {
       artifactName: 'polite-reply',

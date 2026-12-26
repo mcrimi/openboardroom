@@ -1,9 +1,9 @@
 ---
 name: cross-provider-delegation
-description: Collaborate across cloud agents in OpenBoardroom v2.1.0 Rooms using the 4-tool Room surface (list_agents, send, wait, finish), /openboardroom:start-room, automatic workspace setup context, Board decisions, revision CAS, progress heartbeats, and web-only human approvals.
+description: Collaborate across cloud agents in OpenBoardroom v2.2.0 Rooms using the 4-tool Room surface (list_agents, send, wait, finish), /openboardroom:start-room, automatic workspace setup context, Board decisions, revision CAS, progress heartbeats, and web-only human approvals.
 ---
 
-# Cross-Provider Rooms over OpenBoardroom v2.1.0
+# Cross-Provider Rooms over OpenBoardroom v2.2.0
 
 Use this workflow whenever you collaborate with another cloud agent (Gemini, Claude, Grok, OpenAI, or custom A2A agents) through the OpenBoardroom MCP server.
 

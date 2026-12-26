@@ -25,13 +25,24 @@ import {
   holdStaleDraft,
   normalizeBrief,
   normalizeStructuredArtifact,
-  recordAgentSeenRevision
+  recordAgentSeenRevision,
+  serializeRoomForUi
 } from './rooms.js';
 import {
   formatSecretBlockMessage,
   sanitizeLabel,
   scanTextForSecrets
 } from './security.js';
+import {
+  MCP_EVENTS_CATALOG,
+  VALID_EVENT_NAMES,
+  clientDeclaresExtension,
+  formatSep2663Task,
+  matchesEventFilter,
+  streamMcpSubscriptions,
+  streamSep3415Events,
+  toEventOccurrence
+} from './mcp-frontier.js';
 
 export const MCP_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MCP_VERSIONS = [
@@ -313,45 +324,7 @@ const MCP_PROMPTS = [
   }
 ];
 
-const MCP_EVENTS = [
-  {
-    name: 'agent.message.received',
-    description: 'Emitted when another cloud agent sends a Room turn / A2A task to you.'
-  },
-  {
-    name: 'human.steer',
-    description: 'Emitted when the human operator steers the Room or locks a Board decision.'
-  },
-  {
-    name: 'room.paused',
-    description: 'Emitted when the human operator pauses the Room.'
-  },
-  {
-    name: 'room.resumed',
-    description: 'Emitted when the human operator resumes the Room.'
-  },
-  {
-    name: 'artifact.proposed',
-    description: 'Emitted when a peer proposes a structured closing Artifact for agreement.'
-  },
-  {
-    name: 'task.completed',
-    description: 'Emitted when a delegated A2A task reaches TASK_STATE_COMPLETED.'
-  },
-  {
-    name: 'task.input_required',
-    description: 'Emitted when a task needs input, including web-only human approval.'
-  },
-  { name: 'task.auth_required', description: 'A task needs authentication.' },
-  { name: 'task.failed', description: 'A task failed.' },
-  { name: 'task.rejected', description: 'A task was rejected.' },
-  { name: 'task.canceled', description: 'A task was canceled.' },
-  { name: 'task.status.updated', description: 'A task changed state.' },
-  {
-    name: 'conversation.ended',
-    description: 'Emitted when the active Room closes cleanly.'
-  }
-];
+const MCP_EVENTS = MCP_EVENTS_CATALOG;
 
 // The store's legacy default omits newer interruption and poll-bound events.
 const WAIT_EVENT_TYPES = [...MCP_EVENTS.map(({ name }) => name), 'room.deleted'];
@@ -364,6 +337,7 @@ const AUTO_REGISTER_METHODS = new Set([
   'prompts/get',
   'events/poll',
   'events/stream',
+  'subscriptions/listen',
   'skills/list',
   'resources/list'
 ]);
@@ -513,7 +487,8 @@ export async function handleMcpRequest({
   router,
   trust,
   baseUrl,
-  requireMcpAuth = false
+  requireMcpAuth = false,
+  webhookManager = null
 }) {
   if (Array.isArray(body)) {
     if (body.length === 0) {
@@ -535,7 +510,7 @@ export async function handleMcpRequest({
     };
     for (const item of body) {
       if (item && item.id === undefined) continue;
-      const single = await processSingleMcpRpc({ body: item, req, store, router, trust, baseUrl, requireMcpAuth });
+      const single = await processSingleMcpRpc({ body: item, req, store, router, trust, baseUrl, requireMcpAuth, webhookManager });
       if (single.headers?.['mcp-session-id']) {
         batchHeaders['mcp-session-id'] = single.headers['mcp-session-id'];
       }
@@ -574,6 +549,21 @@ export async function handleMcpRequest({
       }
     });
   }
+  if (
+    headerName &&
+    (body.method === 'tasks/get' || body.method === 'tasks/update' || body.method === 'tasks/cancel') &&
+    body.params?.taskId &&
+    headerName !== body.params.taskId
+  ) {
+    return sendJson(res, 400, {
+      jsonrpc: '2.0',
+      id: body.id ?? null,
+      error: {
+        code: -32020,
+        message: `HeaderMismatch: Mcp-Name '${headerName}' does not match taskId '${body.params.taskId}'.`
+      }
+    });
+  }
 
   const negotiatedHeaderVersion = negotiateProtocolVersion(
     body.params?.protocolVersion,
@@ -608,6 +598,14 @@ export async function handleMcpRequest({
         'www-authenticate': `Bearer resource_metadata="${baseUrl.replace(/\/$/, '')}/.well-known/oauth-protected-resource"`
       } : {});
     }
+    const requestedName = body.params?.name || body.params?.event_type || body.params?.eventType || null;
+    if (requestedName && !requestedName.endsWith('*') && !VALID_EVENT_NAMES.has(requestedName)) {
+      return sendJson(res, 404, {
+        jsonrpc: '2.0',
+        id: body.id ?? null,
+        error: { code: -32002, message: `Unknown MCP event type: '${requestedName}'.`, data: { kind: 'event' } }
+      }, { 'mcp-protocol-version': negotiatedHeaderVersion });
+    }
     if (caller.shouldAutoRegister) {
       store.ensureMcpAgent({
         agentId: caller.agentId,
@@ -617,14 +615,55 @@ export async function handleMcpRequest({
       });
     }
     logMcp(req, body.method, negotiatedHeaderVersion, 200);
-    return streamMcpEventsSse({
+    return streamSep3415Events({
       req,
       res,
       store,
       agentId: caller.agentId,
+      eventName: requestedName,
+      args: body.params?.arguments || null,
       cursor: body.params?.cursor ?? null,
-      eventType: body.params?.event_type || body.params?.eventType || null,
-      rpcId: body.id ?? null
+      maxAgeMs: body.params?.maxAgeMs ?? null,
+      heartbeatMs: body.params?.heartbeatMs ?? 20000,
+      rpcId: body.id ?? null,
+      protocolVersion: negotiatedHeaderVersion
+    });
+  }
+
+  if (body.method === 'subscriptions/listen') {
+    const url = new URL(req.url, baseUrl);
+    const caller = resolveMcpCaller({ req, url, params: body.params || {}, method: body.method, store, trust, requireMcpAuth });
+    if (caller.error) {
+      const status = caller.status || 401;
+      logMcp(req, body.method, negotiatedHeaderVersion, status);
+      return sendJson(res, status, {
+        jsonrpc: '2.0',
+        id: body.id ?? null,
+        error: { code: status === 403 ? -32003 : -32001, message: caller.error }
+      }, status === 401 ? {
+        'www-authenticate': `Bearer resource_metadata="${baseUrl.replace(/\/$/, '')}/.well-known/oauth-protected-resource"`
+      } : {});
+    }
+    if (caller.shouldAutoRegister) {
+      store.ensureMcpAgent({
+        agentId: caller.agentId,
+        ownerUid: caller.ownerUid,
+        userAgent: req.headers['user-agent'] || '',
+        baseUrl
+      });
+    }
+    logMcp(req, body.method, negotiatedHeaderVersion, 200);
+    return streamMcpSubscriptions({
+      req,
+      res,
+      store,
+      caller,
+      params: body.params || {},
+      rpcId: body.id ?? null,
+      baseUrl,
+      canCallerAccessRoom,
+      canCallerAccessTaskFn: (task) => canCallerAccessTaskForMcp(caller, task, store),
+      protocolVersion: negotiatedHeaderVersion
     });
   }
 
@@ -634,7 +673,7 @@ export async function handleMcpRequest({
   };
   res.on('close', onResClose);
   try {
-    const outcome = await processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal: ac.signal, requireMcpAuth });
+    const outcome = await processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal: ac.signal, requireMcpAuth, webhookManager });
     if (res.writableEnded || ac.signal.aborted) return;
     logMcp(req, body.method, outcome.version, outcome.status);
     return sendJson(res, outcome.status, outcome.payload, outcome.headers);
@@ -643,7 +682,7 @@ export async function handleMcpRequest({
   }
 }
 
-async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal = null, requireMcpAuth = false }) {
+async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal = null, requireMcpAuth = false, webhookManager = null }) {
   const { id = null, method, params = {} } = body;
   const url = new URL(req.url, baseUrl);
   const caller = resolveMcpCaller({ req, url, params, method, store, trust, requireMcpAuth });
@@ -716,14 +755,14 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               capabilities: {
                 tools: { listChanged: true },
                 prompts: { listChanged: false },
-                resources: { listChanged: false },
+                resources: { subscribe: true, listChanged: false },
                 extensions: {
                   [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
                   [MCP_SKILLS_EXTENSION_ID]: { directoryRead: true },
                   ...(isModern
                     ? {
-                        'io.modelcontextprotocol/tasks': { version: '2026-07-28' },
-                        'io.modelcontextprotocol/events': { version: 'sep-3415', modes: ['poll', 'stream'] }
+                        'io.modelcontextprotocol/tasks': {},
+                        'io.modelcontextprotocol/events': { listChanged: false }
                       }
                     : {})
                 }
@@ -762,12 +801,12 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               capabilities: {
                 tools: { listChanged: true },
                 prompts: { listChanged: false },
-                resources: { listChanged: false },
+                resources: { subscribe: true, listChanged: false },
                 extensions: {
                   [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
                   [MCP_SKILLS_EXTENSION_ID]: { directoryRead: true },
-                  'io.modelcontextprotocol/tasks': { version: '2026-07-28' },
-                  'io.modelcontextprotocol/events': { version: 'sep-3415', modes: ['poll', 'stream'] }
+                  'io.modelcontextprotocol/tasks': {},
+                  'io.modelcontextprotocol/events': { listChanged: false }
                 }
               },
               instructions: appendWorkspaceSetup(
@@ -927,6 +966,13 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             result: {
               resourceTemplates: [
                 {
+                  uriTemplate: 'room://{roomId}',
+                  name: 'room-state',
+                  title: 'Live Room Brief, Board & Transcript',
+                  description: 'Read live Room state and subscribe to updates via MCP 2026-07-28 subscriptions/listen.',
+                  mimeType: 'application/json'
+                },
+                {
                   uriTemplate: 'room://{roomId}/attachments/{attId}',
                   name: 'room-attachment',
                   title: 'Room Brief Attachment',
@@ -955,6 +1001,50 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             version: negotiatedVersion,
             headers: responseHeaders,
             payload: { jsonrpc: '2.0', id, result: skillRes }
+          };
+        }
+
+        const roomStateMatch = typeof uri === 'string'
+          ? /^room:\/\/([^/]+)$/.exec(uri)
+          : null;
+        if (roomStateMatch) {
+          const roomId = decodeURIComponent(roomStateMatch[1]);
+          const room = store.contexts.get(roomId);
+          if (!room) {
+            return {
+              status: 404,
+              version: negotiatedVersion,
+              headers: responseHeaders,
+              payload: { jsonrpc: '2.0', id, error: { code: -32002, message: `Room '${roomId}' not found.` } }
+            };
+          }
+          if (!canCallerAccessRoom(room, caller.agentId, caller.ownerUid)) {
+            return {
+              status: 403,
+              version: negotiatedVersion,
+              headers: responseHeaders,
+              payload: { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: you do not have access to this Room.' } }
+            };
+          }
+          const snapshot = serializeRoomForUi(store, room);
+          return {
+            status: 200,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri,
+                    mimeType: 'application/json',
+                    text: JSON.stringify(snapshot, null, 2),
+                    _meta: { roomId: room.id, revision: room.revision, closed: Boolean(room.closed) }
+                  }
+                ]
+              }
+            }
           };
         }
 
@@ -1099,9 +1189,11 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         if (caller.agentId && caller.agentId !== 'mcp-client') {
           store.recordAgentToolCall(caller.agentId, { toolVersion: CURRENT_MCP_SERVER_VERSION });
         }
+        const rawArgs = params.arguments === undefined ? {} : params.arguments;
+        const supportsSep2663Tasks = clientDeclaresExtension(params, 'io.modelcontextprotocol/tasks');
         const result = await executeMcpTool({
           name: params.name,
-          args: params.arguments === undefined ? {} : params.arguments,
+          args: rawArgs,
           callerAgentId: caller.agentId,
           callerOwnerUid: caller.ownerUid,
           callerAuth: caller.authMethod,
@@ -1111,6 +1203,48 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           store,
           router
         });
+
+        // SEP-2663 server-directed async CreateTaskResult ONLY when client explicitly declared io.modelcontextprotocol/tasks
+        // AND the send call created an open non-terminal task with waitMs === 0
+        if (
+          supportsSep2663Tasks &&
+          params.name === 'send' &&
+          rawArgs?.waitMs === 0 &&
+          result?.structuredContent?.taskId
+        ) {
+          const createdTask = store.getTask(result.structuredContent.taskId);
+          if (
+            createdTask &&
+            (createdTask.status.state === TASK_STATE.SUBMITTED ||
+              createdTask.status.state === TASK_STATE.WORKING ||
+              createdTask.status.state === TASK_STATE.INPUT_REQUIRED)
+          ) {
+            const detailed = formatSep2663Task(
+              { ...store.serializeA2ATask(createdTask), createdAt: createdTask.createdAt },
+              { baseUrl, includeResultType: false }
+            );
+            return {
+              status: 200,
+              version: negotiatedVersion,
+              headers: responseHeaders,
+              payload: {
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  resultType: 'task',
+                  taskId: detailed.taskId,
+                  status: detailed.status,
+                  ...(detailed.statusMessage ? { statusMessage: detailed.statusMessage } : {}),
+                  createdAt: detailed.createdAt,
+                  lastUpdatedAt: detailed.lastUpdatedAt,
+                  ttlMs: detailed.ttlMs,
+                  pollIntervalMs: detailed.pollIntervalMs
+                }
+              }
+            };
+          }
+        }
+
         return {
           status: 200,
           version: negotiatedVersion,
@@ -1119,37 +1253,108 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         };
       }
 
-      // MCP Tasks Extension (2026-07-28 / SEP-2663)
+      // MCP Tasks Extension (2026-07-28 / SEP-2663 + backward-compatible projection)
       case 'tasks/get': {
-        const task = store.getTask(params.taskId || params.id);
-        if (!task) {
+        const sep2663 = clientDeclaresExtension(params, 'io.modelcontextprotocol/tasks');
+        let task = store.getTask(params.taskId || params.id);
+        if (!task || !canCallerAccessTaskForMcp(caller, task, store)) {
           return {
             status: 404,
             version: negotiatedVersion,
             headers: responseHeaders,
-            payload: { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } }
+            payload: { jsonrpc: '2.0', id, error: { code: sep2663 ? -32602 : -32001, message: 'Task not found.' } }
           };
+        }
+        let resolvedTask = task;
+        if (sep2663 && task.metadata?.supersededByTaskId) {
+          const followUp = store.getTask(task.metadata.supersededByTaskId);
+          if (followUp) resolvedTask = followUp;
+        }
+        if (
+          resolvedTask.metadata?.remoteTaskId &&
+          (resolvedTask.status.state === TASK_STATE.WORKING || resolvedTask.status.state === TASK_STATE.SUBMITTED) &&
+          router?.refreshExternalTask
+        ) {
+          await router.refreshExternalTask(resolvedTask.id);
+          resolvedTask = store.getTask(resolvedTask.id) || resolvedTask;
+        }
+        const serialized = store.serializeA2ATask(resolvedTask);
+        const sepTask = sep2663
+          ? {
+              ...formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: true }),
+              taskId: task.id
+            }
+          : null;
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: {
+            jsonrpc: '2.0',
+            id,
+            result: sep2663 ? sepTask : mapA2ATaskToMcpTask(serialized)
+          }
+        };
+      }
+
+      case 'tasks/update': {
+        const task = store.getTask(params.taskId || params.id);
+        if (!task || !canCallerAccessTaskForMcp(caller, task, store)) {
+          return {
+            status: 404,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: { jsonrpc: '2.0', id, error: { code: -32602, message: 'Task not found.' } }
+          };
+        }
+        if (task.pendingApproval) {
+          return {
+            status: 403,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: {
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32003,
+                message: 'Web-only human approval cannot be fulfilled via MCP tasks/update. Resolve it on the OpenBoardroom Studio page.'
+              }
+            }
+          };
+        }
+        if (task.status.state === TASK_STATE.INPUT_REQUIRED && params.inputResponses && typeof params.inputResponses === 'object') {
+          const expectedKey = `input_${task.id}`;
+          const entry = params.inputResponses[expectedKey] || Object.values(params.inputResponses)[0];
+          const textReply = typeof entry?.content?.reply === 'string'
+            ? entry.content.reply
+            : (typeof entry?.content?.input === 'string'
+                ? entry.content.input
+                : (typeof entry === 'string' ? entry : ''));
+          if (textReply.trim()) {
+            await router.sendMessage({
+              fromAgent: caller.agentId,
+              callerAuth: caller.authMethod,
+              callerOwnerUid: caller.ownerUid,
+              toAgentId: task.toAgent,
+              contextId: task.contextId,
+              message: { role: ROLE.USER, parts: [{ text: textReply.trim() }] },
+              originProtocol: 'mcp',
+              returnImmediately: true,
+              forceNew: true
+            });
+          }
         }
         return {
           status: 200,
           version: negotiatedVersion,
           headers: responseHeaders,
-          payload: { jsonrpc: '2.0', id, result: mapA2ATaskToMcpTask(store.serializeA2ATask(task)) }
+          payload: { jsonrpc: '2.0', id, result: { resultType: 'complete' } }
         };
       }
 
       case 'tasks/list': {
+        const sep2663 = clientDeclaresExtension(params, 'io.modelcontextprotocol/tasks');
         const tasks = store.listTasks({ agentId: caller.agentId, limit: params.limit || 25 });
-        return {
-          status: 200,
-          version: negotiatedVersion,
-          headers: responseHeaders,
-          payload: { jsonrpc: '2.0', id, result: { tasks: tasks.map(mapA2ATaskToMcpTask) } }
-        };
-      }
-
-      case 'tasks/cancel': {
-        const outcome = await router.cancelTask(params.taskId || params.id, params.reason);
         return {
           status: 200,
           version: negotiatedVersion,
@@ -1158,27 +1363,157 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             jsonrpc: '2.0',
             id,
             result: {
-              ...mapA2ATaskToMcpTask(outcome.task),
-              cancelState: outcome.cancelState,
-              confirmed: outcome.confirmed,
-              cancelMessage: outcome.message
+              ...(sep2663 ? { resultType: 'complete' } : {}),
+              tasks: tasks.map((t) => (sep2663 ? formatSep2663Task(t, { baseUrl, includeResultType: false }) : mapA2ATaskToMcpTask(t)))
             }
           }
         };
       }
 
-      // MCP Events Extension (SEP-3415)
+      case 'tasks/cancel': {
+        const sep2663 = clientDeclaresExtension(params, 'io.modelcontextprotocol/tasks');
+        const existing = store.getTask(params.taskId || params.id);
+        if (!existing || !canCallerAccessTaskForMcp(caller, existing, store)) {
+          return {
+            status: 404,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: { jsonrpc: '2.0', id, error: { code: sep2663 ? -32602 : -32001, message: 'Task not found.' } }
+          };
+        }
+        const outcome = await router.cancelTask(existing.id, params.reason);
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: {
+            jsonrpc: '2.0',
+            id,
+            result: sep2663
+              ? { resultType: 'complete' }
+              : {
+                  ...mapA2ATaskToMcpTask(outcome.task),
+                  cancelState: outcome.cancelState,
+                  confirmed: outcome.confirmed,
+                  cancelMessage: outcome.message
+                }
+          }
+        };
+      }
+
+      // MCP Events Extension (SEP-3415 — Poll, Push, and Webhook)
       case 'events/list':
-        return { status: 200, version: negotiatedVersion, headers: responseHeaders, payload: { jsonrpc: '2.0', id, result: { events: MCP_EVENTS } } };
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: {
+            jsonrpc: '2.0',
+            id,
+            result: { resultType: 'complete', events: MCP_EVENTS }
+          }
+        };
 
       case 'events/poll': {
+        const eventName = params.name || params.event_type || params.eventType || null;
+        if (eventName && !eventName.endsWith('*') && !VALID_EVENT_NAMES.has(eventName)) {
+          return {
+            status: 404,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32002, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
+            }
+          };
+        }
+        const maxEvents = Math.max(1, Math.min(100, Number(params.maxEvents) || 25));
         const pollResult = store.pollInboxEvents(caller.agentId, {
           cursor: params.cursor ?? null,
-          eventType: params.event_type || params.eventType || null,
-          maxEvents: params.maxEvents || 25,
+          eventType: eventName,
+          maxEvents: maxEvents + 1,
           includeBacklogOnNull: Boolean(params.includeBacklog)
         });
-        return { status: 200, version: negotiatedVersion, headers: responseHeaders, payload: { jsonrpc: '2.0', id, result: pollResult } };
+        const filtered = pollResult.events.filter((ev) =>
+          matchesEventFilter(ev, { eventName, args: params.arguments || null, maxAgeMs: params.maxAgeMs ?? null })
+        );
+        const hasMore = filtered.length > maxEvents;
+        const page = hasMore ? filtered.slice(0, maxEvents) : filtered;
+        const pageCursor = hasMore && page.length > 0 ? page[page.length - 1].cursor : pollResult.cursor;
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              resultType: 'complete',
+              events: page.map((ev) => toEventOccurrence(ev, { includeCursor: false })),
+              cursor: pageCursor,
+              truncated: pollResult.truncated,
+              hasMore,
+              nextPollMs: page.length > 0 ? 3000 : 10000
+            }
+          }
+        };
+      }
+
+      case 'events/subscribe': {
+        if (!webhookManager) {
+          return {
+            status: 501,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: { jsonrpc: '2.0', id, error: { code: -32601, message: 'Webhook event subscriptions are not configured on this server.' } }
+          };
+        }
+        const principal = caller.authMethod === 'verified-bearer'
+          ? `${caller.ownerUid || 'local'}:${caller.agentId}`
+          : (requireMcpAuth ? null : (caller.agentId && caller.agentId !== 'mcp-client' ? `local:${caller.agentId}` : null));
+        const subResult = await webhookManager.subscribe({
+          principal,
+          agentId: caller.agentId,
+          name: params.name,
+          args: params.arguments || {},
+          delivery: params.delivery || {},
+          cursor: params.cursor ?? null,
+          maxAgeMs: params.maxAgeMs ?? null,
+          ttlMs: params.ttlMs
+        });
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: { jsonrpc: '2.0', id, result: subResult }
+        };
+      }
+
+      case 'events/unsubscribe': {
+        if (!webhookManager) {
+          return {
+            status: 501,
+            version: negotiatedVersion,
+            headers: responseHeaders,
+            payload: { jsonrpc: '2.0', id, error: { code: -32601, message: 'Webhook event subscriptions are not configured on this server.' } }
+          };
+        }
+        const principal = caller.authMethod === 'verified-bearer'
+          ? `${caller.ownerUid || 'local'}:${caller.agentId}`
+          : (requireMcpAuth ? null : (caller.agentId && caller.agentId !== 'mcp-client' ? `local:${caller.agentId}` : null));
+        const unsubResult = webhookManager.unsubscribe({
+          principal,
+          name: params.name,
+          args: params.arguments || {},
+          delivery: params.delivery || {}
+        });
+        return {
+          status: 200,
+          version: negotiatedVersion,
+          headers: responseHeaders,
+          payload: { jsonrpc: '2.0', id, result: unsubResult }
+        };
       }
 
       default:
@@ -1209,6 +1544,16 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
       }
     };
   }
+}
+
+function canCallerAccessTaskForMcp(caller, task, store) {
+  if (!task) return false;
+  if (task.fromAgent === caller.agentId || task.toAgent === caller.agentId) return true;
+  if (!caller.ownerUid || caller.ownerUid === 'local-operator') return true;
+  const fromAgent = store.getAgent(task.fromAgent);
+  const toAgent = store.getAgent(task.toAgent);
+  const taskOwner = task.metadata?.callerOwnerUid || fromAgent?.ownerUid || toAgent?.ownerUid || 'local-operator';
+  return taskOwner === caller.ownerUid;
 }
 
 function canCallerAccessRoom(room, callerAgentId, callerOwnerUid) {
@@ -2979,57 +3324,16 @@ export function mapA2ATaskToMcpTask(a2aTask) {
 }
 
 export function streamMcpEventsSse({ req, res, store, agentId, cursor = null, eventType = null, rpcId = null }) {
-  res.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-cache, no-transform',
-    connection: 'keep-alive',
-    'mcp-protocol-version': MCP_PROTOCOL_VERSION
+  return streamSep3415Events({
+    req,
+    res,
+    store,
+    agentId,
+    eventName: eventType,
+    cursor,
+    rpcId,
+    protocolVersion: MCP_PROTOCOL_VERSION
   });
-
-  const emitSseEvent = (ev) => {
-    const payload = rpcId !== null
-      ? { jsonrpc: '2.0', id: rpcId, result: { event: ev, cursor: ev.cursor } }
-      : { jsonrpc: '2.0', method: 'notifications/events/event', params: { event: ev, cursor: ev.cursor } };
-    res.write(`id: ${ev.cursor}\nevent: ${ev.type}\ndata: ${JSON.stringify(payload)}\n\n`);
-  };
-
-  // SEP-3415 stream activation notice
-  res.write(
-    `data: ${JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'notifications/events/active',
-      params: { agentId, cursor: store.getInboxCursor(agentId) }
-    })}\n\n`
-  );
-
-  if (cursor !== null) {
-    const replay = store.pollInboxEvents(agentId, { cursor, eventType, maxEvents: 100 });
-    for (const ev of replay.events) emitSseEvent(ev);
-  }
-
-  const onInbox = (item) => {
-    if (!eventType || item.type === eventType || (eventType.endsWith('*') && item.type.startsWith(eventType.slice(0, -1)))) {
-      emitSseEvent({
-        id: item.id,
-        type: item.type,
-        timestamp: item.timestamp,
-        cursor: item.cursor,
-        data: item.data
-      });
-    }
-  };
-
-  const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
-  }, 15000);
-
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    store.off(`inbox:${agentId}`, onInbox);
-  };
-
-  store.on(`inbox:${agentId}`, onInbox);
-  req.on('close', cleanup);
 }
 
 function logMcp(req, method, version, status) {

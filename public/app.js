@@ -13,7 +13,7 @@ const state = {
   settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false, defaultInstructions: '', defaultContext: '' },
   endpoints: { mcp: '', a2a: '', a2aCard: '', a2aWs: '' },
   persistenceKind: 'memory',
-  currentServerVersion: '2.1.0',
+  currentServerVersion: '2.2.0',
   authRequired: false,
   firebaseAuth: null,
   firebaseProvider: null,
@@ -799,11 +799,14 @@ function renderRoom() {
 
   // Participants & Honest Presence
   els.roomParticipants.innerHTML = (room.participants || []).map((p) => {
-    const cls = p.presence === 'listening' ? 'pill-live' : '';
+    const cls = (p.presence === 'listening' || p.pushReady) ? 'pill-live' : '';
     const seen = p.seenRevision ? ` · Seen rev ${p.seenRevision}` : '';
     const model = p.model ? ` (${p.model})` : '';
-    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span><span><strong>${escapeHtml(p.id)}</strong>${p.simulated ? ' · Demo' : ''}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span></span>`;
-  }).join('') + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
+    const mode = p.pushReady ? ' · Push' : '';
+    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span><span><strong>${escapeHtml(p.id)}</strong>${p.simulated ? ' · Demo' : ''}${escapeHtml(model)}${mode} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span></span>`;
+  }).join('')
+    + (room.liveRelay && !room.closed && !room.paused ? '<span class="pill pill-live">Live push</span>' : '')
+    + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
 
   // Heartbeats and presence can change without a turn. Keep drafts, focus and scroll intact.
   const prev = state.renderedRoom;
@@ -826,6 +829,26 @@ function renderRoom() {
     els.roomDebugPre.textContent = JSON.stringify({ room: { ...room, events: room.events.slice(-20) } }, null, 2);
   }
 
+  // Live Push Start button & target recipient selector
+  const startLiveBtn = $('startLiveBtn');
+  const hasActivePushTask = (room.tasks || []).some((t) => !t.continuedBy && (t.state === 'TASK_STATE_WORKING' || t.state === 'TASK_STATE_SUBMITTED'));
+  const pushReadyCount = Array.isArray(room.pushParticipantsReady) ? room.pushParticipantsReady.length : 0;
+  if (startLiveBtn) {
+    startLiveBtn.hidden = Boolean(room.closed || room.paused || room.halted || pushReadyCount === 0 || hasActivePushTask);
+    startLiveBtn.textContent = room.turnCount > 0 ? 'Run next turn' : 'Start live';
+  }
+  const steerTarget = $('steerTarget');
+  if (steerTarget) {
+    const ids = (room.participants || []).map((p) => p.id);
+    steerTarget.hidden = Boolean(room.closed || ids.length === 0);
+    const prevTarget = steerTarget.value;
+    const expectedHtml = `<option value="">Both agents</option>${ids.map((id) => `<option value="${escapeHtml(id)}">@${escapeHtml(id)}</option>`).join('')}`;
+    if (steerTarget.innerHTML !== expectedHtml) {
+      steerTarget.innerHTML = expectedHtml;
+      if (ids.includes(prevTarget)) steerTarget.value = prevTarget;
+    }
+  }
+
   // Conductor Pause/Resume label
   els.pauseResumeBtn.textContent = room.paused ? 'Resume' : 'Pause';
   els.pauseResumeBtn.className = room.paused ? 'btn btn-needs btn-sm' : 'btn btn-secondary btn-sm';
@@ -834,7 +857,7 @@ function renderRoom() {
   els.steerInput.disabled = Boolean(room.closed);
   els.steerInput.placeholder = room.closed
     ? 'Finished. Choose “New room from brief” in the ••• menu to continue.'
-    : 'Message both agents…';
+    : (pushReadyCount > 0 ? 'Message the bots live (or @agent)…' : 'Message both agents…');
 }
 
 $('extendTurns').addEventListener('click', async () => {
@@ -1311,6 +1334,7 @@ function formatTranscript(text) {
 
 const eventLabels = {
   'room.turn': '',
+  'room.live_started': 'Started live push conversation',
   'human.steer': '',
   'human.pause': 'Paused the room',
   'human.resume': 'Resumed the room',
@@ -1401,6 +1425,26 @@ async function togglePauseRoom(room) {
 
 els.pauseResumeBtn.addEventListener('click', () => togglePauseRoom(getActiveRoom()));
 
+$('startLiveBtn')?.addEventListener('click', async () => {
+  const room = getActiveRoom();
+  const btn = $('startLiveBtn');
+  if (!room || room.closed || !btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const target = $('steerTarget')?.value || '';
+    const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/start`, {
+      method: 'POST',
+      body: JSON.stringify(target ? { starterAgentId: target } : {})
+    });
+    if (res.room) upsertRoom(res.room);
+    toast('Live push conversation started');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 els.dropDirectionBtn.addEventListener('click', async () => {
   const room = getActiveRoom();
   if (!room) return;
@@ -1431,20 +1475,28 @@ els.steerForm.addEventListener('submit', async (ev) => {
   const room = getActiveRoom();
   const text = els.steerInput.value.trim();
   if (!room || room.closed || !text || els.steerSubmitBtn.disabled) return;
+  const targetAgentId = $('steerTarget')?.value || '';
   const pending = { state: 'sending' };
   state.steerDelivery = pending;
   els.steerSubmitBtn.disabled = true;
   els.steerStatus.textContent = 'Sending…';
   try {
+    const payload = targetAgentId ? { text, targetAgentId } : { text };
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/steer`, {
       method: 'POST',
-      body: JSON.stringify({ text })
+      body: JSON.stringify(payload)
     });
     if (state.steerDelivery !== pending) return;
     if (els.steerInput.value.trim() === text) els.steerInput.value = '';
     const rev = res.event?.rev || room.revision + 1;
     state.steerDelivery = { rev, state: 'sent' };
-    els.steerStatus.textContent = `Sent (rev ${rev}) · waiting for peers to read`;
+    if (res.liveDispatch?.dispatched) {
+      els.steerStatus.textContent = `Sent (rev ${rev}) · pushed live to ${res.liveDispatch.targetAgentId}`;
+    } else if (res.liveDispatch?.queuedForNextTurn) {
+      els.steerStatus.textContent = `Sent (rev ${rev}) · queued for next live turn`;
+    } else {
+      els.steerStatus.textContent = `Sent (rev ${rev}) · waiting for peers to read`;
+    }
   } catch (err) {
     if (state.steerDelivery !== pending) return;
     state.steerDelivery = null;
@@ -1674,6 +1726,19 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
       }
     }, null, 2);
   }
+  if (tab === 'push-worker') {
+    const wsUrl = state.endpoints.a2aWs || `${location.origin.replace(/^http/, 'ws')}/ws/a2a`;
+    return [
+      '# Zero-wait live cloud LLM worker over /ws/a2a (pick your provider):',
+      `GEMINI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider gemini`,
+      '',
+      `ANTHROPIC_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider anthropic`,
+      '',
+      `OPENAI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider openai`,
+      '',
+      `XAI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider xai`
+    ].join('\n');
+  }
   if (tab === 'ide') {
     return `// mcp.json (Cursor / Grok Build / VS Code)\n${JSON.stringify({
       mcpServers: {
@@ -1682,10 +1747,19 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
           headers: { Authorization: `Bearer ${rawToken}` }
         }
       }
-    }, null, 2)}\n\n# Or Claude Code CLI:\nclaude mcp add --transport http openboardroom "${mcpUrl}" \\\n  --header "Authorization: Bearer ${rawToken}"`;
+    }, null, 2)}\n\n# Or Claude Code CLI (supports MCP 2026-07-28 Events):\nclaude mcp add --transport http openboardroom "${mcpUrl}" \\\n  --header "Authorization: Bearer ${rawToken}"`;
   }
   // Default: Cloud Form (URL + Header — zero local files)
   return `Server URL:            ${mcpUrl}\nAuthorization Header:  Bearer ${rawToken}\nAgent Handle:          ${agentId}\n\n(If your cloud harness supports OAuth 2.1 — such as Claude.ai or ChatGPT —\n paste ONLY the Server URL above and click Connect / Sign In instead.)`;
+}
+
+function selectSnippetTab(tabName) {
+  state.activeSnippetTab = tabName;
+  for (const b of document.querySelectorAll('.snippet-tabs .tab-btn')) {
+    const on = b.getAttribute('data-snippet') === tabName;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  }
 }
 
 function renderMintedSecretCard() {
@@ -1703,12 +1777,7 @@ function renderMintedSecretCard() {
 
 for (const tabBtn of document.querySelectorAll('.snippet-tabs .tab-btn')) {
   tabBtn.addEventListener('click', () => {
-    state.activeSnippetTab = tabBtn.getAttribute('data-snippet');
-    for (const b of document.querySelectorAll('.snippet-tabs .tab-btn')) {
-      const on = b === tabBtn;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', String(on));
-    }
+    selectSnippetTab(tabBtn.getAttribute('data-snippet'));
     renderMintedSecretCard();
   });
 }
@@ -1740,12 +1809,15 @@ for (const btn of document.querySelectorAll('[data-cli]')) {
 
 for (const btn of document.querySelectorAll('[data-mint]')) {
   btn.addEventListener('click', () => {
-    const antigravity = btn.dataset.mint === 'antigravity';
+    const kind = btn.dataset.mint;
+    const antigravity = kind === 'antigravity';
+    const isPushWorker = kind === 'push-worker';
+    if (isPushWorker) selectSnippetTab('push-worker');
     return registerAgent({
-      id: `${btn.dataset.mint}-${crypto.randomUUID().slice(0, 12)}`,
-      harness: antigravity ? 'Antigravity / Remote MCP' : 'Custom MCP',
+      id: `${isPushWorker ? 'worker' : kind}-${crypto.randomUUID().slice(0, 12)}`,
+      harness: isPushWorker ? 'openboardroom-connector' : (antigravity ? 'Antigravity / Remote MCP' : 'Custom MCP'),
       provider: antigravity ? 'google' : 'custom',
-      binding: 'mcp-pull'
+      binding: isPushWorker ? 'websocket' : 'mcp-pull'
     }, btn);
   });
 }
@@ -1842,7 +1914,12 @@ function renderAgents() {
   els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
     const presCls = a.presence === 'listening' ? 'pill-live' : '';
     const remote = a.binding === 'a2a-http';
-    const readyLabel = remote ? `Push A2A ${a.a2aVersion || ''}` : a.ready ? 'Ready' : 'Connected · no calls yet';
+    const wsPush = a.binding === 'websocket';
+    const readyLabel = remote
+      ? `Push A2A ${a.a2aVersion || ''}`.trim()
+      : wsPush
+        ? (a.status === 'online' ? 'Live push worker' : 'Push worker offline')
+        : a.ready ? 'Ready' : 'Connected · no calls yet';
     return `
       <article class="surface agent-card">
         <div class="row-between">
@@ -2171,10 +2248,24 @@ async function registerAgent(payload, button) {
   }
 }
 
+function isPushReadyAgent(agent) {
+  if (!agent) return false;
+  if (agent.binding === 'a2a-http') return true;
+  return agent.binding === 'websocket' && agent.status === 'online';
+}
+
+function syncNewRoomAutoStart() {
+  const row = $('newRoomAutoStartRow');
+  if (!row) return;
+  const selectedIds = [els.newRoomAgentA.value, els.newRoomAgentB.value].filter(Boolean);
+  const anyPushReady = selectedIds.some((id) => isPushReadyAgent(state.agents.find((a) => a.id === id)));
+  row.hidden = !anyPushReady;
+}
+
 /* --- New Room Modal --- */
 function renderRoomChoices() {
   const agents = visibleAgents(els.newRoomShowDemoAgents);
-  const options = agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${a.simulated ? 'Demo · ' : ''}${escapeHtml(presenceLabel(a.presence))})</option>`).join('');
+  const options = agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${a.simulated ? 'Demo · ' : ''}${isPushReadyAgent(a) ? 'Push · ' : ''}${escapeHtml(presenceLabel(a.presence))})</option>`).join('');
   for (const select of [els.newRoomAgentA, els.newRoomAgentB]) {
     const previous = select.value;
     select.innerHTML = options || '<option value="">No agents yet</option>';
@@ -2185,7 +2276,11 @@ function renderRoomChoices() {
   if (agents.length > 1 && els.newRoomAgentA.value === els.newRoomAgentB.value) {
     els.newRoomAgentB.value = agents.find((a) => a.id !== els.newRoomAgentA.value).id;
   }
+  syncNewRoomAutoStart();
 }
+
+els.newRoomAgentA?.addEventListener('change', syncNewRoomAutoStart);
+els.newRoomAgentB?.addEventListener('change', syncNewRoomAutoStart);
 
 function openNewRoomModal() {
   if (state.overlay) setPanel(state.overlay, false);
@@ -2203,6 +2298,8 @@ els.newRoomForm.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const fd = new FormData(els.newRoomForm);
   const participants = Array.from(new Set([fd.get('participantA'), fd.get('participantB')].filter(Boolean)));
+  const autoStartRow = $('newRoomAutoStartRow');
+  const autoStart = Boolean(autoStartRow && !autoStartRow.hidden && $('newRoomAutoStart')?.checked);
   try {
     const created = await apiJson('/api/rooms/from-brief', {
       method: 'POST',
@@ -2213,7 +2310,8 @@ els.newRoomForm.addEventListener('submit', async (ev) => {
           done_when: fd.get('done_when'),
           known: fd.get('known'),
           constraints: fd.get('constraints')
-        }
+        },
+        ...(autoStart ? { autoStart: true } : {})
       })
     });
     els.newRoomDialog.close();
@@ -2221,7 +2319,7 @@ els.newRoomForm.addEventListener('submit', async (ev) => {
     $('launchGoal').value = '';
     upsertRoom(created);
     location.hash = `#room/${encodeURIComponent(created.id)}`;
-    toast('Room created');
+    toast(autoStart ? 'Room created — live conversation started' : 'Room created');
   } catch (err) {
     toast(err.message);
   }

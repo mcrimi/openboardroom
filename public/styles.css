@@ -674,8 +674,25 @@ dialog.modal {
   max-height: calc(100vh - 48px);
   overflow: auto;
 }
+dialog:modal {
+  overscroll-behavior: contain;
+}
 dialog.modal-sm { width: min(420px, calc(100vw - 32px)); }
-dialog.modal::backdrop { background: rgba(0, 0, 0, 0.45); }
+dialog.modal::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.target-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  max-width: 170px;
+}
 .modal-inner { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; }
 #cardSummary, #contextPeer { overflow-wrap: anywhere; }

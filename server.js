@@ -16,6 +16,7 @@ import {
   sanitizeAgentId
 } from './src/store.js';
 import { SwitchboardRouter } from './src/router.js';
+import { RoomRunner } from './src/room-runner.js';
 import {
   A2A_VERSION,
   attachA2AWebSocket,
@@ -33,6 +34,7 @@ import {
   discoverRemoteAgentCard
 } from './src/a2a-bridge.js';
 import { handleMcpRequest, streamMcpEventsSse } from './src/mcp.js';
+import { McpWebhookManager } from './src/mcp-frontier.js';
 import { McpOAuthServer, renderOAuthAuthorizePage } from './src/oauth.js';
 import { LiveCloudAgentPool } from './src/sim-agents.js';
 import { assertSafeOutboundUrl } from './src/security.js';
@@ -81,7 +83,8 @@ export function createSwitchboardServer({
   a2aRequestTimeoutMs = undefined,
   a2aPollIntervalMs = undefined,
   a2aMaxPollAttempts = undefined,
-  a2aPollDeadlineMs = undefined
+  a2aPollDeadlineMs = undefined,
+  liveRelayDelayMs = undefined
 } = {}) {
   const trust = new TrustAuthority({ signingSecret });
   const operatorAuth = new OperatorAuth({
@@ -116,6 +119,15 @@ export function createSwitchboardServer({
     ...(a2aPollIntervalMs !== undefined ? { a2aPollIntervalMs } : {}),
     ...(a2aMaxPollAttempts !== undefined ? { a2aMaxPollAttempts } : {}),
     ...(a2aPollDeadlineMs !== undefined ? { a2aPollDeadlineMs } : {})
+  });
+  const roomRunner = new RoomRunner({
+    store,
+    router,
+    ...(liveRelayDelayMs !== undefined ? { relayDelayMs: liveRelayDelayMs } : {})
+  });
+  const webhookManager = new McpWebhookManager({
+    store,
+    allowLoopback: allowLoopbackWebhooks
   });
 
   const a2aWss = new WebSocketServer({ noServer: true });
@@ -320,7 +332,8 @@ export function createSwitchboardServer({
             router,
             trust,
             baseUrl,
-            requireMcpAuth: effectiveRequireMcpAuth
+            requireMcpAuth: effectiveRequireMcpAuth,
+            webhookManager
           });
         }
       }
@@ -820,7 +833,8 @@ export function createSwitchboardServer({
         const newRoom = store.getOrCreateContext(null, {
           participants,
           ownerUid: auth.user.uid,
-          brief: normalizeBrief(briefInput)
+          brief: normalizeBrief(briefInput),
+          ...(typeof body.maxTurns === 'number' ? { maxTurns: body.maxTurns } : {})
         });
         appendRoomEvent(store, newRoom, {
           type: 'room.opened',
@@ -828,10 +842,25 @@ export function createSwitchboardServer({
           authorRole: 'human_operator',
           payload: { sourceRoomId: body.sourceRoomId || null, goal: newRoom.brief.goal }
         });
-        return sendJson(res, 201, serializeRoomForUi(store, newRoom));
+        let autoStartError = null;
+        if (body.autoStart === true) {
+          try {
+            await roomRunner.startRoom(newRoom.id, {
+              operator: auth.user,
+              starterAgentId: body.starterAgentId || null,
+              openingPrompt: body.openingPrompt || ''
+            });
+          } catch (err) {
+            autoStartError = err.message;
+          }
+        }
+        return sendJson(res, 201, {
+          ...serializeRoomForUi(store, newRoom),
+          ...(autoStartError ? { autoStartError } : {})
+        });
       }
 
-      const roomActionMatch = /^\/api\/rooms\/([^/]+)\/(steer|pause|resume|extend-turns|decide|undo-decide|drop-direction|answer-question|brief|artifact|release-draft|invite)$/.exec(pathname);
+      const roomActionMatch = /^\/api\/rooms\/([^/]+)\/(start|steer|pause|resume|extend-turns|decide|undo-decide|drop-direction|answer-question|brief|artifact|release-draft|invite)$/.exec(pathname);
       if (roomActionMatch) {
         const auth = await operatorAuth.verifyHttpRequest(req);
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
@@ -839,24 +868,62 @@ export function createSwitchboardServer({
         const action = roomActionMatch[2];
         const body = await readJsonBody(req);
 
-        if (req.method === 'POST' && action === 'steer') {
-          const out = humanSteerRoom(store, roomId, { operator: auth.user, text: body.text });
+        if (req.method === 'POST' && action === 'start') {
+          const out = await roomRunner.startRoom(roomId, {
+            operator: auth.user,
+            starterAgentId: body.starterAgentId || null,
+            openingPrompt: body.openingPrompt || ''
+          });
           return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
         }
+        if (req.method === 'POST' && action === 'steer') {
+          const out = humanSteerRoom(store, roomId, { operator: auth.user, text: body.text });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          const liveDispatch = await roomRunner.notifyHumanMessage(roomId, {
+            operator: auth.user,
+            text: body.text,
+            targetAgentId: typeof body.targetAgentId === 'string' && body.targetAgentId.trim() ? body.targetAgentId.trim() : null
+          });
+          const refreshed = store.contexts.get(roomId);
+          return sendJson(res, 200, {
+            ...out,
+            room: refreshed ? serializeRoomForUi(store, refreshed) : out.room,
+            liveDispatch
+          });
+        }
         if (req.method === 'POST' && action === 'pause') {
+          roomRunner.pauseRoom(roomId);
           const out = humanPauseRoom(store, roomId, { operator: auth.user, reason: body.reason });
           return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
         }
         if (req.method === 'POST' && action === 'resume') {
           const out = humanResumeRoom(store, roomId, { operator: auth.user, steerNote: body.steerNote });
-          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          const liveDispatch = await roomRunner.resumeLiveRoom(roomId, {
+            operator: auth.user,
+            steerNote: body.steerNote || ''
+          });
+          const refreshed = store.contexts.get(roomId);
+          return sendJson(res, 200, {
+            ...out,
+            room: refreshed ? serializeRoomForUi(store, refreshed) : out.room,
+            liveDispatch
+          });
         }
         if (req.method === 'POST' && action === 'extend-turns') {
           if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
             return sendJson(res, 400, { error: 'Expected an empty object. The extension is fixed at 5 turns.' });
           }
           const out = humanExtendRoomTurns(store, roomId, { operator: auth.user });
-          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          const targetRoom = store.contexts.get(roomId);
+          if (targetRoom?.liveRelay && !targetRoom.paused && !targetRoom.closed) {
+            await roomRunner.resumeLiveRoom(roomId, { operator: auth.user });
+          }
+          return sendJson(res, 200, {
+            ...out,
+            room: targetRoom ? serializeRoomForUi(store, targetRoom) : out.room
+          });
         }
         if (req.method === 'POST' && action === 'decide') {
           const out = humanDecideBoardItem(store, roomId, {
@@ -865,7 +932,15 @@ export function createSwitchboardServer({
             text: body.text,
             reason: body.reason
           });
-          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          const targetRoom = store.contexts.get(roomId);
+          if (targetRoom?.liveRelay && !targetRoom.paused && !targetRoom.closed) {
+            await roomRunner.resumeLiveRoom(roomId, { operator: auth.user });
+          }
+          return sendJson(res, 200, {
+            ...out,
+            room: targetRoom ? serializeRoomForUi(store, targetRoom) : out.room
+          });
         }
         if (req.method === 'POST' && action === 'undo-decide') {
           const out = humanUndoDecideBoardItem(store, roomId, { operator: auth.user, itemId: body.itemId });
@@ -881,7 +956,15 @@ export function createSwitchboardServer({
         }
         if (req.method === 'POST' && action === 'answer-question') {
           const out = humanAnswerQuestion(store, roomId, { operator: auth.user, answer: body.answer });
-          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          const targetRoom = store.contexts.get(roomId);
+          if (targetRoom?.liveRelay && !targetRoom.paused && !targetRoom.closed) {
+            await roomRunner.resumeLiveRoom(roomId, { operator: auth.user });
+          }
+          return sendJson(res, 200, {
+            ...out,
+            room: targetRoom ? serializeRoomForUi(store, targetRoom) : out.room
+          });
         }
         if (req.method === 'PATCH' && action === 'brief') {
           const out = humanUpdateBrief(store, roomId, {
@@ -949,6 +1032,7 @@ export function createSwitchboardServer({
           return room ? sendJson(res, 200, serializeRoomForUi(store, room)) : sendJson(res, 404, { error: 'Room not found.' });
         }
         if (req.method === 'DELETE') {
+          roomRunner.stopRoom(roomId);
           const removed = store.deleteRoom(roomId);
           return sendJson(res, removed ? 200 : 404, { removed });
         }
@@ -1010,7 +1094,15 @@ export function createSwitchboardServer({
 
     if (url.pathname === '/ws/a2a') {
       a2aWss.handleUpgrade(req, socket, head, (ws) => {
-        attachA2AWebSocket({ ws, req, store, router, trust, baseUrl });
+        attachA2AWebSocket({
+          ws,
+          req,
+          store,
+          router,
+          trust,
+          baseUrl,
+          requireMcpAuth: effectiveRequireMcpAuth
+        });
       });
       return;
     }
@@ -1055,13 +1147,15 @@ export function createSwitchboardServer({
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
     if (connectDemoAgents) {
-      demoPool = new LiveCloudAgentPool({ wsBaseUrl: `ws://127.0.0.1:${actualPort}` });
+      demoPool = new LiveCloudAgentPool({ wsBaseUrl: `ws://127.0.0.1:${actualPort}`, trust });
       await demoPool.connectDefaults();
     }
     return { port: actualPort, host: bindHost, url: `http://localhost:${actualPort}` };
   }
 
   async function stop() {
+    roomRunner.stopAll();
+    webhookManager.stopAll();
     store.drainActiveListeners();
     if (demoPool) {
       demoPool.closeAll();
@@ -1078,7 +1172,7 @@ export function createSwitchboardServer({
     }
   }
 
-  return { server, store, router, trust, oauth, operatorAuth, persistence, start, stop };
+  return { server, store, router, roomRunner, webhookManager, trust, oauth, operatorAuth, persistence, start, stop };
 }
 
 async function runInteractiveScenario({ scenario, baseUrl, store, trust, operator }) {
