@@ -12,19 +12,26 @@ import {
   ROLE,
   SwitchboardStore,
   TASK_STATE,
-  TERMINAL_STATES
+  TERMINAL_STATES,
+  sanitizeAgentId
 } from './src/store.js';
 import { SwitchboardRouter } from './src/router.js';
 import {
   A2A_VERSION,
   attachA2AWebSocket,
   buildHubAgentCard,
+  buildPerAgentCard,
+  canCallerAccessTask,
   handleA2AJsonRpc,
   resolveCallerIdentity,
   sendA2AJson,
   sendJson,
   streamTaskAsSse
 } from './src/a2a.js';
+import {
+  buildExternalContextPreview,
+  discoverRemoteAgentCard
+} from './src/a2a-bridge.js';
 import { handleMcpRequest, streamMcpEventsSse } from './src/mcp.js';
 import { McpOAuthServer, renderOAuthAuthorizePage } from './src/oauth.js';
 import { LiveCloudAgentPool } from './src/sim-agents.js';
@@ -70,7 +77,11 @@ export function createSwitchboardServer({
   verifyIdTokenFn = null,
   requireMcpAuth = undefined,
   allowLoopbackWebhooks = process.env.NODE_ENV === 'test',
-  enforceOwnerIsolation = undefined
+  enforceOwnerIsolation = undefined,
+  a2aRequestTimeoutMs = undefined,
+  a2aPollIntervalMs = undefined,
+  a2aMaxPollAttempts = undefined,
+  a2aPollDeadlineMs = undefined
 } = {}) {
   const trust = new TrustAuthority({ signingSecret });
   const operatorAuth = new OperatorAuth({
@@ -100,7 +111,11 @@ export function createSwitchboardServer({
     store,
     trust,
     allowLoopbackWebhooks,
-    enforceOwnerIsolation: effectiveOwnerIsolation
+    enforceOwnerIsolation: effectiveOwnerIsolation,
+    ...(a2aRequestTimeoutMs !== undefined ? { a2aRequestTimeoutMs } : {}),
+    ...(a2aPollIntervalMs !== undefined ? { a2aPollIntervalMs } : {}),
+    ...(a2aMaxPollAttempts !== undefined ? { a2aMaxPollAttempts } : {}),
+    ...(a2aPollDeadlineMs !== undefined ? { a2aPollDeadlineMs } : {})
   });
 
   const a2aWss = new WebSocketServer({ noServer: true });
@@ -310,18 +325,96 @@ export function createSwitchboardServer({
         }
       }
 
-      // --- A2A v1.0.1 JSON-RPC 2.0 Binding ---
+      // --- Per-Agent A2A Reverse Card & JSON-RPC Routes (/a2a/agents/:agentId) ---
+      const perAgentCardMatch = /^\/(?:a2a\/)?agents\/([^/]+)\/\.well-known\/agent(?:-card)?\.json$/.exec(pathname);
+      if (req.method === 'GET' && perAgentCardMatch) {
+        const targetId = decodeURIComponent(perAgentCardMatch[1]);
+        const targetAgent = store.getAgent(targetId);
+        if (effectiveRequireMcpAuth) {
+          const caller = resolveCallerIdentity(req, trust, null, store);
+          let authorizedOwner = null;
+          let authorizedAgentId = null;
+          if (!caller.error && caller.authMethod === 'verified-bearer') {
+            authorizedOwner = caller.ownerUid;
+            authorizedAgentId = caller.agentId;
+          } else if (operatorAuth.enabled) {
+            const opAuth = await operatorAuth.verifyHttpRequest(req);
+            if (!opAuth.ok) {
+              return sendA2AJson(res, 401, { error: 'Unauthorized: Bearer token or operator sign-in required for per-agent Agent Card.' });
+            }
+            authorizedOwner = opAuth.user.uid;
+          } else {
+            return sendA2AJson(res, 401, { error: 'Unauthorized: Bearer token required for per-agent Agent Card.' });
+          }
+          if (!targetAgent) return sendA2AJson(res, 404, { error: 'Agent not found.' });
+          if (authorizedAgentId) {
+            if (!store.canAgentAccessPeer(authorizedAgentId, targetAgent.id, { callerOwnerUid: authorizedOwner })) {
+              return sendA2AJson(res, 403, { error: 'Forbidden: agent belongs to a different owner.' });
+            }
+          } else if (
+            !targetAgent.simulated &&
+            targetAgent.ownerUid &&
+            targetAgent.ownerUid !== 'local-operator' &&
+            targetAgent.ownerUid !== authorizedOwner
+          ) {
+            return sendA2AJson(res, 403, { error: 'Forbidden: agent belongs to a different owner.' });
+          }
+        } else if (!targetAgent) {
+          return sendA2AJson(res, 404, { error: 'Agent not found.' });
+        }
+        return sendA2AJson(res, 200, buildPerAgentCard({ trust, baseUrl, agent: targetAgent }));
+      }
+
+      const perAgentRpcMatch = /^\/a2a\/agents\/([^/]+)\/?$/.exec(pathname);
+      if (req.method === 'POST' && perAgentRpcMatch) {
+        const fixedTargetAgent = decodeURIComponent(perAgentRpcMatch[1]);
+        const body = await readJsonBody(req);
+        return await handleA2AJsonRpc({
+          body,
+          req,
+          res,
+          store,
+          router,
+          trust,
+          baseUrl,
+          fixedTargetAgent,
+          requireA2AAuth: effectiveRequireMcpAuth,
+          enforceOwnerIsolation: effectiveOwnerIsolation
+        });
+      }
+
+      // --- A2A v1.0.1 / v0.3 JSON-RPC 2.0 Binding ---
       if (req.method === 'POST' && pathname === '/a2a') {
         const body = await readJsonBody(req);
-        return await handleA2AJsonRpc({ body, req, res, store, router, trust, baseUrl });
+        return await handleA2AJsonRpc({
+          body,
+          req,
+          res,
+          store,
+          router,
+          trust,
+          baseUrl,
+          requireA2AAuth: effectiveRequireMcpAuth,
+          enforceOwnerIsolation: effectiveOwnerIsolation
+        });
       }
+
+      const resolveA2ARestCaller = (fallbackId = 'rest-client') => {
+        const caller = resolveCallerIdentity(req, trust, fallbackId, store);
+        if (caller.error) return { ok: false, status: 401, error: caller.error };
+        if (effectiveRequireMcpAuth && caller.authMethod !== 'verified-bearer') {
+          return { ok: false, status: 401, error: 'Unauthorized: Bearer token required for A2A endpoint.' };
+        }
+        return { ok: true, caller };
+      };
 
       // --- A2A v1.0.1 HTTP+JSON REST Binding ---
       const sendMatch = /^(?:\/v1|\/([^/]+))?\/message:send$/.exec(pathname);
       if (req.method === 'POST' && sendMatch) {
         const body = await readJsonBody(req);
-        const caller = resolveCallerIdentity(req, trust, body.fromAgent || body.metadata?.fromAgent || 'rest-client', store);
-        if (caller.error) return sendA2AJson(res, 401, { error: caller.error });
+        const checked = resolveA2ARestCaller(body.fromAgent || body.metadata?.fromAgent || 'rest-client');
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
+        const caller = checked.caller;
         const tenant = sendMatch[1] ? decodeURIComponent(sendMatch[1]) : (body.tenant || body.toAgent || body.targetAgent);
         const cfg = body.configuration || {};
         const returnImmediately = typeof cfg.returnImmediately === 'boolean'
@@ -343,7 +436,10 @@ export function createSwitchboardServer({
           maxTurns: cfg.maxTurns || body.maxTurns,
           historyLength: cfg.historyLength,
           pushNotificationConfig: cfg.taskPushNotificationConfig || null,
-          metadata: body.metadata || {}
+          metadata: {
+            ...(body.metadata || {}),
+            ...(typeof cfg.expireAfterMs === 'number' && cfg.expireAfterMs > 0 ? { expireAfterMs: cfg.expireAfterMs } : {})
+          }
         });
         const { _timedOut, _deduplicated, _duplicateWarning, ...cleanTask } = task;
         return sendA2AJson(res, 200, { task: cleanTask });
@@ -352,8 +448,9 @@ export function createSwitchboardServer({
       const streamMatch = /^(?:\/v1|\/([^/]+))?\/message:stream$/.exec(pathname);
       if (req.method === 'POST' && streamMatch) {
         const body = await readJsonBody(req);
-        const caller = resolveCallerIdentity(req, trust, body.fromAgent || body.metadata?.fromAgent || 'rest-client', store);
-        if (caller.error) return sendA2AJson(res, 401, { error: caller.error });
+        const checked = resolveA2ARestCaller(body.fromAgent || body.metadata?.fromAgent || 'rest-client');
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
+        const caller = checked.caller;
         const tenant = streamMatch[1] ? decodeURIComponent(streamMatch[1]) : (body.tenant || body.toAgent || body.targetAgent);
         const cfg = body.configuration || {};
         const task = await router.sendMessage({
@@ -377,19 +474,31 @@ export function createSwitchboardServer({
 
       const extCardMatch = /^(?:\/v1|\/([^/]+))?\/extendedAgentCard$/.exec(pathname);
       if (req.method === 'GET' && extCardMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const tenant = extCardMatch[1] ? decodeURIComponent(extCardMatch[1]) : null;
-        const card = tenant
-          ? store.getAgent(tenant)?.card
-          : buildHubAgentCard({ trust, baseUrl, agents: store.listAgents() });
-        if (!card) return sendA2AJson(res, 404, { error: 'Agent not found.' });
+        const agent = tenant ? store.getAgent(tenant) : null;
+        if (tenant && !agent) return sendA2AJson(res, 404, { error: 'Agent not found.' });
+        if (agent && effectiveOwnerIsolation && !store.canAgentAccessPeer(checked.caller.agentId, agent.id, { callerOwnerUid: checked.caller.ownerUid })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: agent belongs to a different owner.' });
+        }
+        const card = agent
+          ? buildPerAgentCard({ trust, baseUrl, agent })
+          : buildHubAgentCard({ trust, baseUrl, agents: store.listAgents({ ownerUid: effectiveOwnerIsolation ? checked.caller.ownerUid : null }) });
         return sendA2AJson(res, 200, card);
       }
 
       // Push Notification Config REST routes per a2a.proto (with SSRF URL check!)
       const pncItemMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)\/pushNotificationConfigs\/([^/]+)$/.exec(pathname);
       if (pncItemMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const taskId = decodeURIComponent(pncItemMatch[2]);
         const cfgId = decodeURIComponent(pncItemMatch[3]);
+        const task = store.getTask(taskId);
+        if (task && !canCallerAccessTask({ store, caller: checked.caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
         if (req.method === 'GET') {
           const cfg = store.getPushConfig(taskId, cfgId);
           return cfg ? sendA2AJson(res, 200, cfg) : sendA2AJson(res, 404, { error: 'Push config not found.' });
@@ -402,8 +511,14 @@ export function createSwitchboardServer({
 
       const pncListMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)\/pushNotificationConfigs$/.exec(pathname);
       if (pncListMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const tenant = pncListMatch[1] ? decodeURIComponent(pncListMatch[1]) : undefined;
         const taskId = decodeURIComponent(pncListMatch[2]);
+        const task = store.getTask(taskId);
+        if (task && !canCallerAccessTask({ store, caller: checked.caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
         if (req.method === 'GET') {
           return sendA2AJson(res, 200, { configs: store.listPushConfigs(taskId), nextPageToken: '' });
         }
@@ -419,9 +534,14 @@ export function createSwitchboardServer({
 
       const taskSubMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+):subscribe$/.exec(pathname);
       if (req.method === 'GET' && taskSubMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const taskId = decodeURIComponent(taskSubMatch[2]);
         const task = store.getTask(taskId);
         if (!task) return sendA2AJson(res, 404, { error: 'Task not found.' });
+        if (!canCallerAccessTask({ store, caller: checked.caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
         if (TERMINAL_STATES.has(task.status.state)) {
           return sendA2AJson(res, 400, { error: 'UnsupportedOperationError: task is already terminal.' });
         }
@@ -430,8 +550,16 @@ export function createSwitchboardServer({
 
       const taskCancelMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+):cancel$/.exec(pathname);
       if (req.method === 'POST' && taskCancelMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
+        const taskId = decodeURIComponent(taskCancelMatch[2]);
+        const existing = store.getTask(taskId);
+        if (!existing) return sendA2AJson(res, 404, { error: 'Task not found.' });
+        if (!canCallerAccessTask({ store, caller: checked.caller, task: existing, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
         const body = await readJsonBody(req);
-        const outcome = await router.cancelTask(decodeURIComponent(taskCancelMatch[2]), body.reason);
+        const outcome = await router.cancelTask(taskId, body.reason);
         return sendA2AJson(res, 200, outcome.task, { 'x-cancel-state': outcome.cancelState });
       }
 
@@ -453,25 +581,103 @@ export function createSwitchboardServer({
 
       const taskListMatch = /^(?:\/v1|\/([^/]+))?\/tasks$/.exec(pathname);
       if (req.method === 'GET' && taskListMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const tenant = taskListMatch[1] ? decodeURIComponent(taskListMatch[1]) : null;
-        const tasks = store.listTasks({
-          tenant,
-          contextId: url.searchParams.get('contextId'),
-          agentId: url.searchParams.get('agentId'),
-          status: url.searchParams.get('status'),
-          limit: Number(url.searchParams.get('pageSize') || url.searchParams.get('limit') || 50)
-        });
+        let rawTasks = Array.from(store.tasks.values()).map((t) => store.checkTaskExpiration(t)).filter(Boolean);
+        if (tenant) rawTasks = rawTasks.filter((t) => t.toAgent === tenant);
+        const ctxParam = url.searchParams.get('contextId');
+        const agentParam = url.searchParams.get('agentId');
+        const statusParam = url.searchParams.get('status');
+        if (ctxParam) rawTasks = rawTasks.filter((t) => t.contextId === ctxParam);
+        if (agentParam) rawTasks = rawTasks.filter((t) => t.fromAgent === agentParam || t.toAgent === agentParam);
+        if (statusParam) rawTasks = rawTasks.filter((t) => t.status.state === statusParam);
+        if (effectiveOwnerIsolation) {
+          rawTasks = rawTasks.filter((t) => canCallerAccessTask({ store, caller: checked.caller, task: t, enforceOwnerIsolation: true }));
+        }
+        rawTasks.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        const limit = Number(url.searchParams.get('pageSize') || url.searchParams.get('limit') || 50);
+        const tasks = rawTasks.slice(0, limit).map((t) => store.serializeA2ATask(t));
         return sendA2AJson(res, 200, { tasks, nextPageToken: '', pageSize: tasks.length, totalSize: tasks.length });
       }
 
       const taskGetMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)$/.exec(pathname);
       if (req.method === 'GET' && taskGetMatch) {
+        const checked = resolveA2ARestCaller();
+        if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
         const task = store.getTask(decodeURIComponent(taskGetMatch[2]));
         if (!task) return sendA2AJson(res, 404, { error: 'Task not found.' });
+        if (!canCallerAccessTask({ store, caller: checked.caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
         const historyLength = url.searchParams.has('historyLength')
           ? Number(url.searchParams.get('historyLength'))
           : undefined;
         return sendA2AJson(res, 200, store.serializeA2ATask(task, { historyLength }));
+      }
+
+      // --- Studio External A2A Card Discovery, Opt-In Context Preview, and Non-Rotating Policy Update ---
+      if (req.method === 'POST' && pathname === '/api/agents/discover-card') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        const discovered = await discoverRemoteAgentCard({
+          url: body.url,
+          allowLoopback: allowLoopbackWebhooks
+        });
+        return sendJson(res, 200, discovered);
+      }
+
+      const ctxPreviewMatch = /^\/api\/agents\/([^/]+)\/context-preview$/.exec(pathname);
+      if (req.method === 'POST' && ctxPreviewMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const agentId = decodeURIComponent(ctxPreviewMatch[1]);
+        const agent = store.getAgent(agentId);
+        if (!agent) return sendJson(res, 404, { error: 'Agent not found.' });
+        const body = await readJsonBody(req);
+        const room = body.roomId ? store.contexts.get(body.roomId) : null;
+        if (body.roomId && !room) return sendJson(res, 404, { error: `Room '${body.roomId}' not found.` });
+        const preview = buildExternalContextPreview({
+          room,
+          contextPolicy: body.contextPolicy !== undefined ? body.contextPolicy : agent.contextPolicy,
+          sampleMessage: typeof body.sampleMessage === 'string' ? body.sampleMessage : ''
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          agentId: agent.id,
+          roomId: room?.id || null,
+          ...preview
+        });
+      }
+
+      const agentPolicyMatch = /^\/api\/agents\/([^/]+)\/policy$/.exec(pathname);
+      if (req.method === 'PATCH' && agentPolicyMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const agentId = decodeURIComponent(agentPolicyMatch[1]);
+        const existing = store.getAgent(agentId);
+        if (!existing) return sendJson(res, 404, { error: 'Agent not found.' });
+        if (
+          operatorAuth.enabled &&
+          existing.ownerUid &&
+          existing.ownerUid !== 'local-operator' &&
+          existing.ownerUid !== auth.user.uid
+        ) {
+          return sendJson(res, 403, { error: 'Forbidden: agent belongs to a different owner.' });
+        }
+        const body = await readJsonBody(req);
+        if (body.endpointUrl) {
+          await assertSafeOutboundUrl(body.endpointUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        if (body.cardUrl) {
+          await assertSafeOutboundUrl(body.cardUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        const updated = store.updateAgentPolicy(agentId, body);
+        return sendJson(res, 200, {
+          ok: true,
+          agent: store.serializeAgent(updated)
+        });
       }
 
       // --- Agent Registry & Revocable Token Management API ---
@@ -483,8 +689,19 @@ export function createSwitchboardServer({
         const auth = await operatorAuth.verifyHttpRequest(req);
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const body = await readJsonBody(req);
+        if (body.createOnly === true) {
+          const candidateId = sanitizeAgentId(body.id || body.name || '');
+          if (candidateId && store.getAgent(candidateId)) {
+            return sendJson(res, 409, {
+              error: `Agent '${candidateId}' already exists. Use PATCH /api/agents/${encodeURIComponent(candidateId)}/policy to update it without rotating credentials.`
+            });
+          }
+        }
         if (body.endpointUrl) {
           await assertSafeOutboundUrl(body.endpointUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        if (body.cardUrl) {
+          await assertSafeOutboundUrl(body.cardUrl, { allowLoopback: allowLoopbackWebhooks });
         }
         if (body.webhookUrl) {
           await assertSafeOutboundUrl(body.webhookUrl, { allowLoopback: allowLoopbackWebhooks });

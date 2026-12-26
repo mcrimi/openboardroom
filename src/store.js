@@ -74,6 +74,37 @@ export function normalizeTaskState(state) {
   return LEGACY_STATE_MAP[String(state).toLowerCase()] || TASK_STATE.WORKING;
 }
 
+export const DEFAULT_CONTEXT_POLICY = Object.freeze({
+  includeBrief: false,
+  includeBoard: false,
+  includeAttachments: false
+});
+
+export function normalizeContextPolicy(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_CONTEXT_POLICY };
+  }
+  return {
+    includeBrief: Boolean(raw.includeBrief),
+    includeBoard: Boolean(raw.includeBoard),
+    includeAttachments: Boolean(raw.includeAttachments)
+  };
+}
+
+export function hasEnabledContextSharing(policy) {
+  const normalized = normalizeContextPolicy(policy);
+  return normalized.includeBrief || normalized.includeBoard || normalized.includeAttachments;
+}
+
+export function extractAuthHeaderScheme(authHeader) {
+  if (typeof authHeader !== 'string') return null;
+  const trimmed = authHeader.trim();
+  if (!trimmed) return null;
+  const spaceIdx = trimmed.indexOf(' ');
+  const scheme = spaceIdx > 0 ? trimmed.slice(0, spaceIdx) : 'Custom';
+  return scheme.replace(/[^a-zA-Z0-9._-]+/g, '').slice(0, 32) || 'Custom';
+}
+
 export function normalizeRole(role, fallback = ROLE.USER) {
   if (role === ROLE.AGENT || role === 'agent') return ROLE.AGENT;
   if (role === ROLE.USER || role === 'user') return ROLE.USER;
@@ -110,6 +141,7 @@ export class SwitchboardStore extends EventEmitter {
     this.contexts = new Map(); // roomId / contextId -> Room
     this.tasks = new Map();
     this.idempotencyIndex = new Map(); // `${callerId}::${clientRequestId}` -> { taskId, payloadHash, createdAt }
+    this.remoteA2ALinks = new Map(); // `${ownerUid}::${peerAgentId}::${roomId}` -> { ownerUid, peerAgentId, roomId, remoteContextId, remoteTaskId, remoteTaskState, localTaskId, a2aVersion, updatedAt }
     this.pushConfigs = new Map(); // taskId -> Map<configId, TaskPushNotificationConfig>
     this.inboxes = new Map(); // agentId -> { scope, nextSeq, items: [...], deliveredEventIds: [...] }
     this.traceLog = [];
@@ -148,6 +180,7 @@ export class SwitchboardStore extends EventEmitter {
       contexts: Array.from(this.contexts.entries()),
       tasks: Array.from(this.tasks.entries()),
       idempotencyIndex: Array.from(this.idempotencyIndex.entries()),
+      remoteA2ALinks: Array.from(this.remoteA2ALinks.entries()),
       inboxes: Array.from(this.inboxes.entries())
     };
   }
@@ -158,7 +191,11 @@ export class SwitchboardStore extends EventEmitter {
     if (Array.isArray(data.agents)) {
       for (const [id, agent] of data.agents) {
         if (id && agent && !agent.simulated && agent.binding !== 'websocket') {
-          this.agents.set(id, { ...agent, ws: null });
+          this.agents.set(id, {
+            ...agent,
+            contextPolicy: normalizeContextPolicy(agent.contextPolicy),
+            ws: null
+          });
         }
       }
     }
@@ -176,6 +213,9 @@ export class SwitchboardStore extends EventEmitter {
     if (Array.isArray(data.idempotencyIndex)) {
       this.idempotencyIndex = new Map(data.idempotencyIndex);
     }
+    if (Array.isArray(data.remoteA2ALinks)) {
+      this.remoteA2ALinks = new Map(data.remoteA2ALinks);
+    }
     if (Array.isArray(data.inboxes)) {
       this.inboxes = new Map(
         data.inboxes.map(([id, box]) => [
@@ -187,6 +227,49 @@ export class SwitchboardStore extends EventEmitter {
         ])
       );
     }
+  }
+
+  remoteA2ALinkKey({ ownerUid = 'local-operator', peerAgentId, roomId }) {
+    return `${ownerUid || 'local-operator'}::${peerAgentId}::${roomId}`;
+  }
+
+  getRemoteA2ALink({ ownerUid = 'local-operator', peerAgentId, roomId }) {
+    if (!peerAgentId || !roomId) return null;
+    const key = this.remoteA2ALinkKey({ ownerUid, peerAgentId, roomId });
+    return this.remoteA2ALinks.get(key) || null;
+  }
+
+  setRemoteA2ALink({
+    ownerUid = 'local-operator',
+    peerAgentId,
+    roomId,
+    remoteContextId = undefined,
+    remoteTaskId = undefined,
+    remoteTaskState = undefined,
+    localTaskId = undefined,
+    a2aVersion = undefined
+  }) {
+    if (!peerAgentId || !roomId) return null;
+    const key = this.remoteA2ALinkKey({ ownerUid, peerAgentId, roomId });
+    const prev = this.remoteA2ALinks.get(key) || {};
+    const entry = {
+      ownerUid: ownerUid || 'local-operator',
+      peerAgentId,
+      roomId,
+      remoteContextId: remoteContextId !== undefined ? remoteContextId : (prev.remoteContextId || null),
+      remoteTaskId: remoteTaskId !== undefined ? remoteTaskId : (prev.remoteTaskId || null),
+      remoteTaskState: remoteTaskState !== undefined ? remoteTaskState : (prev.remoteTaskState || null),
+      localTaskId: localTaskId !== undefined ? localTaskId : (prev.localTaskId || null),
+      a2aVersion: a2aVersion !== undefined ? a2aVersion : (prev.a2aVersion || null),
+      updatedAt: new Date().toISOString()
+    };
+    this.remoteA2ALinks.set(key, entry);
+    if (this.persistence?.saveRemoteA2ALink) {
+      this.persistence.saveRemoteA2ALink(key, entry);
+    } else {
+      this.persist();
+    }
+    return entry;
   }
 
   persist() {
@@ -390,7 +473,19 @@ export class SwitchboardStore extends EventEmitter {
     const unsignedCard = {
       name: input.name || existing?.card?.name || id,
       description: input.description || existing?.card?.description || `Cloud agent (${provider})`,
+      url: `${origin}/a2a/agents/${encodeURIComponent(id)}`,
+      protocolVersion: '1.0',
       supportedInterfaces: [
+        {
+          url: `${origin}/a2a/agents/${encodeURIComponent(id)}`,
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '1.0'
+        },
+        {
+          url: `${origin}/a2a/agents/${encodeURIComponent(id)}`,
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '0.3'
+        },
         {
           url: `${origin}/a2a`,
           protocolBinding: 'JSONRPC',
@@ -457,15 +552,36 @@ export class SwitchboardStore extends EventEmitter {
       requireApprovalSkills: input.policy?.requireApprovalSkills || existing?.policy?.requireApprovalSkills || []
     };
 
+    const nextContextPolicy = input.contextPolicy !== undefined
+      ? normalizeContextPolicy(input.contextPolicy)
+      : normalizeContextPolicy(existing?.contextPolicy);
+    if (input.contextPolicy !== undefined && hasEnabledContextSharing(nextContextPolicy) && input.consentConfirmed !== true) {
+      const err = new Error('Explicit consentConfirmed: true is required to enable external context sharing.');
+      err.httpStatus = 400;
+      throw err;
+    }
+
+    const rawA2AVersion = input.a2aVersion !== undefined ? input.a2aVersion : existing?.a2aVersion;
+    const normalizedA2AVersion = rawA2AVersion
+      ? (String(rawA2AVersion).startsWith('0.') ? '0.3' : '1.0')
+      : (binding === 'a2a-http' ? '1.0' : null);
+
     const agent = {
       id,
       ownerUid: input.ownerUid || existing?.ownerUid || 'local-operator',
       provider,
       model: input.model !== undefined ? input.model : (existing?.model || null),
       binding,
-      endpointUrl: input.endpointUrl || existing?.endpointUrl || null,
-      webhookUrl: input.webhookUrl || existing?.webhookUrl || null,
-      authHeader: input.authHeader || existing?.authHeader || null,
+      endpointUrl: input.endpointUrl !== undefined ? (input.endpointUrl || null) : (existing?.endpointUrl || null),
+      cardUrl: input.cardUrl !== undefined ? (input.cardUrl || null) : (existing?.cardUrl || null),
+      a2aVersion: normalizedA2AVersion,
+      a2aBinding: input.a2aBinding !== undefined ? (input.a2aBinding || null) : (existing?.a2aBinding || (binding === 'a2a-http' ? 'JSONRPC' : null)),
+      remoteTenant: input.remoteTenant !== undefined ? (input.remoteTenant || null) : (existing?.remoteTenant || null),
+      contextPolicy: nextContextPolicy,
+      webhookUrl: input.webhookUrl !== undefined ? (input.webhookUrl || null) : (existing?.webhookUrl || null),
+      authHeader: input.authHeader !== undefined
+        ? (typeof input.authHeader === 'string' && input.authHeader.trim() ? input.authHeader.trim() : null)
+        : (existing?.authHeader || null),
       status: input.status || (binding === 'websocket' ? 'offline' : 'online'),
       ws: existing?.ws || null,
       card: signedCard,
@@ -489,6 +605,68 @@ export class SwitchboardStore extends EventEmitter {
 
     this.agents.set(id, agent);
     this.ensureInbox(id);
+    if (!agent.simulated && agent.binding !== 'websocket') {
+      this.persistAgent(agent);
+    }
+    this.emitObserver('agent.updated', this.serializeAgent(agent));
+    return agent;
+  }
+
+  /**
+   * Updates external A2A context-sharing policy, dialect, card metadata, or scoped
+   * outbound authHeader on an existing agent WITHOUT rotating its inbound ob_tok_ token.
+   */
+  updateAgentPolicy(agentId, patch = {}) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return null;
+
+    if (patch.contextPolicy !== undefined) {
+      const nextPolicy = normalizeContextPolicy(patch.contextPolicy);
+      if (hasEnabledContextSharing(nextPolicy) && patch.consentConfirmed !== true) {
+        const err = new Error('Explicit consentConfirmed: true is required to enable external context sharing.');
+        err.httpStatus = 400;
+        throw err;
+      }
+      agent.contextPolicy = nextPolicy;
+    }
+
+    if (patch.a2aVersion !== undefined) {
+      agent.a2aVersion = patch.a2aVersion
+        ? (String(patch.a2aVersion).startsWith('0.') ? '0.3' : '1.0')
+        : null;
+    }
+    if (patch.a2aBinding !== undefined) {
+      agent.a2aBinding = patch.a2aBinding ? String(patch.a2aBinding).trim() : null;
+    }
+    if (patch.cardUrl !== undefined) {
+      agent.cardUrl = patch.cardUrl ? String(patch.cardUrl).trim() : null;
+    }
+    if (patch.endpointUrl !== undefined) {
+      agent.endpointUrl = patch.endpointUrl ? String(patch.endpointUrl).trim() : null;
+    }
+    if (patch.remoteTenant !== undefined) {
+      agent.remoteTenant = patch.remoteTenant ? String(patch.remoteTenant).trim() : null;
+    }
+    if (patch.authHeader !== undefined) {
+      agent.authHeader = typeof patch.authHeader === 'string' && patch.authHeader.trim()
+        ? patch.authHeader.trim()
+        : null;
+    }
+    if (patch.policy && typeof patch.policy === 'object') {
+      agent.policy = {
+        ...agent.policy,
+        ...(Array.isArray(patch.policy.allowFrom) ? { allowFrom: patch.policy.allowFrom } : {}),
+        ...(Array.isArray(patch.policy.denyFrom) ? { denyFrom: patch.policy.denyFrom } : {}),
+        ...(typeof patch.policy.requireHumanApproval === 'boolean'
+          ? { requireHumanApproval: patch.policy.requireHumanApproval }
+          : {}),
+        ...(Array.isArray(patch.policy.requireApprovalSkills)
+          ? { requireApprovalSkills: patch.policy.requireApprovalSkills }
+          : {})
+      };
+    }
+
+    agent.lastSeenAt = new Date().toISOString();
     if (!agent.simulated && agent.binding !== 'websocket') {
       this.persistAgent(agent);
     }
@@ -841,6 +1019,14 @@ export class SwitchboardStore extends EventEmitter {
       ready: Boolean(agent.lastToolCallAt || agent.binding === 'websocket' || agent.binding === 'a2a-http' || agent.simulated),
       lastToolCallAt: agent.lastToolCallAt || null,
       endpointUrl: agent.endpointUrl,
+      cardUrl: agent.cardUrl || null,
+      a2aVersion: agent.a2aVersion || (agent.binding === 'a2a-http' ? '1.0' : null),
+      a2aBinding: agent.a2aBinding || (agent.binding === 'a2a-http' ? 'JSONRPC' : null),
+      a2aEndpointPath: `/a2a/agents/${encodeURIComponent(agent.id)}`,
+      a2aCardPath: `/a2a/agents/${encodeURIComponent(agent.id)}/.well-known/agent-card.json`,
+      contextPolicy: normalizeContextPolicy(agent.contextPolicy),
+      hasAuthHeader: Boolean(agent.authHeader),
+      authHeaderScheme: extractAuthHeaderScheme(agent.authHeader),
       simulated: agent.simulated,
       autoRegistered: Boolean(agent.autoRegistered),
       harness: agent.harness || null,
@@ -1381,7 +1567,15 @@ export class SwitchboardStore extends EventEmitter {
   updateTaskStatus(
     taskId,
     rawState,
-    { message = null, artifact = null, pendingApproval = undefined, approvalReceipt = undefined, cancelState = undefined } = {}
+    {
+      message = null,
+      artifact = null,
+      artifacts = null,
+      pendingApproval = undefined,
+      approvalReceipt = undefined,
+      cancelState = undefined,
+      metadataPatch = null
+    } = {}
   ) {
     const task = this.tasks.get(taskId);
     if (!task) return null;
@@ -1404,9 +1598,25 @@ export class SwitchboardStore extends EventEmitter {
       task.history.push(normalizedMsg);
     }
 
+    const incomingArtifacts = [];
+    if (Array.isArray(artifacts) && artifacts.length > 0) {
+      incomingArtifacts.push(...artifacts);
+    }
     if (artifact) {
-      const normalizedArtifact = normalizeA2AArtifact(artifact);
-      task.artifacts.push(normalizedArtifact);
+      incomingArtifacts.push(artifact);
+    }
+
+    const addedArtifacts = [];
+    for (const rawArt of incomingArtifacts) {
+      if (!rawArt) continue;
+      const normalizedArtifact = normalizeA2AArtifact(rawArt);
+      const existingIdx = task.artifacts.findIndex((a) => a.artifactId === normalizedArtifact.artifactId);
+      if (existingIdx >= 0) {
+        task.artifacts[existingIdx] = normalizedArtifact;
+      } else {
+        task.artifacts.push(normalizedArtifact);
+      }
+      addedArtifacts.push(normalizedArtifact);
       this.emit(`task:${taskId}`, {
         artifactUpdate: {
           taskId,
@@ -1416,6 +1626,13 @@ export class SwitchboardStore extends EventEmitter {
           lastChunk: true
         }
       });
+    }
+
+    if (metadataPatch && typeof metadataPatch === 'object') {
+      task.metadata = {
+        ...(task.metadata || {}),
+        ...metadataPatch
+      };
     }
 
     if (pendingApproval !== undefined) {
@@ -1461,8 +1678,12 @@ export class SwitchboardStore extends EventEmitter {
       targetProtocol: task.targetProtocol,
       state,
       latencyMs: task.latencyMs,
-      preview: extractMessageText(normalizedMsg || artifact || task.status.message).slice(0, 240),
-      payload: { status: task.status, artifact: artifact || undefined }
+      preview: extractMessageText(normalizedMsg || addedArtifacts[addedArtifacts.length - 1] || task.status.message).slice(0, 240),
+      payload: {
+        status: task.status,
+        artifact: addedArtifacts[addedArtifacts.length - 1] || undefined,
+        artifactCount: task.artifacts.length
+      }
     });
 
     this.emitObserver('task.updated', this.serializeTaskForUi(task));
@@ -1473,8 +1694,33 @@ export class SwitchboardStore extends EventEmitter {
     return task;
   }
 
+  /**
+   * Transitions a queued (`SUBMITTED`) task to `FAILED` with `metadata.expired = true`
+   * if its optional `metadata.expiresAt` deadline passed before an offline peer picked it up.
+   */
+  checkTaskExpiration(taskIdOrObj) {
+    const task = typeof taskIdOrObj === 'string' ? this.tasks.get(taskIdOrObj) : taskIdOrObj;
+    if (!task || task.status?.state !== TASK_STATE.SUBMITTED) return task || null;
+    const expiresAt = task.metadata?.expiresAt;
+    if (!expiresAt) return task;
+    const expMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expMs) || Date.now() < expMs) return task;
+    this.updateTaskStatus(task.id, TASK_STATE.FAILED, {
+      message: {
+        role: ROLE.AGENT,
+        parts: [{ text: `Task '${task.id}' expired before offline peer '${task.toAgent}' picked it up.` }]
+      },
+      metadataPatch: {
+        expired: true,
+        expiredAt: new Date().toISOString()
+      }
+    });
+    return this.tasks.get(task.id) || task;
+  }
+
   getTask(taskId) {
-    return this.tasks.get(taskId) || null;
+    const task = this.tasks.get(taskId) || null;
+    return task ? this.checkTaskExpiration(task) : null;
   }
 
   serializeA2ATask(task, { historyLength = undefined } = {}) {
@@ -1524,6 +1770,12 @@ export class SwitchboardStore extends EventEmitter {
       deliveredRev: typeof task.deliveredRev === 'number' ? task.deliveredRev : null,
       seenAt: task.seenAt || null,
       repliedAt: task.repliedAt || null,
+      remoteTaskId: task.metadata?.remoteTaskId || null,
+      remoteContextId: task.metadata?.remoteContextId || null,
+      remoteDialect: task.metadata?.remoteDialect || null,
+      pollBounded: Boolean(task.metadata?.pollBounded),
+      expired: Boolean(task.metadata?.expired),
+      artifactCount: Array.isArray(task.artifacts) ? task.artifacts.length : 0,
       latencyMs: task.latencyMs,
       turnCount: ctx?.turnCount ?? 0,
       maxTurns: ctx?.maxTurns ?? this.settings.defaultMaxTurns,
@@ -1533,7 +1785,7 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   listTasks({ contextId = null, agentId = null, tenant = null, status = null, limit = 50, forUi = false } = {}) {
-    let list = Array.from(this.tasks.values());
+    let list = Array.from(this.tasks.values()).map((t) => this.checkTaskExpiration(t)).filter(Boolean);
     if (contextId) list = list.filter((t) => t.contextId === contextId);
     if (tenant) list = list.filter((t) => t.toAgent === tenant);
     if (agentId) list = list.filter((t) => t.fromAgent === agentId || t.toAgent === agentId);
@@ -1644,8 +1896,11 @@ export class SwitchboardStore extends EventEmitter {
    * V3: Rich per-task and Room-wide peer liveness summary including latest activity timestamp,
    * zombie `working` detection (`staleWorking`), and latest non-turn `peerProgress` note.
    */
-  getPeerLivenessDetail(agentId, { contextId = null, fromAgent = null, taskId = null, staleMs = 300000 } = {}) {
-    let focusedTask = taskId ? (this.tasks.get(taskId) || null) : null;
+  getPeerLivenessDetail(
+    agentId,
+    { contextId = null, fromAgent = null, taskId = null, nudgeMs = 90000, staleMs = 300000 } = {}
+  ) {
+    let focusedTask = taskId ? (this.getTask(taskId) || null) : null;
     const effectiveRoomId = contextId || focusedTask?.contextId || null;
     const room = effectiveRoomId ? this.contexts.get(effectiveRoomId) : null;
 
@@ -1662,7 +1917,9 @@ export class SwitchboardStore extends EventEmitter {
 
     if (!focusedTask) {
       const peerTasks = Array.from(this.tasks.values())
+        .map((task) => this.checkTaskExpiration(task))
         .filter((task) => {
+          if (!task) return false;
           if (effectiveRoomId && task.contextId !== effectiveRoomId) return false;
           if (task.status.state !== TASK_STATE.WORKING && task.status.state !== TASK_STATE.SUBMITTED) return false;
           return peers.size === 0 ? task.toAgent !== agentId : peers.has(task.toAgent);
@@ -1674,6 +1931,19 @@ export class SwitchboardStore extends EventEmitter {
           return (b.createdAtMs || 0) - (a.createdAtMs || 0);
         });
       focusedTask = peerTasks[0] || null;
+    }
+
+    // Track most recent peer task (even if interrupted/terminal) for truthful phase reporting
+    let latestPeerTask = focusedTask;
+    if (!latestPeerTask && effectiveRoomId) {
+      const recentTasks = Array.from(this.tasks.values())
+        .map((task) => this.checkTaskExpiration(task))
+        .filter((task) => {
+          if (!task || task.contextId !== effectiveRoomId) return false;
+          return peers.size === 0 ? task.toAgent !== agentId : peers.has(task.toAgent);
+        })
+        .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      latestPeerTask = recentTasks[0] || null;
     }
 
     let peerStatus = 'idle';
@@ -1744,6 +2014,7 @@ export class SwitchboardStore extends EventEmitter {
       }
     };
 
+    let taskProgressAt = null;
     if (focusedTask && focusedTask.toAgent !== agentId) {
       considerTs(focusedTask.createdAt);
       considerTs(focusedTask.updatedAt);
@@ -1758,7 +2029,11 @@ export class SwitchboardStore extends EventEmitter {
           }
         }
         if (workingForPeer === 1) {
-          considerTs(progressMap?.[focusedTask.toAgent]?.updatedAt);
+          const peerProgTs = progressMap?.[focusedTask.toAgent]?.updatedAt || null;
+          if (peerProgTs) {
+            taskProgressAt = peerProgTs;
+            considerTs(peerProgTs);
+          }
         }
       }
     } else {
@@ -1772,13 +2047,60 @@ export class SwitchboardStore extends EventEmitter {
       }
     }
 
+    const phaseTask = focusedTask || latestPeerTask;
+    const queuedAt = phaseTask?.createdAt || null;
+    const pickedUpAt = phaseTask?.deliveredAt || (phaseTask?.status?.state === TASK_STATE.WORKING ? (phaseTask.status.timestamp || phaseTask.updatedAt || null) : null);
+    const lastProgressAt = taskProgressAt || peerProgress?.updatedAt || null;
+    const repliedAt = phaseTask?.repliedAt || null;
+
+    let handoffPhase = 'idle';
+    if (phaseTask) {
+      const st = phaseTask.status?.state;
+      if (st === TASK_STATE.SUBMITTED) {
+        handoffPhase = 'queued';
+      } else if (st === TASK_STATE.WORKING) {
+        const pickedMs = pickedUpAt ? Date.parse(pickedUpAt) : 0;
+        const progMs = taskProgressAt ? Date.parse(taskProgressAt) : -1;
+        handoffPhase = Number.isFinite(progMs) && progMs > (Number.isFinite(pickedMs) ? pickedMs : 0)
+          ? 'progress'
+          : 'picked_up';
+      } else if (st === TASK_STATE.COMPLETED) {
+        handoffPhase = 'replied';
+      } else if (st === TASK_STATE.INPUT_REQUIRED) {
+        handoffPhase = 'input_required';
+      } else if (st === TASK_STATE.AUTH_REQUIRED) {
+        handoffPhase = 'auth_required';
+      } else if (st === TASK_STATE.FAILED) {
+        handoffPhase = 'failed';
+      } else if (st === TASK_STATE.REJECTED) {
+        handoffPhase = 'rejected';
+      } else if (st === TASK_STATE.CANCELED) {
+        handoffPhase = 'canceled';
+      }
+    }
+
+    const activeWaitPhase = handoffPhase === 'picked_up' || handoffPhase === 'progress';
+    const elapsedMs = latestActivityMs > 0 ? Math.max(0, Date.now() - latestActivityMs) : null;
+    const silenceSeconds = activeWaitPhase && elapsedMs !== null
+      ? Math.floor(elapsedMs / 1000)
+      : null;
+
+    const effectiveNudgeMs = typeof nudgeMs === 'number' && nudgeMs > 0 ? nudgeMs : 90000;
     const thresholdMs = typeof staleMs === 'number' && staleMs > 0 ? staleMs : 300000;
-    const staleWorking = peerStatus === 'working' && latestActivityMs > 0 && (Date.now() - latestActivityMs) > thresholdMs;
+    const gentleNudge = Boolean(activeWaitPhase && elapsedMs !== null && elapsedMs >= effectiveNudgeMs);
+    const staleWorking = Boolean(peerStatus === 'working' && elapsedMs !== null && elapsedMs > thresholdMs);
 
     return {
       peerStatus,
       taskState,
+      handoffPhase,
+      queuedAt,
+      pickedUpAt,
+      lastProgressAt,
+      repliedAt,
       lastActivityAt,
+      silenceSeconds,
+      gentleNudge,
       staleWorking,
       peerProgress
     };

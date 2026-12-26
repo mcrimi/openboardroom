@@ -1,6 +1,7 @@
 import { INTERRUPTED_STATES, TASK_STATE, TERMINAL_STATES } from './store.js';
 import { ROOMS_EXTENSION_URI } from './rooms.js';
 import { isAgentBearerToken } from './security.js';
+import { toCompatV03Task } from './a2a-bridge.js';
 
 export const A2A_VERSION = '1.0';
 
@@ -55,7 +56,84 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
   return trust.signAgentCard(unsigned);
 }
 
-export async function handleA2AJsonRpc({ body, req, res, store, router, trust, baseUrl }) {
+/**
+ * Builds an addressable per-agent A2A Agent Card supporting both A2A v1.0 and v0.3
+ * JSON-RPC clients directly at `/a2a/agents/:agentId` without hub-specific routing fields.
+ */
+export function buildPerAgentCard({ trust, baseUrl, agent }) {
+  const origin = baseUrl.replace(/\/$/, '');
+  const encodedId = encodeURIComponent(agent.id);
+  const agentEndpoint = `${origin}/a2a/agents/${encodedId}`;
+  const unsigned = {
+    name: agent.card?.name || agent.id,
+    description: agent.card?.description || `Cloud agent (${agent.provider || 'custom'})`,
+    url: agentEndpoint,
+    protocolVersion: '1.0',
+    preferredTransport: 'JSONRPC',
+    supportedInterfaces: [
+      { url: agentEndpoint, protocolBinding: 'JSONRPC', protocolVersion: '1.0' },
+      { url: agentEndpoint, protocolBinding: 'JSONRPC', protocolVersion: '0.3' },
+      { url: `${origin}/${encodedId}`, protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }
+    ],
+    additionalInterfaces: [
+      { url: agentEndpoint, transport: 'JSONRPC' }
+    ],
+    provider: {
+      organization: agent.provider || 'OpenBoardroom',
+      url: origin
+    },
+    version: agent.card?.version || '2.0.2',
+    capabilities: {
+      streaming: agent.binding === 'websocket' || agent.binding === 'a2a-http',
+      pushNotifications: true,
+      extendedAgentCard: true,
+      extensions: [
+        {
+          uri: ROOMS_EXTENSION_URI,
+          description: 'OpenBoardroom Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+          required: false
+        }
+      ]
+    },
+    securitySchemes: {
+      bearerAuth: {
+        httpAuthSecurityScheme: {
+          scheme: 'bearer',
+          bearerFormat: 'Opaque or JWT'
+        }
+      }
+    },
+    securityRequirements: [{ schemes: { bearerAuth: { list: [] } } }],
+    defaultInputModes: ['text/plain', 'application/json'],
+    defaultOutputModes: ['text/plain', 'application/json'],
+    skills: Array.isArray(agent.card?.skills) ? agent.card.skills : []
+  };
+  return trust.signAgentCard(unsigned);
+}
+
+export function canCallerAccessTask({ store, caller, task, enforceOwnerIsolation = false }) {
+  if (!task) return false;
+  const mustCheck = enforceOwnerIsolation || (caller?.ownerUid && caller.ownerUid !== 'local-operator');
+  if (!mustCheck) return true;
+  if (caller.agentId === task.fromAgent || caller.agentId === task.toAgent) return true;
+  return store.canAgentAccessPeer(caller.agentId, task.toAgent, {
+    callerOwnerUid: caller.ownerUid,
+    roomId: task.contextId
+  });
+}
+
+export async function handleA2AJsonRpc({
+  body,
+  req,
+  res,
+  store,
+  router,
+  trust,
+  baseUrl,
+  fixedTargetAgent = null,
+  requireA2AAuth = false,
+  enforceOwnerIsolation = false
+}) {
   const a2aHeaders = { 'a2a-version': A2A_VERSION };
   if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
     return sendA2AJson(res, 400, {
@@ -66,48 +144,94 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
   }
 
   const { id = null, method, params = {} } = body;
+  const isV03Method =
+    method === 'message/send' ||
+    method === 'message/stream' ||
+    method === 'tasks/get' ||
+    method === 'tasks/list' ||
+    method === 'tasks/cancel' ||
+    method === 'tasks/resubscribe' ||
+    method === 'agent/getAuthenticatedExtendedCard';
+  const replyJson = (status, payload) => (isV03Method
+    ? sendJson(res, status, payload)
+    : sendA2AJson(res, status, payload, a2aHeaders));
+
   const caller = resolveCallerIdentity(req, trust, params.fromAgent || params.metadata?.fromAgent || 'a2a-client', store);
   if (caller.error) {
-    return sendA2AJson(res, 401, {
+    return replyJson(401, {
       jsonrpc: '2.0',
       id,
       error: { code: -32001, message: caller.error }
-    }, a2aHeaders);
+    });
+  }
+  if (requireA2AAuth && caller.authMethod !== 'verified-bearer') {
+    return replyJson(401, {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32001, message: 'Unauthorized: Bearer token required for A2A endpoint.' }
+    });
   }
 
-  const targetAgent = params.tenant || params.toAgent || params.targetAgent || params.metadata?.toAgent;
+  const explicitTarget = params.tenant || params.toAgent || params.targetAgent || params.metadata?.toAgent || null;
+  if (fixedTargetAgent) {
+    if (!store.getAgent(fixedTargetAgent)) {
+      return replyJson(404, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32001, message: `Target agent '${fixedTargetAgent}' not found.` }
+      });
+    }
+    if (explicitTarget && explicitTarget !== fixedTargetAgent) {
+      return replyJson(400, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Target mismatch: route is bound to '${fixedTargetAgent}', not '${explicitTarget}'.` }
+      });
+    }
+  }
+  const targetAgent = fixedTargetAgent || explicitTarget;
+  const effectiveOwnerIsolation = Boolean(enforceOwnerIsolation || requireA2AAuth);
 
   try {
     switch (method) {
       case 'GetExtendedAgentCard':
       case 'agent/getAuthenticatedExtendedCard': {
-        const card = targetAgent
-          ? store.getAgent(targetAgent)?.card
-          : buildHubAgentCard({ trust, baseUrl, agents: store.listAgents() });
-        if (!card) {
-          return sendA2AJson(res, 404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Agent not found.' } }, a2aHeaders);
+        const agent = targetAgent ? store.getAgent(targetAgent) : null;
+        if (targetAgent && !agent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Agent not found.' } });
         }
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: card }, a2aHeaders);
+        if (agent && effectiveOwnerIsolation && !store.canAgentAccessPeer(caller.agentId, agent.id, { callerOwnerUid: caller.ownerUid })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: agent belongs to a different owner.' } });
+        }
+        const card = agent
+          ? buildPerAgentCard({ trust, baseUrl, agent })
+          : buildHubAgentCard({ trust, baseUrl, agents: store.listAgents({ ownerUid: effectiveOwnerIsolation ? caller.ownerUid : null }) });
+        return replyJson(200, { jsonrpc: '2.0', id, result: card });
       }
 
       case 'SendMessage':
       case 'message/send': {
         if (!targetAgent) {
-          return sendA2AJson(res, 400, {
+          return replyJson(400, {
             jsonrpc: '2.0',
             id,
-            error: { code: -32602, message: 'Missing target agent: specify `tenant` (A2A v1.0) or `toAgent`.' }
-          }, a2aHeaders);
+            error: { code: -32602, message: 'Missing target agent: use /a2a/agents/:id or specify `tenant` / `toAgent`.' }
+          });
         }
         const cfg = params.configuration || {};
         const returnImmediately = typeof cfg.returnImmediately === 'boolean'
           ? cfg.returnImmediately
           : cfg.blocking === false;
         const clientRequestId = params.clientRequestId || params.metadata?.clientRequestId || null;
+        const taskMetadata = {
+          ...(params.metadata || {}),
+          ...(typeof cfg.expireAfterMs === 'number' && cfg.expireAfterMs > 0 ? { expireAfterMs: cfg.expireAfterMs } : {})
+        };
 
         const task = await router.sendMessage({
           fromAgent: caller.agentId,
           callerAuth: caller.authMethod,
+          callerOwnerUid: caller.ownerUid,
           toAgentId: targetAgent,
           message: params.message,
           contextId: params.contextId || params.message?.contextId || null,
@@ -119,26 +243,28 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
           timeoutMs: cfg.timeoutMs || 25000,
           maxTurns: cfg.maxTurns || params.metadata?.maxTurns,
           historyLength: cfg.historyLength,
-          pushNotificationConfig: cfg.taskPushNotificationConfig || null,
-          metadata: params.metadata || {}
+          pushNotificationConfig: cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null,
+          metadata: taskMetadata
         });
         const { _timedOut, _deduplicated, _duplicateWarning, ...cleanTask } = task;
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: { task: cleanTask } }, a2aHeaders);
+        const resultPayload = isV03Method ? toCompatV03Task(cleanTask) : { task: cleanTask };
+        return replyJson(200, { jsonrpc: '2.0', id, result: resultPayload });
       }
 
       case 'SendStreamingMessage':
       case 'message/stream': {
         if (!targetAgent) {
-          return sendA2AJson(res, 400, {
+          return replyJson(400, {
             jsonrpc: '2.0',
             id,
-            error: { code: -32602, message: 'Missing target agent: specify `tenant` (A2A v1.0) or `toAgent`.' }
-          }, a2aHeaders);
+            error: { code: -32602, message: 'Missing target agent: use /a2a/agents/:id or specify `tenant` / `toAgent`.' }
+          });
         }
         const cfg = params.configuration || {};
         const task = await router.sendMessage({
           fromAgent: caller.agentId,
           callerAuth: caller.authMethod,
+          callerOwnerUid: caller.ownerUid,
           toAgentId: targetAgent,
           message: params.message,
           contextId: params.contextId || params.message?.contextId || null,
@@ -148,7 +274,7 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
           originProtocol: 'a2a-http',
           returnImmediately: true,
           maxTurns: cfg.maxTurns || params.metadata?.maxTurns,
-          pushNotificationConfig: cfg.taskPushNotificationConfig || null,
+          pushNotificationConfig: cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null,
           metadata: params.metadata || {}
         });
         return streamTaskAsSse({ req, res, store, taskId: task.id, rpcId: id });
@@ -158,7 +284,7 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
       case 'tasks/get': {
         const task = store.getTask(params.id || params.taskId);
         if (!task) {
-          return sendA2AJson(res, 404, {
+          return replyJson(404, {
             jsonrpc: '2.0',
             id,
             error: {
@@ -166,36 +292,67 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
               message: 'Task not found.',
               data: { type: 'https://a2a-protocol.org/errors/task-not-found' }
             }
-          }, a2aHeaders);
+          });
         }
-        return sendA2AJson(
-          res,
-          200,
-          { jsonrpc: '2.0', id, result: store.serializeA2ATask(task, { historyLength: params.historyLength }) },
-          a2aHeaders
-        );
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
+        if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
+        const serialized = store.serializeA2ATask(task, { historyLength: params.historyLength });
+        return replyJson(200, {
+          jsonrpc: '2.0',
+          id,
+          result: isV03Method ? toCompatV03Task(serialized) : serialized
+        });
       }
 
       case 'ListTasks':
       case 'tasks/list': {
-        const tasks = store.listTasks({
-          contextId: params.contextId || null,
-          tenant: params.tenant || null,
-          agentId: params.agentId || null,
-          status: params.status || null,
-          limit: params.pageSize || params.limit || 50
+        let rawTasks = Array.from(store.tasks.values()).map((t) => store.checkTaskExpiration(t)).filter(Boolean);
+        if (params.contextId) rawTasks = rawTasks.filter((t) => t.contextId === params.contextId);
+        if (fixedTargetAgent || params.tenant) {
+          const wantTenant = fixedTargetAgent || params.tenant;
+          rawTasks = rawTasks.filter((t) => t.toAgent === wantTenant);
+        }
+        if (params.agentId) rawTasks = rawTasks.filter((t) => t.fromAgent === params.agentId || t.toAgent === params.agentId);
+        if (params.status) rawTasks = rawTasks.filter((t) => t.status.state === params.status);
+        if (effectiveOwnerIsolation) {
+          rawTasks = rawTasks.filter((t) => canCallerAccessTask({ store, caller, task: t, enforceOwnerIsolation: true }));
+        }
+        rawTasks.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        const limit = Number(params.pageSize || params.limit || 50);
+        const tasks = rawTasks.slice(0, limit).map((t) => {
+          const s = store.serializeA2ATask(t);
+          return isV03Method ? toCompatV03Task(s) : s;
         });
-        return sendA2AJson(res, 200, {
+        return replyJson(200, {
           jsonrpc: '2.0',
           id,
           result: { tasks, nextPageToken: '', pageSize: tasks.length, totalSize: tasks.length }
-        }, a2aHeaders);
+        });
       }
 
       case 'CancelTask':
       case 'tasks/cancel': {
-        const outcome = await router.cancelTask(params.id || params.taskId, params.reason);
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: outcome.task }, a2aHeaders);
+        const taskId = params.id || params.taskId;
+        const existing = store.getTask(taskId);
+        if (!existing) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
+        }
+        if (fixedTargetAgent && existing.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
+        if (!canCallerAccessTask({ store, caller, task: existing, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
+        const outcome = await router.cancelTask(taskId, params.reason);
+        return replyJson(200, {
+          jsonrpc: '2.0',
+          id,
+          result: isV03Method ? toCompatV03Task(outcome.task) : outcome.task
+        });
       }
 
       case 'SubscribeToTask':
@@ -203,56 +360,75 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
         const taskId = params.id || params.taskId;
         const task = store.getTask(taskId);
         if (!task) {
-          return sendA2AJson(res, 404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } }, a2aHeaders);
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
+        }
+        if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
         }
         if (TERMINAL_STATES.has(task.status.state)) {
-          return sendA2AJson(res, 400, {
+          return replyJson(400, {
             jsonrpc: '2.0',
             id,
             error: { code: -32004, message: 'UnsupportedOperationError: task is already in a terminal state.' }
-          }, a2aHeaders);
+          });
         }
         return streamTaskAsSse({ req, res, store, taskId, rpcId: id });
       }
 
       case 'CreateTaskPushNotificationConfig': {
-        const saved = store.createPushConfig(params.taskId, params);
-        if (!saved) {
-          return sendA2AJson(res, 404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } }, a2aHeaders);
+        const task = store.getTask(params.taskId);
+        if (!task) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
         }
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: saved }, a2aHeaders);
+        if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
+        const saved = store.createPushConfig(params.taskId, params);
+        return replyJson(200, { jsonrpc: '2.0', id, result: saved });
       }
 
       case 'GetTaskPushNotificationConfig': {
+        const task = store.getTask(params.taskId);
+        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
         const cfg = store.getPushConfig(params.taskId, params.id);
         if (!cfg) {
-          return sendA2AJson(res, 404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Push config not found.' } }, a2aHeaders);
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Push config not found.' } });
         }
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: cfg }, a2aHeaders);
+        return replyJson(200, { jsonrpc: '2.0', id, result: cfg });
       }
 
       case 'ListTaskPushNotificationConfigs': {
-        return sendA2AJson(res, 200, {
+        const task = store.getTask(params.taskId);
+        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
+        return replyJson(200, {
           jsonrpc: '2.0',
           id,
           result: { configs: store.listPushConfigs(params.taskId), nextPageToken: '' }
-        }, a2aHeaders);
+        });
       }
 
       case 'DeleteTaskPushNotificationConfig': {
+        const task = store.getTask(params.taskId);
+        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
         store.deletePushConfig(params.taskId, params.id);
-        return sendA2AJson(res, 200, { jsonrpc: '2.0', id, result: {} }, a2aHeaders);
+        return replyJson(200, { jsonrpc: '2.0', id, result: {} });
       }
 
       default:
-        return sendA2AJson(res, 404, {
+        return replyJson(404, {
           jsonrpc: '2.0',
           id,
           error: { code: -32601, message: `Unknown A2A method: ${method}` }
-        }, a2aHeaders);
+        });
     }
   } catch (err) {
-    return sendA2AJson(res, err.httpStatus || 500, {
+    return replyJson(err.httpStatus || 500, {
       jsonrpc: '2.0',
       id,
       error: {
@@ -263,7 +439,7 @@ export async function handleA2AJsonRpc({ body, req, res, store, router, trust, b
           ...(err.existingTaskId ? { existingTaskId: err.existingTaskId } : {})
         }
       }
-    }, a2aHeaders);
+    });
   }
 }
 
