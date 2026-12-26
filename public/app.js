@@ -727,7 +727,7 @@ function renderProgress(room) {
   const tasks = room.tasks || [];
   $('taskDetails').hidden = !tasks.length;
   $('taskList').innerHTML = tasks.map((task) => {
-    const status = (task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
+    const status = (task.handoffPhase || task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
     const delivery = task.deliveredRev == null ? '' : ` · picked up at rev ${escapeHtml(task.deliveredRev)}`;
     return `<p>${escapeHtml(task.fromAgent)} → ${escapeHtml(task.toAgent)} · ${escapeHtml(status)}
       <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}</span></p>`;
@@ -740,13 +740,29 @@ function renderProgress(room) {
       notes.push(`<div><strong>${escapeHtml(id)}</strong> · ${escapeHtml(progress.text)} · ${relativeTime(progress.updatedAt)}</div>`);
     }
     for (const task of tasks) {
-      if (task.state !== 'TASK_STATE_WORKING' || !(Date.now() - Date.parse(task.lastActivityAt) > 300000)) continue;
-      notes.push(`<div class="stale">${escapeHtml(task.toAgent)} picked up the task but hasn’t reported progress in over 5 minutes. Check in before waiting longer.</div>`);
+      const peer = escapeHtml(task.toAgent);
+      if (['input_required', 'auth_required'].includes(task.handoffPhase) && task.id !== room.pendingApproval?.id) {
+        const reason = task.status?.message?.parts?.map((part) => part.text).filter(Boolean).join(' ');
+        notes.push(`<div>${peer} needs ${task.handoffPhase === 'auth_required' ? 'authorization' : 'input'}. ${escapeHtml(reason || '')}</div>`);
+        continue;
+      }
+      if (task.state !== 'TASK_STATE_WORKING' && !['picked_up', 'progress'].includes(task.handoffPhase)) continue;
+      const silence = (Date.now() - Date.parse(task.lastActivityAt)) / 1000;
+      const stale = silence >= 300;
+      if (!stale && (!(silence >= 90) || task.handoffPhase === 'queued')) continue;
+      const action = task.push ? 'Check the remote endpoint before retrying.'
+        : '<button type="button" class="btn btn-sm btn-ghost" data-check-in>Copy check-in</button>';
+      notes.push(`<div class="${stale ? 'stale' : ''}">${peer} · no ${task.handoffPhase === 'queued' ? 'pickup' : 'progress'} reported in ${stale ? 'over 5 minutes' : '90 seconds'}. ${action}</div>`);
     }
   }
   const html = notes.join('');
   if (state.progressHtml !== html) {
     $('roomProgress').innerHTML = html;
+    for (const button of $('roomProgress').querySelectorAll('[data-check-in]')) {
+      button.addEventListener('click', () => copyText(
+        `Check in on OpenBoardroom Room ${room.id}. If still working, send a progress update. If blocked, explain what you need. Don't restart or resend the task.`,
+        'Copied check-in · no task resent'));
+    }
     state.progressHtml = html;
   }
 }
@@ -829,13 +845,15 @@ $('extendTurns').addEventListener('click', async () => {
   }
 });
 
+const discussionMandate = 'Read the brief and Board. If a reply is requested, reply directly to the peer via send with basedOnRevision. Continue the wait/reply discussion until agreement, a pause, a need for human input, no reply is requested, or the wait budget runs out. Implementation and external actions require separate authorization.';
+
 function copyJoinPrompt() {
-  copyText('Call wait() on your OpenBoardroom MCP to join the newest active Room.', 'Copied wait() prompt');
+  copyText(`Call wait() on your OpenBoardroom MCP to join the newest active Room. ${discussionMandate}`, 'Copied wait() prompt');
 }
 
 function copyRoomPrompt() {
   const room = getActiveRoom();
-  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room.`, 'Copied prompt for this room');
+  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
 }
 
 $('copyRoomJoin').addEventListener('click', copyRoomPrompt);
@@ -1508,7 +1526,7 @@ els.roomInviteBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/invite`, { method: 'POST', body: '{}' });
-    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room.`, `Invite code ${res.inviteCode} copied (15m single-use)`);
+    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
   } catch (err) {
     toast(err.message);
   }
@@ -1751,6 +1769,7 @@ function buildAgentRulesSnippet() {
     '',
     '## Collaboration Workflow',
     '- Use the 4 OpenBoardroom tools: `list_agents`, `send`, `wait`, `finish`.',
+    `- On joining a Room via wait(): ${discussionMandate}`,
     '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message, waitMs: 0 })`.',
     '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `invitePrompt` BEFORE calling `wait()`.',
     '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',

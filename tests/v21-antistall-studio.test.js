@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
+import { serializeRoomForUi } from '../src/rooms.js';
+import { SwitchboardStore, TASK_STATE } from '../src/store.js';
 
 // Exercise the browser's actual event handlers with a controllable socket and clock.
 function studio() {
@@ -134,4 +136,48 @@ test('observer backs off, stops, and lets the operator retry; disconnect invalid
   assert.equal(ui.state.rooms.length, 0);
   assert.equal(ui.sockets.length, 2);
   assert.equal(ui.timers.size, 0);
+});
+
+test('Studio separates queued, picked up, progress and replied; check-ins never dispatch', () => {
+  const store = new SwitchboardStore();
+  const room = store.getOrCreateContext('handoff');
+  const task = store.createTask({ contextId: room.id, fromAgent: 'a', toAgent: 'b', message: 'Go' }).task;
+  const snapshot = () => serializeRoomForUi(store, room);
+  const ui = studio();
+  assert.equal(snapshot().tasks[0].handoffPhase, 'queued');
+  store.updateTaskStatus(task.id, TASK_STATE.WORKING);
+  const old = new Date(Date.now() - 91000).toISOString();
+  task.createdAt = task.updatedAt = task.status.timestamp = task.deliveredAt = old;
+  const picked = snapshot();
+  assert.equal(picked.tasks[0].handoffPhase, 'picked_up');
+  assert.equal(picked.tasks[0].gentleNudge, true);
+  assert.equal(picked.tasks[0].staleWorking, false);
+  assert.match(picked.liveness.text, /no progress/);
+  ui.renderProgress(picked);
+  assert.match(ui.$('roomProgress').innerHTML, /90 seconds.*Copy check-in/);
+  assert.equal(ui.requests.length, 0);
+  room.agentProgress = { b: { text: 'Testing', updatedAt: new Date().toISOString() } };
+  const progress = snapshot();
+  assert.equal(progress.tasks[0].handoffPhase, 'progress');
+  assert.equal(progress.tasks[0].gentleNudge, false);
+  store.updateTaskStatus(task.id, TASK_STATE.COMPLETED);
+  assert.equal(snapshot().tasks[0].handoffPhase, 'replied');
+});
+
+test('remote dispatch is not pickup and remote input or auth is not web approval', () => {
+  const store = new SwitchboardStore();
+  const room = store.getOrCreateContext('push');
+  const task = store.createTask({ contextId: room.id, targetProtocol: 'a2a-http', fromAgent: 'a', toAgent: 'b', message: 'Go' }).task;
+  const ui = studio();
+  for (const [state, phase] of [[TASK_STATE.WORKING, 'queued'], [TASK_STATE.INPUT_REQUIRED, 'input_required'],
+    [TASK_STATE.AUTH_REQUIRED, 'auth_required'], [TASK_STATE.FAILED, 'failed']]) {
+    store.updateTaskStatus(task.id, state, { message: { parts: [{ text: '<ask>' }] } });
+    const view = serializeRoomForUi(store, room);
+    assert.equal(view.tasks[0].handoffPhase, phase);
+    assert.equal(view.liveness.kind, phase);
+    assert.equal(view.pendingApproval, null);
+    ui.renderProgress(view);
+    assert.doesNotMatch(ui.$('roomProgress').innerHTML, /<ask>|Copy check-in/);
+    if (state === TASK_STATE.INPUT_REQUIRED) assert.match(ui.$('roomProgress').innerHTML, /&lt;ask&gt;/);
+  }
 });

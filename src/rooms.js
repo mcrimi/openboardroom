@@ -785,11 +785,30 @@ function serializeRoomTasks(store, tasks, agentProgress) {
     const heartbeat = state === TASK_STATE.WORKING && workingCounts.get(task.toAgent) === 1
       ? agentProgress[task.toAgent]?.updatedAt
       : null;
-    const timestamps = [task.createdAt, task.updatedAt, task.status.timestamp, task.deliveredAt, task.lastActivityAt, heartbeat];
+    const binding = task.targetProtocol || store.getAgent?.(task.toAgent)?.binding;
+    const push = binding === 'a2a-http' || binding === 'websocket';
+    // Dispatch can set WORKING before a remote agent acknowledges anything.
+    const pickedUpAt = task.pickedUpAt || task.deliveredAt || null;
+    const progressMs = Math.max(...[task.lastProgressAt, heartbeat].map(Date.parse).filter(Number.isFinite));
+    const lastProgressAt = progressMs >= Date.parse(pickedUpAt || task.createdAt)
+      ? new Date(progressMs).toISOString() : null;
+    const timestamps = [task.createdAt, task.updatedAt, task.status.timestamp, pickedUpAt, task.lastActivityAt, lastProgressAt];
     const latest = Math.max(...timestamps.map(Date.parse).filter(Number.isFinite));
+    const active = state === TASK_STATE.WORKING || state === TASK_STATE.SUBMITTED;
+    const handoffPhase = active ? (lastProgressAt ? 'progress' : pickedUpAt ? 'picked_up' : 'queued')
+      : state === TASK_STATE.COMPLETED ? 'replied' : state.replace(/^TASK_STATE_/, '').toLowerCase();
+    const silenceSeconds = active && Number.isFinite(latest) ? Math.max(0, Math.floor((Date.now() - latest) / 1000)) : null;
     return {
       ...store.serializeTaskForUi(task),
       state,
+      push,
+      handoffPhase,
+      queuedAt: task.createdAt,
+      pickedUpAt,
+      lastProgressAt,
+      silenceSeconds,
+      gentleNudge: active && handoffPhase !== 'queued' && silenceSeconds >= 90,
+      staleWorking: state === TASK_STATE.WORKING && silenceSeconds >= 300,
       lastActivityAt: Number.isFinite(latest) ? new Date(latest).toISOString() : null,
       deliveredAt: task.deliveredAt ?? null,
       deliveredRev: task.deliveredRev ?? null
@@ -833,8 +852,11 @@ export function serializeRoomForUi(store, room) {
     .filter((t) => t.contextId === room.id)
     .sort((a, b) => a.createdAtMs - b.createdAtMs);
   const uiTasks = serializeRoomTasks(store, tasks, agentProgress);
-  const pendingApprovalTask = uiTasks.find((t) => t.state === TASK_STATE.INPUT_REQUIRED) || null;
-  const activeTask = tasks.slice().reverse().find((t) => t.status.state === TASK_STATE.WORKING || t.status.state === TASK_STATE.SUBMITTED) || null;
+  // Legacy local approval tasks may lack a receipt. A remote interruption is
+  // not a request to approve a dispatch that has already happened.
+  const pendingApprovalTask = uiTasks.find((t) => t.state === TASK_STATE.INPUT_REQUIRED && (t.pendingApproval || !t.push)) || null;
+  const interruption = uiTasks.findLast((t) => t.state === TASK_STATE.INPUT_REQUIRED || t.state === TASK_STATE.AUTH_REQUIRED);
+  const activeTask = uiTasks.findLast((t) => t.state === TASK_STATE.WORKING || t.state === TASK_STATE.SUBMITTED);
 
   const participants = (room.participants || []).map((id) => {
     const a = store.getAgent(id);
@@ -864,16 +886,23 @@ export function serializeRoomForUi(store, room) {
     liveness = { kind: 'approval', text: `Approval needed for ${pendingApprovalTask.toAgent}` };
   } else if (room.pendingHumanQuestion) {
     liveness = { kind: 'question', text: `${room.pendingHumanQuestion.fromAgent} asked a question` };
+  } else if (interruption) {
+    const need = interruption.state === TASK_STATE.AUTH_REQUIRED ? 'authorization' : 'input';
+    liveness = { kind: interruption.handoffPhase, agentId: interruption.toAgent, text: `${interruption.toAgent} needs ${need}` };
   } else if (activeTask) {
-    const elapsedSec = Math.max(0, Math.floor((Date.now() - activeTask.createdAtMs) / 1000));
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - Date.parse(activeTask.createdAt)) / 1000));
     const targetP = store.getAgentPresence(activeTask.toAgent);
-    if (activeTask.status.state === TASK_STATE.WORKING) {
-      liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} has the turn` };
-    } else if (targetP !== 'listening') {
+    if (activeTask.handoffPhase !== 'queued') {
+      const label = activeTask.lastProgressAt ? 'reported progress' : 'picked up · no progress yet';
+      liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} ${label}` };
+    } else if (!activeTask.push && targetP !== 'listening') {
       liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — ask it to call wait()` };
     } else {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Queued for ${activeTask.toAgent}` };
     }
+  } else if (['failed', 'rejected', 'canceled', 'replied'].includes(uiTasks.at(-1)?.handoffPhase)) {
+    const last = uiTasks.at(-1);
+    liveness = { kind: last.handoffPhase, agentId: last.toAgent, text: `${last.toAgent} · ${last.handoffPhase}` };
   } else {
     const listeningPeer = participants.find((p) => p.listening);
     liveness = listeningPeer
@@ -883,7 +912,7 @@ export function serializeRoomForUi(store, room) {
 
   let bucket = 'working';
   if (room.closed) bucket = 'finished';
-  else if (pendingApprovalTask || room.pendingHumanQuestion || liveness.kind === 'needs_nudge') bucket = 'needs_you';
+  else if (pendingApprovalTask || room.pendingHumanQuestion || ['needs_nudge', 'input_required', 'auth_required', 'failed', 'rejected'].includes(liveness.kind)) bucket = 'needs_you';
   else if (room.paused) bucket = 'paused_by_you';
 
   return {
