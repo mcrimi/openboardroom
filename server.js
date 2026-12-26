@@ -36,6 +36,7 @@ import {
   humanAnswerQuestion,
   humanDecideBoardItem,
   humanDropDirection,
+  humanExtendRoomTurns,
   humanPauseRoom,
   humanResumeRoom,
   humanSteerRoom,
@@ -586,7 +587,7 @@ export function createSwitchboardServer({
         return sendJson(res, 201, serializeRoomForUi(store, newRoom));
       }
 
-      const roomActionMatch = /^\/api\/rooms\/([^/]+)\/(steer|pause|resume|decide|undo-decide|drop-direction|answer-question|brief|artifact|release-draft|invite)$/.exec(pathname);
+      const roomActionMatch = /^\/api\/rooms\/([^/]+)\/(steer|pause|resume|extend-turns|decide|undo-decide|drop-direction|answer-question|brief|artifact|release-draft|invite)$/.exec(pathname);
       if (roomActionMatch) {
         const auth = await operatorAuth.verifyHttpRequest(req);
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
@@ -604,6 +605,13 @@ export function createSwitchboardServer({
         }
         if (req.method === 'POST' && action === 'resume') {
           const out = humanResumeRoom(store, roomId, { operator: auth.user, steerNote: body.steerNote });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'extend-turns') {
+          if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
+            return sendJson(res, 400, { error: 'Expected an empty object. The extension is fixed at 5 turns.' });
+          }
+          const out = humanExtendRoomTurns(store, roomId, { operator: auth.user });
           return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
         }
         if (req.method === 'POST' && action === 'decide') {
@@ -650,7 +658,7 @@ export function createSwitchboardServer({
           const draft = room.heldDrafts.find((d) => d.id === body.draftId && d.status === 'held');
           if (!draft) return sendJson(res, 404, { error: 'Held draft not found.' });
           draft.status = 'released';
-          draft.releasedBy = auth.user.email || auth.user.uid;
+          draft.releasedBy = 'human-operator';
           draft.releasedAt = new Date().toISOString();
           appendRoomEvent(store, room, {
             type: 'draft.released',
