@@ -1050,4 +1050,255 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       await opSw.stop();
     }
   });
+
+  await t.test('9. Rev-10 lifecycle hardening: in-flight cancel guard, resolveApproval vs remote input, poll-bound refresh & strict poll checks, non-text parts preservation', async () => {
+    // 9a. Custom mock server to deterministically test in-flight cancel, unpollable WORKING, poll mismatch, poll-bound recovery, and non-text parts
+    let mockMode = 'normal';
+    let lastReceivedParts = null;
+    let pollCounter = 0;
+    let sendCounter = 0;
+
+    const edgeServer = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+      if (body.method === 'SendMessage') {
+        sendCounter += 1;
+        lastReceivedParts = body.params?.message?.parts || [];
+        if (mockMode === 'slow-ack') {
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'content-type': 'application/a2a+json' });
+              res.end(JSON.stringify({
+                jsonrpc: '2.0',
+                id: body.id,
+                result: { task: { id: 'rem_late_1', contextId: 'rem_ctx_late', status: { state: 'TASK_STATE_COMPLETED', message: { role: 'ROLE_AGENT', parts: [{ text: 'Too late!' }] } } } }
+              }));
+            }
+          }, 150);
+          return;
+        }
+        if (mockMode === 'working-no-id') {
+          res.writeHead(200, { 'content-type': 'application/a2a+json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { task: { status: { state: 'TASK_STATE_WORKING' } } }
+          }));
+          return;
+        }
+        if (mockMode === 'poll-mismatch') {
+          res.writeHead(200, { 'content-type': 'application/a2a+json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { task: { id: 'rem_expected_1', contextId: 'rem_ctx_m', status: { state: 'TASK_STATE_WORKING' } } }
+          }));
+          return;
+        }
+        if (mockMode === 'poll-bounded-then-done') {
+          pollCounter = 0;
+          res.writeHead(200, { 'content-type': 'application/a2a+json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { task: { id: 'rem_long_1', contextId: 'rem_ctx_long', status: { state: 'TASK_STATE_WORKING' } } }
+          }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/a2a+json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { task: { id: 'rem_ok_1', contextId: 'rem_ctx_ok', status: { state: 'TASK_STATE_COMPLETED', message: { role: 'ROLE_AGENT', parts: [{ text: 'ok' }] } } } }
+        }));
+        return;
+      }
+
+      if (body.method === 'GetTask') {
+        pollCounter += 1;
+        if (mockMode === 'poll-mismatch') {
+          res.writeHead(200, { 'content-type': 'application/a2a+json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: { id: 'rem_WRONG_ID', contextId: 'rem_ctx_m', status: { state: 'TASK_STATE_COMPLETED' } }
+          }));
+          return;
+        }
+        if (mockMode === 'poll-bounded-then-done') {
+          // Stay WORKING for initial 2 bounded polls, then complete on 3rd (refreshExternalTask!)
+          const done = pollCounter >= 3;
+          res.writeHead(200, { 'content-type': 'application/a2a+json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              id: 'rem_long_1',
+              contextId: 'rem_ctx_long',
+              status: {
+                state: done ? 'TASK_STATE_COMPLETED' : 'TASK_STATE_WORKING',
+                message: { role: 'ROLE_AGENT', parts: [{ text: done ? 'Finished on bounded follow-up!' : 'Still running' }] }
+              },
+              artifacts: done ? [{ artifactId: 'art_refresh_1', name: 'final.txt', parts: [{ text: 'Refreshed artifact' }] }] : []
+            }
+          }));
+          return;
+        }
+      }
+
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }));
+    });
+    await new Promise((r) => edgeServer.listen(0, '127.0.0.1', r));
+    const edgePort = edgeServer.address().port;
+
+    const edgeSw = createSwitchboardServer({
+      connectDemoAgents: false,
+      allowLoopbackWebhooks: true,
+      a2aRequestTimeoutMs: 1500,
+      a2aPollIntervalMs: 15,
+      a2aMaxPollAttempts: 2,
+      a2aPollDeadlineMs: 1500
+    });
+    const { port: edgeSwPort } = await edgeSw.start({ port: 0 });
+    const edgeBase = `http://127.0.0.1:${edgeSwPort}`;
+
+    try {
+      edgeSw.store.registerAgent({
+        id: 'edge-peer',
+        name: 'Edge Peer',
+        binding: 'a2a-http',
+        endpointUrl: `http://127.0.0.1:${edgePort}/a2a`,
+        a2aVersion: '1.0',
+        contextPolicy: { includeBrief: true, includeBoard: false, includeAttachments: false },
+        consentConfirmed: true
+      }, edgeBase);
+      edgeSw.store.registerAgent({ id: 'caller', name: 'Caller', binding: 'mcp-pull' }, edgeBase);
+
+      // 9a. Cancel during in-flight HTTP POST returns cancel_requested (NOT canceled_confirmed) and late response does NOT overwrite CANCELED
+      mockMode = 'slow-ack';
+      const inFlight = await edgeSw.router.sendMessage({
+        fromAgent: 'caller',
+        toAgentId: 'edge-peer',
+        message: 'slow start',
+        originProtocol: 'mcp',
+        returnImmediately: true
+      });
+      const cancelOutcome = await edgeSw.router.cancelTask(inFlight.id, 'User canceled during dispatch');
+      assert.equal(cancelOutcome.cancelState, 'cancel_requested', 'In-flight HTTP POST must NOT claim canceled_confirmed');
+      assert.equal(cancelOutcome.task.status.state, TASK_STATE.CANCELED);
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(edgeSw.store.getTask(inFlight.id).status.state, TASK_STATE.CANCELED, 'Late HTTP response must not overwrite CANCELED task');
+
+      // 9b. Unpollable WORKING response without remoteTaskId fails truthfully
+      mockMode = 'working-no-id';
+      const noIdTask = await edgeSw.router.sendMessage({
+        fromAgent: 'caller',
+        toAgentId: 'edge-peer',
+        message: 'unpollable',
+        originProtocol: 'mcp',
+        returnImmediately: false,
+        timeoutMs: 2000
+      });
+      assert.equal(noIdTask.status.state, TASK_STATE.FAILED);
+      assert.match(noIdTask.status.message.parts[0].text, /without a task ID/i);
+
+      // 9c. Poll response with mismatched task ID fails truthfully
+      mockMode = 'poll-mismatch';
+      const mismatchTask = await edgeSw.router.sendMessage({
+        fromAgent: 'caller',
+        toAgentId: 'edge-peer',
+        message: 'mismatch',
+        originProtocol: 'mcp',
+        returnImmediately: false,
+        timeoutMs: 2000
+      });
+      assert.equal(mismatchTask.status.state, TASK_STATE.FAILED);
+      assert.match(mismatchTask.status.message.parts[0].text, /task ID mismatch/i);
+
+      // 9d. Poll-bounded long task can complete via bounded refreshExternalTask() WITHOUT resending SendMessage!
+      mockMode = 'poll-bounded-then-done';
+      const sendsBefore = sendCounter;
+      const longTask = await edgeSw.router.sendMessage({
+        fromAgent: 'caller',
+        toAgentId: 'edge-peer',
+        message: 'long job',
+        originProtocol: 'mcp',
+        returnImmediately: true
+      });
+      for (let i = 0; i < 30; i += 1) {
+        if (edgeSw.store.getTask(longTask.id)?.metadata?.pollBounded) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(edgeSw.store.getTask(longTask.id).status.state, TASK_STATE.WORKING);
+      assert.equal(edgeSw.store.getTask(longTask.id).metadata.pollBounded, true);
+      const refreshed = await edgeSw.router.refreshExternalTask(longTask.id);
+      assert.equal(refreshed.status.state, TASK_STATE.COMPLETED);
+      assert.equal(refreshed.artifacts.length, 1);
+      assert.equal(sendCounter - sendsBefore, 1, 'refreshExternalTask must use GetTask only, NEVER resend SendMessage');
+
+      // 9e. Non-text parts (structured data) preserved alongside opt-in Brief preview!
+      mockMode = 'normal';
+      const richRoom = edgeSw.store.getOrCreateContext('room_rich_parts', {
+        participants: ['caller', 'edge-peer'],
+        brief: { goal: 'Ship safely', done_when: 'Approved' }
+      });
+      await edgeSw.router.sendMessage({
+        fromAgent: 'caller',
+        toAgentId: 'edge-peer',
+        contextId: richRoom.id,
+        message: {
+          role: 'ROLE_USER',
+          parts: [
+            { text: 'Check config' },
+            { data: { canaryPercent: 10 }, mediaType: 'application/json' }
+          ]
+        },
+        originProtocol: 'mcp',
+        returnImmediately: false,
+        timeoutMs: 2000
+      });
+      assert.equal(lastReceivedParts.length, 2, 'Opt-in context sharing must preserve non-text parts');
+      assert.match(lastReceivedParts[0].text, /\[Room Brief\]/);
+      assert.deepEqual(lastReceivedParts[1].data, { canaryPercent: 10 });
+
+      // 9f. resolveApproval rejects remote INPUT_REQUIRED (no pendingApproval) with 409,
+      // and resuming remote INPUT_REQUIRED supersedes prior local INPUT_REQUIRED task!
+      const tInput = await sw.router.sendMessage({
+        fromAgent: 'mcp-reviewer',
+        toAgentId: 'planner-v1',
+        message: 'Start release-plan for approval check',
+        originProtocol: 'mcp',
+        returnImmediately: false,
+        timeoutMs: 4000
+      });
+      assert.equal(tInput.status.state, TASK_STATE.INPUT_REQUIRED);
+      const badApprove = await fetch(`${baseUrl}/v1/tasks/${encodeURIComponent(tInput.id)}/approval`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'approve' })
+      });
+      assert.equal(badApprove.status, 409, 'Web approval route must reject remote INPUT_REQUIRED tasks without pendingApproval');
+
+      // Resume -> old local INPUT_REQUIRED task is superseded (no longer stuck as INPUT_REQUIRED)
+      const tResumed = await sw.router.sendMessage({
+        fromAgent: 'mcp-reviewer',
+        toAgentId: 'planner-v1',
+        contextId: tInput.contextId,
+        message: 'Require no downtime please',
+        originProtocol: 'mcp',
+        returnImmediately: false,
+        timeoutMs: 4000
+      });
+      assert.equal(tResumed.status.state, TASK_STATE.COMPLETED);
+      const oldTaskAfter = sw.store.getTask(tInput.id);
+      assert.equal(oldTaskAfter.status.state, TASK_STATE.COMPLETED);
+      assert.equal(oldTaskAfter.metadata.supersededByTaskId, tResumed.id);
+    } finally {
+      await edgeSw.stop();
+      await new Promise((r) => edgeServer.close(r));
+    }
+  });
 });

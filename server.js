@@ -605,10 +605,17 @@ export function createSwitchboardServer({
       if (req.method === 'GET' && taskGetMatch) {
         const checked = resolveA2ARestCaller();
         if (!checked.ok) return sendA2AJson(res, checked.status, { error: checked.error });
-        const task = store.getTask(decodeURIComponent(taskGetMatch[2]));
+        let task = store.getTask(decodeURIComponent(taskGetMatch[2]));
         if (!task) return sendA2AJson(res, 404, { error: 'Task not found.' });
         if (!canCallerAccessTask({ store, caller: checked.caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
           return sendA2AJson(res, 403, { error: 'Forbidden: task belongs to a different owner.' });
+        }
+        if (
+          task.metadata?.remoteTaskId &&
+          (task.status.state === TASK_STATE.WORKING || task.status.state === TASK_STATE.SUBMITTED)
+        ) {
+          await router.refreshExternalTask(task.id);
+          task = store.getTask(task.id) || task;
         }
         const historyLength = url.searchParams.has('historyLength')
           ? Number(url.searchParams.get('historyLength'))

@@ -282,7 +282,7 @@ export async function handleA2AJsonRpc({
 
       case 'GetTask':
       case 'tasks/get': {
-        const task = store.getTask(params.id || params.taskId);
+        let task = store.getTask(params.id || params.taskId);
         if (!task) {
           return replyJson(404, {
             jsonrpc: '2.0',
@@ -299,6 +299,14 @@ export async function handleA2AJsonRpc({
         }
         if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
           return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        }
+        if (
+          task.metadata?.remoteTaskId &&
+          (task.status.state === TASK_STATE.WORKING || task.status.state === TASK_STATE.SUBMITTED) &&
+          typeof router?.refreshExternalTask === 'function'
+        ) {
+          await router.refreshExternalTask(task.id);
+          task = store.getTask(task.id) || task;
         }
         const serialized = store.serializeA2ATask(task, { historyLength: params.historyLength });
         return replyJson(200, {
