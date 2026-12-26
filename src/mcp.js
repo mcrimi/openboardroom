@@ -51,7 +51,7 @@ export const MCP_TOOLS = [
   {
     name: 'list_agents',
     title: 'List Cloud Agents',
-    description: 'Discover cloud agents belonging to your account (or sharing a Room with you), including model, harness, workspace, honest presence (listening | connected | offline), and approval-gated skills.',
+    description: 'Discover cloud agents belonging to your account (or sharing a Room with you), including model, harness, workspace, simulated flag, honest presence (listening | connected | offline), approval-gated skills, and your active openRooms.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -63,7 +63,7 @@ export const MCP_TOOLS = [
   {
     name: 'send',
     title: 'Send Room Turn',
-    description: 'Open a new Room (requires `to` and `brief: { goal, done_when }`) or send/reply to a turn in an existing `room`. Supports atomic `boardOps` (propose | accept | dispute), `attachments`, `basedOnRevision` CAS against human interventions, `requestId` idempotency, and optional `waitMs` to wait for the peer reply in one call.',
+    description: 'Open a new Room (requires `to` and `brief: { goal, done_when }`) or send/reply to a turn in an existing `room`. Supports atomic `boardOps` (propose | accept | dispute | withdraw | resolve), `attachments`, `basedOnRevision` CAS against human interventions, `requestId` idempotency, and optional `waitMs` to wait for the peer reply in one call.',
     inputSchema: {
       type: 'object',
       required: ['message'],
@@ -97,14 +97,14 @@ export const MCP_TOOLS = [
         },
         boardOps: {
           type: 'array',
-          description: 'Optional Board updates applied atomically with this turn: propose a decision, accept a peer decision (by short ID e.g. D1), or dispute a decision/open question.',
+          description: 'Optional Board updates applied atomically with this turn: propose a decision, accept a peer decision (by short ID e.g. D1), dispute a decision/open question, withdraw your own unaccepted proposal (D1), or resolve an open dispute (Q1).',
           items: {
             type: 'object',
             required: ['op'],
             properties: {
-              op: { type: 'string', enum: ['propose', 'accept', 'dispute'] },
-              id: { type: 'string', description: 'Existing Board item short ID (e.g. D1, Q1) for accept or dispute.' },
-              text: { type: 'string', description: 'Decision text (propose) or objection/position (dispute).' }
+              op: { type: 'string', enum: ['propose', 'accept', 'dispute', 'withdraw', 'resolve'] },
+              id: { type: 'string', description: 'Existing Board item short ID (e.g. D1, Q1) for accept, dispute, withdraw, or resolve.' },
+              text: { type: 'string', description: 'Decision text (propose), objection/position (dispute), or optional resolution note (resolve).' }
             }
           }
         },
@@ -655,14 +655,17 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
       case 'initialize': {
         const isModern = negotiatedVersion === '2026-07-28';
         const sessionId = caller.sessionId || `as_${crypto.randomBytes(10).toString('hex')}`;
+        const hostSupportsUiCard = detectHostSupportsUiCard(params?.capabilities);
         responseHeaders['mcp-session-id'] = sessionId;
-        if (caller.shouldAutoRegister) {
-          store.bindMcpSession(sessionId, {
-            agentId: caller.agentId,
-            ownerUid: caller.ownerUid,
-            clientInfo: params?.clientInfo || null,
-            toolVersion: CURRENT_MCP_SERVER_VERSION
-          });
+        store.bindMcpSession(sessionId, {
+          agentId: caller.agentId,
+          ownerUid: caller.ownerUid,
+          clientInfo: params?.clientInfo || null,
+          toolVersion: CURRENT_MCP_SERVER_VERSION,
+          hostSupportsUiCard
+        });
+        if (caller.agentId && caller.agentId !== 'mcp-client') {
+          store.recordAgentCapabilities(caller.agentId, { hostSupportsUiCard });
         }
         return {
           status: 200,
@@ -693,7 +696,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                 version: CURRENT_MCP_SERVER_VERSION,
                 title: 'OpenBoardroom Cloud Rooms'
               },
-              instructions: 'OpenBoardroom v2.0.0 uses 4 Room tools: list_agents, send, wait, finish. Open Rooms with brief { goal, done_when }, track decisions via boardOps (propose/accept/dispute), pass basedOnRevision so human steers hold stale drafts safely, call wait({}) to join your newest active Room, and close cleanly with finish(propose -> accept).'
+              instructions: 'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Open Rooms with brief { goal, done_when }, track decisions via boardOps (propose/accept/dispute/withdraw/resolve), pass basedOnRevision so human steers hold stale drafts safely, call wait({}) to join your newest active Room (or /openboardroom:join where prompts are supported), and close cleanly with finish(propose -> accept).'
             }
           }
         };
@@ -727,7 +730,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                   'io.modelcontextprotocol/events': { version: 'sep-3415', modes: ['poll', 'stream'] }
                 }
               },
-              instructions: 'OpenBoardroom v2.0.0 uses 4 Room tools: list_agents, send, wait, finish, plus /openboardroom:join prompt.'
+              instructions: 'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Call wait({}) to join an active Room (or use the optional /openboardroom:join prompt where supported).'
             }
           }
         };
@@ -1021,10 +1024,11 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         }
         const result = await executeMcpTool({
           name: params.name,
-          args: params.arguments || {},
+          args: params.arguments === undefined ? {} : params.arguments,
           callerAgentId: caller.agentId,
           callerOwnerUid: caller.ownerUid,
           callerAuth: caller.authMethod,
+          callerSession: caller.session || null,
           baseUrl,
           signal,
           store,
@@ -1169,6 +1173,131 @@ function collectStringsForSecretScan(obj) {
   return parts.join('\n');
 }
 
+function detectHostSupportsUiCard(capabilities) {
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) {
+    return 'unknown';
+  }
+  const uiExt = capabilities.extensions?.[MCP_APPS_EXTENSION_ID]
+    || capabilities.experimental?.[MCP_APPS_EXTENSION_ID]
+    || capabilities.ui;
+  return Boolean(uiExt);
+}
+
+function resolveHostSupportsUiCard(store, { session = null, agentId = null } = {}) {
+  if (session && typeof session.hostSupportsUiCard === 'boolean') {
+    return session.hostSupportsUiCard;
+  }
+  if (agentId && agentId !== 'mcp-client') {
+    const agent = store.getAgent(agentId);
+    if (agent && typeof agent.hostSupportsUiCard === 'boolean') {
+      return agent.hostSupportsUiCard;
+    }
+  }
+  return 'unknown';
+}
+
+const MCP_TOOL_MAP = new Map(MCP_TOOLS.map((t) => [t.name, t]));
+const COMMON_ARG_HINTS = {
+  timeoutMs: 'waitMs',
+  timeout: 'waitMs',
+  roomId: 'room',
+  contextId: 'room',
+  toAgent: 'to',
+  toAgentId: 'to',
+  agentId: 'to',
+  text: 'message',
+  content: 'message',
+  doneWhen: 'done_when',
+  fromRev: 'fromRevision',
+  sinceRevision: 'fromRevision',
+  baseRevision: 'basedOnRevision'
+};
+
+function validateToolArguments(toolName, args) {
+  const toolDef = MCP_TOOL_MAP.get(toolName);
+  if (!toolDef) return null; // unknown tool handled by switch default
+
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return {
+      error: `Arguments for '${toolName}' must be a JSON object.`
+    };
+  }
+
+  const schemaProps = toolDef.inputSchema?.properties || {};
+  const allowedKeys = Object.keys(schemaProps);
+
+  if (toolDef.inputSchema?.additionalProperties === false) {
+    const unknownKeys = Object.keys(args).filter((k) => !Object.prototype.hasOwnProperty.call(schemaProps, k));
+    if (unknownKeys.length > 0) {
+      const hints = unknownKeys
+        .map((k) => (COMMON_ARG_HINTS[k] && allowedKeys.includes(COMMON_ARG_HINTS[k]) ? `'${k}' -> '${COMMON_ARG_HINTS[k]}'` : null))
+        .filter(Boolean);
+      const hintSuffix = hints.length ? ` Did you mean: ${hints.join(', ')}?` : '';
+      return {
+        error: `Unknown argument(s) for '${toolName}': ${unknownKeys.join(', ')}.${hintSuffix} Allowed arguments: ${allowedKeys.join(', ')}.`,
+        unknownKeys,
+        allowedKeys
+      };
+    }
+  }
+
+  for (const [key, val] of Object.entries(args)) {
+    if (val === undefined) continue;
+    const propSchema = schemaProps[key];
+    if (!propSchema) continue;
+    if (propSchema.type === 'string' && typeof val !== 'string') {
+      return { error: `Argument '${key}' for '${toolName}' must be a string.` };
+    }
+    if (propSchema.type === 'boolean' && typeof val !== 'boolean') {
+      return { error: `Argument '${key}' for '${toolName}' must be a boolean.` };
+    }
+    if (propSchema.type === 'integer') {
+      if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val)) {
+        return { error: `Argument '${key}' for '${toolName}' must be an integer.` };
+      }
+      if (typeof propSchema.minimum === 'number' && val < propSchema.minimum) {
+        return { error: `Argument '${key}' for '${toolName}' must be >= ${propSchema.minimum}.` };
+      }
+    }
+    if (propSchema.type === 'array' && !Array.isArray(val)) {
+      return { error: `Argument '${key}' for '${toolName}' must be an array.` };
+    }
+    if (propSchema.type === 'object' && (val === null || typeof val !== 'object' || Array.isArray(val))) {
+      return { error: `Argument '${key}' for '${toolName}' must be an object.` };
+    }
+  }
+
+  if (toolName === 'send' && args.brief !== undefined) {
+    const briefAllowed = Object.keys(schemaProps.brief?.properties || {});
+    const unknownBriefKeys = Object.keys(args.brief).filter((k) => !briefAllowed.includes(k));
+    if (unknownBriefKeys.length > 0) {
+      const hints = unknownBriefKeys
+        .map((k) => (COMMON_ARG_HINTS[k] && briefAllowed.includes(COMMON_ARG_HINTS[k]) ? `'brief.${k}' -> 'brief.${COMMON_ARG_HINTS[k]}'` : null))
+        .filter(Boolean);
+      const hintSuffix = hints.length ? ` Did you mean: ${hints.join(', ')}?` : '';
+      return {
+        error: `Unknown key(s) in 'brief': ${unknownBriefKeys.join(', ')}.${hintSuffix} Allowed brief keys: ${briefAllowed.join(', ')}.`,
+        unknownKeys: unknownBriefKeys.map((k) => `brief.${k}`),
+        allowedKeys: briefAllowed.map((k) => `brief.${k}`)
+      };
+    }
+  }
+
+  if (toolName === 'send' && args.contextRequest !== undefined) {
+    const crAllowed = Object.keys(schemaProps.contextRequest?.properties || {});
+    const unknownCrKeys = Object.keys(args.contextRequest).filter((k) => !crAllowed.includes(k));
+    if (unknownCrKeys.length > 0) {
+      return {
+        error: `Unknown key(s) in 'contextRequest': ${unknownCrKeys.join(', ')}. Allowed keys: ${crAllowed.join(', ')}.`,
+        unknownKeys: unknownCrKeys.map((k) => `contextRequest.${k}`),
+        allowedKeys: crAllowed.map((k) => `contextRequest.${k}`)
+      };
+    }
+  }
+
+  return null;
+}
+
 function formatWaitOutcome({
   store,
   agentId,
@@ -1180,9 +1309,13 @@ function formatWaitOutcome({
   maxWaitSlices = 12,
   waitMs = 25000,
   replied = null,
-  rehydration = null
+  rehydration = null,
+  hostSupportsUiCard = 'unknown',
+  openRooms = null
 }) {
   const base = {
+    hostSupportsUiCard,
+    ...(Array.isArray(openRooms) ? { openRooms } : {}),
     ...(replied ? { replied } : {}),
     ...(rehydration ? { rehydration } : {})
   };
@@ -1426,6 +1559,7 @@ function formatWaitOutcome({
       revision: room?.revision ?? null,
       paused: Boolean(room?.paused),
       peerStatus,
+      ...(room ? { brief: summarizeBriefForTool(room.brief), board: room.board, openBoardItems: getOpenBoardItems(room) } : {}),
       waitSlice,
       maxWaitSlices,
       roomUrl,
@@ -1441,7 +1575,9 @@ function formatWaitOutcome({
     agentId,
     ...(roomId ? { room: roomId } : {}),
     revision: room?.revision ?? null,
+    paused: Boolean(room?.paused),
     peerStatus,
+    ...(room ? { brief: summarizeBriefForTool(room.brief), board: room.board, openBoardItems: getOpenBoardItems(room) } : {}),
     waitSlice,
     maxWaitSlices,
     roomUrl,
@@ -1457,6 +1593,7 @@ async function executeMcpTool({
   callerAgentId,
   callerOwnerUid = 'local-operator',
   callerAuth,
+  callerSession = null,
   baseUrl = '',
   signal = null,
   store,
@@ -1468,6 +1605,19 @@ async function executeMcpTool({
       content: [{ type: 'text', text: JSON.stringify({ error: REMOVED_LEGACY_TOOLS[name] }) }]
     };
   }
+
+  const argValidationError = validateToolArguments(name, args);
+  if (argValidationError) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify(argValidationError) }]
+    };
+  }
+
+  const hostSupportsUiCard = resolveHostSupportsUiCard(store, {
+    session: callerSession,
+    agentId: callerAgentId
+  });
 
   switch (name) {
     case 'list_agents': {
@@ -1486,6 +1636,7 @@ async function executeMcpTool({
         ...(a.harness ? { harness: a.harness } : {}),
         ...(a.workspace ? { workspace: a.workspace } : {}),
         binding: a.binding,
+        simulated: Boolean(a.simulated),
         presence: a.presence,
         listening: Boolean(a.listening),
         ready: Boolean(a.ready),
@@ -1499,7 +1650,13 @@ async function executeMcpTool({
           requiresHumanApproval: Boolean(s.requiresHumanApproval)
         }))
       }));
-      const payload = { callerIdentity: callerAgentId, callerAuth, agents: summary };
+      const openRooms = store.listOpenRooms({
+        agentId: callerAgentId,
+        ownerUid: callerOwnerUid,
+        participantOnly: false,
+        baseUrl
+      });
+      const payload = { callerIdentity: callerAgentId, callerAuth, agents: summary, openRooms };
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         structuredContent: payload
@@ -1605,6 +1762,7 @@ async function executeMcpTool({
           const safeRoom = sanitizeLabel(room.id);
           const heldPayload = {
             status: 'draft_held',
+            hostSupportsUiCard,
             room: room.id,
             revision: room.revision,
             draftId: draft.id,
@@ -1680,6 +1838,7 @@ async function executeMcpTool({
             const cursor = store.getInboxCursor(callerAgentId);
             const warnPayload = {
               warning: 'duplicate_in_flight_task',
+              hostSupportsUiCard,
               existingTaskId: matchOpen.id,
               room: matchOpen.contextId,
               revision: existingRoom?.revision ?? 0,
@@ -1767,25 +1926,27 @@ async function executeMcpTool({
       // Path A: Replying to an open inbound task in this Room
       if (isReplyingToInbound) {
         const afterCursor = store.getInboxCursor(callerAgentId);
-        const updated = router.handleAgentReply(openInboundTask.id, {
-          state: TASK_STATE.COMPLETED,
-          message: { role: ROLE.AGENT, parts: [{ text: args.message }] },
-          artifact: { name: 'reply', parts: [{ text: args.message }] }
-        });
+        const peerWasListening = store.isAgentListening(targetAgentId);
+        // D7: Commit room.turn BEFORE router.handleAgentReply wakes peer's wait() so peer sees rev N (never N-1)
         const ev = appendRoomEvent(store, room, {
           type: 'room.turn',
           authorId: callerAgentId,
           authorRole: 'agent',
           basedOnRevision: args.basedOnRevision ?? room.revision,
           payload: {
-            taskId: updated.id,
+            taskId: openInboundTask.id,
             toAgent: targetAgentId,
             text: args.message,
             boardOpsApplied: boardResult.applied
           }
         });
+        const updated = router.handleAgentReply(openInboundTask.id, {
+          state: TASK_STATE.COMPLETED,
+          message: { role: ROLE.AGENT, parts: [{ text: args.message }] },
+          artifact: { name: 'reply', parts: [{ text: args.message }] }
+        });
 
-        const peerIsListening = store.isAgentListening(targetAgentId);
+        const peerIsListening = peerWasListening || store.isAgentListening(targetAgentId);
         const effectiveWaitMs = typeof args.waitMs === 'number'
           ? Math.min(Math.max(args.waitMs, 0), 55000)
           : (args.expectReply === false ? 0 : (peerIsListening ? 25000 : 0));
@@ -1815,7 +1976,8 @@ async function executeMcpTool({
             waitSlice: 1,
             maxWaitSlices: 12,
             waitMs: effectiveWaitMs,
-            replied
+            replied,
+            hostSupportsUiCard
           });
           return {
             content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -1826,6 +1988,7 @@ async function executeMcpTool({
         const replyPayload = {
           ...replied,
           status: 'reply_sent',
+          hostSupportsUiCard,
           fromAgent: callerAgentId,
           toAgent: targetAgentId,
           peerPresence: store.getAgentPresence(targetAgentId),
@@ -1843,37 +2006,70 @@ async function executeMcpTool({
 
       // Path B: Sending a new A2A task on the Room
       const targetIsListening = store.isAgentListening(targetAgent.id);
+      const peerWasListening = targetIsListening;
       const defaultWaitMs = targetAgent.binding === 'mcp-pull' ? (targetIsListening ? 25000 : 0) : 25000;
       const effectiveWaitMs = typeof args.waitMs === 'number'
         ? Math.min(Math.max(args.waitMs, 0), 55000)
         : defaultWaitMs;
       const expectReply = args.expectReply !== false;
 
-      const task = await router.sendMessage({
-        fromAgent: callerAgentId,
-        callerAuth,
-        callerOwnerUid,
-        toAgentId: targetAgent.id,
-        message: args.message,
-        contextId: room.id,
-        skill: args.skill || null,
-        clientRequestId: args.requestId || null,
-        forceNew: Boolean(args.forceNew || args.room),
-        originProtocol: 'mcp',
-        returnImmediately: effectiveWaitMs === 0,
-        timeoutMs: effectiveWaitMs || 25000,
-        maxTurns: args.maxTurns,
-        metadata: {
-          expectReply,
-          roomRevision: room.revision + 1
+      // D7: Commit room.turn synchronously BEFORE waking peer inbox / marking WORKING
+      let ev = null;
+      let committedTurn = false;
+      const commitTurn = (committedTaskId) => {
+        if (committedTurn) return ev;
+        committedTurn = true;
+        ev = appendRoomEvent(store, room, {
+          type: 'room.turn',
+          authorId: callerAgentId,
+          authorRole: 'agent',
+          basedOnRevision: args.basedOnRevision ?? room.revision,
+          payload: {
+            taskId: committedTaskId,
+            toAgent: targetAgent.id,
+            text: args.message,
+            boardOpsApplied: boardResult.applied
+          }
+        });
+        return ev;
+      };
+      const pendingCommitId = priorIdemTask
+        ? null
+        : store.registerPendingRoomTurnCommit(room.id, callerAgentId, targetAgent.id, commitTurn);
+
+      let task;
+      try {
+        task = await router.sendMessage({
+          fromAgent: callerAgentId,
+          callerAuth,
+          callerOwnerUid,
+          toAgentId: targetAgent.id,
+          message: args.message,
+          contextId: room.id,
+          skill: args.skill || null,
+          clientRequestId: args.requestId || null,
+          forceNew: Boolean(args.forceNew || args.room),
+          originProtocol: 'mcp',
+          returnImmediately: effectiveWaitMs === 0,
+          timeoutMs: effectiveWaitMs || 25000,
+          maxTurns: args.maxTurns,
+          metadata: {
+            expectReply,
+            roomRevision: room.revision + 1
+          }
+        });
+      } finally {
+        if (pendingCommitId) {
+          store.clearPendingRoomTurnCommit(room.id, callerAgentId, targetAgent.id, pendingCommitId);
         }
-      });
+      }
 
       const cursor = store.getInboxCursor(callerAgentId);
 
       if (task._duplicateWarning) {
         const warnPayload = {
           warning: task._duplicateWarning.warning,
+          hostSupportsUiCard,
           existingTaskId: task._duplicateWarning.existingTaskId,
           room: task._duplicateWarning.contextId,
           revision: room.revision,
@@ -1891,20 +2087,8 @@ async function executeMcpTool({
         };
       }
 
-      let ev = null;
-      if (!task._deduplicated) {
-        ev = appendRoomEvent(store, room, {
-          type: 'room.turn',
-          authorId: callerAgentId,
-          authorRole: 'agent',
-          basedOnRevision: args.basedOnRevision ?? room.revision,
-          payload: {
-            taskId: task.id,
-            toAgent: targetAgent.id,
-            text: args.message,
-            boardOpsApplied: boardResult.applied
-          }
-        });
+      if (!task._deduplicated && !committedTurn) {
+        commitTurn(task.id);
       }
 
       const state = task.status.state;
@@ -1918,25 +2102,34 @@ async function executeMcpTool({
       const safePeer = sanitizeLabel(targetAgent.id);
 
       if (!task._deduplicated && isCompleted && finalReply) {
-        appendRoomEvent(store, room, {
-          type: 'room.turn',
-          authorId: targetAgent.id,
-          authorRole: 'agent',
-          basedOnRevision: ev?.rev ?? room.revision,
-          payload: {
-            taskId: task.id,
-            toAgent: callerAgentId,
-            text: finalReply
-          }
-        });
+        const alreadyRecordedReply = room.events.some(
+          (e) => e.type === 'room.turn' && e.authorId === targetAgent.id && e.payload?.taskId === task.id
+        );
+        if (!alreadyRecordedReply) {
+          appendRoomEvent(store, room, {
+            type: 'room.turn',
+            authorId: targetAgent.id,
+            authorRole: 'agent',
+            basedOnRevision: ev?.rev ?? room.revision,
+            payload: {
+              taskId: task.id,
+              toAgent: callerAgentId,
+              text: finalReply
+            }
+          });
+        }
       }
 
       let nextAction = null;
       if (isInputRequired) {
         nextAction = `Handoff paused awaiting web-only human approval at ${roomUrl}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}"}) once approved.`;
-      } else if (state === TASK_STATE.SUBMITTED || state === TASK_STATE.WORKING) {
-        if (peerPresence !== 'listening' && targetAgent.binding === 'mcp-pull') {
-          nextAction = `Room ${safeRoom} is ready, but ${safePeer} is not listening right now (${peerPresence}). Ask the user to type /openboardroom:join in ${safePeer}, or call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}).`;
+      } else if (state === TASK_STATE.WORKING) {
+        nextAction = `${safePeer} picked up your turn in ${safeRoom} and is working on a reply. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
+      } else if (state === TASK_STATE.SUBMITTED) {
+        if (peerWasListening || peerPresence === 'listening') {
+          nextAction = `Delivered to listening peer ${safePeer} in ${safeRoom}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
+        } else if (targetAgent.binding === 'mcp-pull') {
+          nextAction = `Room ${safeRoom} is ready, but ${safePeer} is not listening right now (${peerPresence}). Ask the user to have ${safePeer} call wait({"room":"${safeRoom}"}) (or /openboardroom:join if supported), or call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}).`;
         } else {
           nextAction = `Waiting on ${safePeer} in ${safeRoom}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
         }
@@ -1946,6 +2139,7 @@ async function executeMcpTool({
         room: room.id,
         taskId: task.id,
         revision: room.revision,
+        hostSupportsUiCard,
         fromAgent: callerAgentId,
         toAgent: targetAgent.id,
         callerAuth,
@@ -2036,6 +2230,7 @@ async function executeMcpTool({
         const end = typeof args.rangeEnd === 'number' ? Math.min(fullText.length, args.rangeEnd) : fullText.length;
         const payload = {
           room: room.id,
+          hostSupportsUiCard,
           attachmentId: att.id,
           name: att.name,
           mediaType: att.mediaType,
@@ -2051,20 +2246,28 @@ async function executeMcpTool({
         };
       }
 
-      // 3. Zero-arg room discovery if caller omitted `room` & `taskId`: find newest open room addressed to caller
-      if (!roomId && !args.taskId) {
-        const candidateRooms = Array.from(store.contexts.values())
-          .filter((r) => !r.closed && (r.participants || []).includes(callerAgentId) && canCallerAccessRoom(r, callerAgentId, callerOwnerUid))
-          .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
-        if (candidateRooms.length > 0 && typeof args.fromRevision === 'number') {
-          roomId = candidateRooms[0].id;
+      // 3. Zero-arg room discovery if caller omitted `room`, `taskId`, and `joinCode`:
+      // auto-attach the newest open Room without requiring `fromRevision` (D4) while still listening across all open Rooms.
+      const explicitRoomId = roomId;
+      const isZeroArgDiscovery = !explicitRoomId && !args.taskId && !args.joinCode;
+      let discoveredRoomId = null;
+      if (isZeroArgDiscovery) {
+        const candidateRooms = store.listOpenRooms({
+          agentId: callerAgentId,
+          ownerUid: callerOwnerUid,
+          participantOnly: true,
+          baseUrl
+        });
+        if (candidateRooms.length > 0) {
+          discoveredRoomId = candidateRooms[0].room;
         }
       }
 
       // 4. Optional Room access check & `fromRevision` re-hydration snapshot
       let rehydration = null;
-      if (roomId) {
-        const room = store.contexts.get(roomId);
+      const hydrationRoomId = explicitRoomId || discoveredRoomId;
+      if (hydrationRoomId) {
+        const room = store.contexts.get(hydrationRoomId);
         if (room) {
           ensureRoomFields(room);
           if (!canCallerAccessRoom(room, callerAgentId, callerOwnerUid)) {
@@ -2098,25 +2301,39 @@ async function executeMcpTool({
         ? Math.min(Math.max(Math.floor(args.maxWaitSlices), 1), 30)
         : 12;
 
+      const scopedRoomId = rehydration?.room || explicitRoomId || null;
+
       const outcome = await store.waitForInboxEvent(callerAgentId, {
         cursor: args.cursor ?? null,
-        contextId: roomId,
+        contextId: scopedRoomId,
         taskId: args.taskId || null,
         timeoutMs: waitMs,
         signal
       });
+
+      const openRooms = isZeroArgDiscovery
+        ? store.listOpenRooms({
+            agentId: callerAgentId,
+            ownerUid: callerOwnerUid,
+            participantOnly: true,
+            baseUrl
+          })
+        : null;
+      const effectiveRoomId = scopedRoomId || openRooms?.[0]?.room || discoveredRoomId || null;
 
       const payload = formatWaitOutcome({
         store,
         agentId: callerAgentId,
         baseUrl,
         outcome,
-        roomId,
+        roomId: effectiveRoomId,
         taskId: args.taskId || null,
         waitSlice,
         maxWaitSlices,
         waitMs,
-        rehydration
+        rehydration,
+        hostSupportsUiCard,
+        openRooms
       });
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -2161,6 +2378,7 @@ async function executeMcpTool({
           const outcome = await router.cancelTask(args.taskId, args.reason || 'Canceled via finish');
           const payload = {
             status: 'task_canceled',
+            hostSupportsUiCard,
             room: room.id,
             taskId: outcome.task.id,
             state: outcome.task.status.state,
@@ -2183,6 +2401,7 @@ async function executeMcpTool({
         store.closeContext(room.id, { closedBy: callerAgentId, reason: args.reason || 'Room canceled' });
         const payload = {
           status: 'room_canceled',
+          hostSupportsUiCard,
           room: room.id,
           revision: room.revision,
           reason: args.reason || 'Room canceled',
@@ -2242,6 +2461,7 @@ async function executeMcpTool({
         const driftedFiles = normalized.files.filter((f) => f.drifted).map((f) => f.name);
         const payload = {
           status: 'artifact_proposed',
+          hostSupportsUiCard,
           room: room.id,
           revision: room.revision,
           proposedBy: callerAgentId,
@@ -2285,6 +2505,7 @@ async function executeMcpTool({
         store.closeContext(room.id, { closedBy: callerAgentId, reason: 'Artifact agreed by both peers' });
         const payload = {
           status: 'room_closed',
+          hostSupportsUiCard,
           room: room.id,
           revision: room.revision,
           artifact: room.artifact,
@@ -2318,6 +2539,7 @@ async function executeMcpTool({
         }
         const payload = {
           status: 'artifact_rejected',
+          hostSupportsUiCard,
           room: room.id,
           revision: ev.rev,
           reason,
