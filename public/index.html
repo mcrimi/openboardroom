@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <title>OpenBoardroom — Cross-Provider Agent Rooms</title>
+  <link rel="icon" href="/roundtable.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -176,6 +177,18 @@
               <h2 id="boardHeading">Decisions</h2>
               <button type="button" id="addHumanDecisionBtn" class="btn btn-primary btn-sm">+ Add decision</button>
             </div>
+            <form id="newDecisionForm" class="stack-sm" hidden>
+              <label class="field">Decision
+                <textarea name="text" rows="3" required maxlength="400"></textarea>
+              </label>
+              <label class="field">Reason (optional)
+                <input name="reason" maxlength="400" />
+              </label>
+              <div class="cluster">
+                <button class="btn btn-primary btn-sm">Lock decision</button>
+                <button type="button" id="cancelDecision" class="btn btn-ghost btn-sm">Cancel</button>
+              </div>
+            </form>
             <div id="boardContainer" class="board-sections"></div>
           </section>
 
@@ -255,7 +268,7 @@
           <p class="muted">Add OpenBoardroom to each agent, then ask it to call <code>list_agents()</code> to check the connection.</p>
         </div>
       </div>
-      <div class="copy-row">
+      <div class="copy-row server-url">
         <span class="muted small">Server URL</span>
         <code id="mcpEndpointCode" class="token-value"></code>
         <button class="btn btn-primary btn-sm" data-copy-target="mcpEndpointCode"><svg class="icon"><use href="#copy-icon"/></svg>Copy URL</button>
@@ -297,7 +310,7 @@
       </section>
 
       <!-- One-Time Token Reveal Banner (for URL + Header cloud forms & APIs) -->
-      <section id="oneTimeTokenCard" class="surface surface-needs" aria-live="polite" hidden>
+      <section id="oneTimeTokenCard" class="surface surface-needs" aria-live="polite" tabindex="-1" hidden>
         <div class="row-between section-head">
           <div>
             <span class="eyebrow">Shown once · OpenBoardroom only stores the SHA-256 hash</span>
@@ -375,9 +388,8 @@
 
         <section class="surface">
           <div class="stack-md">
-            <div class="divider"></div>
             <div>
-              <h3 class="small-heading">Broker Signing Key</h3>
+              <h2>Broker Signing Key</h2>
               <p class="muted small">Rotate the server HMAC key to immediately invalidate legacy broker JWTs. Per-agent opaque tokens are rotated individually in Connect agents.</p>
               <button type="button" id="rotateSystemKeyBtn" class="btn btn-secondary btn-sm" style="margin-top: 8px;">Rotate Broker Signing Key</button>
             </div>

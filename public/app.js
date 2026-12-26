@@ -442,11 +442,14 @@ function parseHash() {
 
 function syncRoute() {
   if (els.workspace.hidden) return;
+  if (state.route.view === 'agents') clearToken();
   state.route = parseHash();
   state.renderedRoom = null;
   state.overlay = null;
   state.debugVisible = false;
   $('roomMenu').open = false;
+  $('newDecisionForm').reset();
+  $('newDecisionForm').hidden = true;
   $('developerTools').open = location.hash === '#lab';
   els.steerInput.value = '';
   $('roomDetails').scrollTop = 0;
@@ -1197,6 +1200,22 @@ function formatTranscript(text) {
   return blocks.join('');
 }
 
+const eventLabels = {
+  'room.turn': '',
+  'human.steer': '',
+  'human.pause': 'Paused the room',
+  'human.resume': 'Resumed the room',
+  'human.extend_turns': 'Extended the turn budget',
+  'human.decide': 'Locked a decision',
+  'human.undo_decide': 'Undid a decision',
+  'human.drop_direction': 'Dropped a direction',
+  'human.question_answered': 'Answered a question',
+  'brief.updated': 'Updated the brief',
+  'artifact.human_edited': 'Edited the artifact',
+  'draft.held': 'Draft held',
+  'draft.released': 'Draft released'
+};
+
 function renderEvidence(room) {
   const events = room.events || [];
   els.evidenceCount.textContent = `${events.length} events`;
@@ -1212,21 +1231,22 @@ function renderEvidence(room) {
     const isHuman = ev.authorRole === 'human_operator';
     const author = isHuman ? 'You' : (ev.authorId || 'System');
     const color = room.participants?.[0]?.id === author ? 'mint' : 'lilac';
-    const body = ev.type === 'human.extend_turns' ? `Extended the budget to ${ev.payload.maxTurns} turns.` : ev.payload?.text
+    const label = eventLabels[ev.type] ?? ev.type.replace(/[._]/g, ' ');
+    const body = ev.type === 'human.extend_turns' ? `${ev.payload.previousMaxTurns} → ${ev.payload.maxTurns} turns` : ev.payload?.text
       || ev.payload?.answer
       || ev.payload?.question
       || ev.payload?.reason
       || ev.payload?.goal
       || ev.payload?.preview
-      || ev.type;
+      || ev.payload?.itemId;
     return `
       <article class="ev-item${isHuman ? ' human-ev' : ''}">
         <span class="mark ${isHuman ? 'peach' : color}" aria-hidden="true">${escapeHtml(author.slice(0, 1).toUpperCase())}</span>
         <div class="ev-head">
-          <span><strong>${escapeHtml(author)}</strong>${ev.type === 'room.turn' ? '' : ` · ${escapeHtml(ev.type)}`}</span>
+          <span><strong>${escapeHtml(author)}</strong>${label && body ? ` · ${escapeHtml(label)}` : ''}</span>
           <span class="pill-mono">rev ${escapeHtml(ev.rev)}</span>
         </div>
-        <div class="ev-body">${formatTranscript(body)}</div>
+        <div class="ev-body">${formatTranscript(body || label)}</div>
       </article>`;
   }).join('');
 
@@ -1326,20 +1346,38 @@ els.steerForm.addEventListener('submit', async (ev) => {
   }
 });
 
-els.addHumanDecisionBtn.addEventListener('click', async () => {
+const newDecision = $('newDecisionForm');
+els.addHumanDecisionBtn.addEventListener('click', () => {
+  newDecision.hidden = false;
+  newDecision.elements.text.focus();
+});
+$('cancelDecision').addEventListener('click', () => {
+  newDecision.reset();
+  newDecision.hidden = true;
+  els.addHumanDecisionBtn.focus();
+});
+newDecision.addEventListener('submit', async (event) => {
+  event.preventDefault();
   const room = getActiveRoom();
-  if (!room) return;
-  const text = prompt('Decision to lock on the Board ("You decided"):');
-  if (!text || !text.trim()) return;
-  const reason = prompt('Optional short rationale:') || '';
+  const text = newDecision.elements.text.value.trim();
+  const reason = newDecision.elements.reason.value.trim();
+  if (!room || !text) return;
+  const submit = event.submitter;
+  submit.disabled = true;
   try {
     await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/decide`, {
       method: 'POST',
-      body: JSON.stringify({ text: text.trim(), reason: reason.trim() })
+      body: JSON.stringify({ text, reason })
     });
+    if (getActiveRoom()?.id !== room.id) return;
+    newDecision.reset();
+    newDecision.hidden = true;
+    els.addHumanDecisionBtn.focus();
     toast('Locked on Board as "You decided"');
   } catch (err) {
     toast(err.message);
+  } finally {
+    submit.disabled = false;
   }
 });
 
@@ -1572,6 +1610,14 @@ function clearToken() {
   els.mintedRawToken.textContent = $('mintedHeader').textContent = els.mintedSnippetPre.textContent = '';
 }
 
+function revealToken(agentId, rawToken) {
+  if (els.workspace.hidden || state.route.view !== 'agents') return;
+  state.mintedSecret = { agentId, rawToken };
+  renderMintedSecretCard();
+  els.oneTimeTokenCard.focus({ preventScroll: true });
+  els.oneTimeTokenCard.scrollIntoView({ block: 'start' });
+}
+
 els.closeTokenCardBtn.addEventListener('click', clearToken);
 
 for (const btn of document.querySelectorAll('[data-cli]')) {
@@ -1650,9 +1696,7 @@ function renderAgents() {
       const id = btn.getAttribute('data-rotate-token');
       try {
         const res = await apiJson(`/api/agents/${encodeURIComponent(id)}/token/rotate`, { method: 'POST', body: '{}' });
-        state.mintedSecret = { agentId: id, rawToken: res.bearerToken };
-        renderMintedSecretCard();
-        els.oneTimeTokenCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        revealToken(id, res.bearerToken);
         toast(`Minted new token for ${id}`);
       } catch (err) {
         toast(err.message);
@@ -1735,9 +1779,7 @@ async function registerAgent(payload, button) {
     if (user !== state.currentUser || els.workspace.hidden) return;
     els.registerDialog.close();
     els.registerAgentForm.reset();
-    state.mintedSecret = { agentId: res.agent.id, rawToken: res.bearerToken };
-    renderMintedSecretCard();
-    els.oneTimeTokenCard.scrollIntoView({ block: 'nearest' });
+    revealToken(res.agent.id, res.bearerToken);
     toast(`Registered ${res.agent.id} and minted one-time token`);
   } catch (err) {
     toast(err.message);

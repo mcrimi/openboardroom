@@ -290,6 +290,7 @@ test('sidebar labels use the goal and the targeted join and extension use the se
 
 test('one-click registration creates a fresh handle and clears the header, token and snippet on dismissal', async () => {
   const ui = studio();
+  ui.state.route.view = 'agents';
   const calls = [];
   ui.setApi(async (url, options) => {
     const payload = JSON.parse(options.body);
