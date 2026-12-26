@@ -880,6 +880,7 @@ export class SwitchboardStore extends EventEmitter {
         ensureRoomFields(r);
         return {
           room: r.id,
+          goal: r.brief?.goal || '',
           participants: [...(r.participants || [])],
           revision: r.revision ?? 0,
           paused: Boolean(r.paused),
@@ -887,6 +888,79 @@ export class SwitchboardStore extends EventEmitter {
           roomUrl: buildUrl(r.id)
         };
       });
+  }
+
+  /**
+   * V2: Explicitly supersedes a single held draft belonging to `authorId`
+   * without discarding any unrelated held drafts on the Room.
+   */
+  supersedeHeldDraft(roomId, draftId, { authorId = null, rev = null } = {}) {
+    const room = this.contexts.get(roomId);
+    if (!room) return { ok: false, error: `Room '${roomId}' not found.` };
+    ensureRoomFields(room);
+    const draft = (room.heldDrafts || []).find((d) => d.id === draftId);
+    if (!draft) {
+      return { ok: false, error: `Held draft '${draftId}' not found on room '${roomId}'.` };
+    }
+    if (authorId && draft.authorId && draft.authorId !== authorId) {
+      return { ok: false, error: `Held draft '${draftId}' belongs to '${draft.authorId}', not '${authorId}'.` };
+    }
+    if (draft.status !== 'held') {
+      return { ok: false, error: `Held draft '${draftId}' is already '${draft.status}'.` };
+    }
+    const now = new Date().toISOString();
+    draft.status = 'superseded';
+    draft.supersededAt = now;
+    draft.supersededByRev = typeof rev === 'number' ? rev : (room.revision ?? 0);
+    room.updatedAt = now;
+    this.persistRoom(room);
+    this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    return { ok: true, draft };
+  }
+
+  /**
+   * V3: Records a lightweight non-turn-consuming agent progress heartbeat on the Room.
+   * Never increments turnCount, never wakes peer inbox, and never closes open tasks.
+   */
+  recordRoomProgress(roomId, agentId, text) {
+    const room = this.contexts.get(roomId);
+    if (!room) return null;
+    ensureRoomFields(room);
+    const cleanText = String(text || '').trim().slice(0, 300);
+    if (!cleanText) return null;
+    const now = new Date().toISOString();
+    if (!room.agentProgress || typeof room.agentProgress !== 'object') {
+      room.agentProgress = {};
+    }
+    const entry = { text: cleanText, updatedAt: now };
+    room.agentProgress[agentId] = entry;
+    room.updatedAt = now;
+    const agent = this.agents.get(agentId);
+    if (agent) {
+      agent.lastSeenAt = now;
+    }
+    this.persistRoom(room);
+    this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    return { agentId, ...entry };
+  }
+
+  /**
+   * V1: Records when an inbound A2A task was actually delivered/seen by its recipient agent.
+   */
+  markTaskDelivered(taskId, { rev = null, at = new Date().toISOString() } = {}) {
+    const task = this.tasks.get(taskId);
+    if (!task) return null;
+    const room = this.contexts.get(task.contextId);
+    if (!task.deliveredAt) task.deliveredAt = at;
+    if (typeof rev === 'number') {
+      task.deliveredRev = rev;
+    } else if (task.deliveredRev === null || task.deliveredRev === undefined) {
+      task.deliveredRev = room?.revision ?? null;
+    }
+    task.seenAt = at;
+    task.updatedAt = at;
+    this.persistTask(task);
+    return task;
   }
 
   getOrCreateContext(contextId, { participants = [], maxTurns, ownerUid = 'local-operator', brief = null } = {}) {
@@ -1153,6 +1227,10 @@ export class SwitchboardStore extends EventEmitter {
       pendingApproval: null,
       approvalReceipt: null,
       cancelState: null,
+      deliveredAt: null,
+      deliveredRev: null,
+      seenAt: null,
+      repliedAt: null,
       createdAt: now,
       updatedAt: now,
       createdAtMs: Date.now(),
@@ -1290,6 +1368,9 @@ export class SwitchboardStore extends EventEmitter {
       timestamp: now
     };
     task.updatedAt = now;
+    if (state === TASK_STATE.COMPLETED && !task.repliedAt) {
+      task.repliedAt = now;
+    }
     if (TERMINAL_STATES.has(state) && task.latencyMs === null) {
       task.latencyMs = Date.now() - task.createdAtMs;
     }
@@ -1350,7 +1431,11 @@ export class SwitchboardStore extends EventEmitter {
         ...(task.latencyMs !== null ? { latencyMs: task.latencyMs } : {}),
         ...(task.pendingApproval ? { pendingApproval: task.pendingApproval } : {}),
         ...(task.approvalReceipt ? { approvalReceipt: task.approvalReceipt } : {}),
-        ...(task.cancelState ? { cancelState: task.cancelState } : {})
+        ...(task.cancelState ? { cancelState: task.cancelState } : {}),
+        ...(task.deliveredAt ? { deliveredAt: task.deliveredAt } : {}),
+        ...(typeof task.deliveredRev === 'number' ? { deliveredRev: task.deliveredRev } : {}),
+        ...(task.seenAt ? { seenAt: task.seenAt } : {}),
+        ...(task.repliedAt ? { repliedAt: task.repliedAt } : {})
       }
     };
   }
@@ -1369,6 +1454,10 @@ export class SwitchboardStore extends EventEmitter {
       pendingApproval: task.pendingApproval,
       approvalReceipt: task.approvalReceipt,
       cancelState: task.cancelState,
+      deliveredAt: task.deliveredAt || null,
+      deliveredRev: typeof task.deliveredRev === 'number' ? task.deliveredRev : null,
+      seenAt: task.seenAt || null,
+      repliedAt: task.repliedAt || null,
       latencyMs: task.latencyMs,
       turnCount: ctx?.turnCount ?? 0,
       maxTurns: ctx?.maxTurns ?? this.settings.defaultMaxTurns,
@@ -1478,42 +1567,139 @@ export class SwitchboardStore extends EventEmitter {
 
   /**
    * Summarizes peer activity for a waiting agent so empty wait slices give clear situational awareness.
+   * V3 fix: Room-wide checks only inspect tasks addressed TO a peer (`toAgent`), aligning Room-wide
+   * wait() with task-scoped wait() so an open task addressed to the caller never falsely reports peerStatus="working".
    */
   getPeerStatus(agentId, { contextId = null, fromAgent = null, taskId = null } = {}) {
-    if (taskId) {
-      const t = this.tasks.get(taskId);
-      if (t) {
-        if (t.status.state === TASK_STATE.WORKING) return 'working';
-        if (t.status.state === TASK_STATE.SUBMITTED) {
-          return this.isAgentListening(t.toAgent) ? 'listening' : 'queued';
-        }
-        return t.status.state;
-      }
-    }
+    return this.getPeerLivenessDetail(agentId, { contextId, fromAgent, taskId }).peerStatus;
+  }
+
+  /**
+   * V3: Rich per-task and Room-wide peer liveness summary including latest activity timestamp,
+   * zombie `working` detection (`staleWorking`), and latest non-turn `peerProgress` note.
+   */
+  getPeerLivenessDetail(agentId, { contextId = null, fromAgent = null, taskId = null, staleMs = 300000 } = {}) {
+    let focusedTask = taskId ? (this.tasks.get(taskId) || null) : null;
+    const effectiveRoomId = contextId || focusedTask?.contextId || null;
+    const room = effectiveRoomId ? this.contexts.get(effectiveRoomId) : null;
+
     const peers = new Set();
-    if (fromAgent) peers.add(fromAgent);
-    if (contextId) {
-      const ctx = this.contexts.get(contextId);
-      if (ctx) {
-        for (const p of ctx.participants || []) {
-          if (p && p !== agentId) peers.add(p);
+    if (fromAgent && fromAgent !== agentId) peers.add(fromAgent);
+    if (room) {
+      for (const p of room.participants || []) {
+        if (p && p !== agentId) peers.add(p);
+      }
+    }
+    if (focusedTask && focusedTask.toAgent && focusedTask.toAgent !== agentId) {
+      peers.add(focusedTask.toAgent);
+    }
+
+    if (!focusedTask) {
+      const peerTasks = Array.from(this.tasks.values())
+        .filter((task) => {
+          if (effectiveRoomId && task.contextId !== effectiveRoomId) return false;
+          if (task.status.state !== TASK_STATE.WORKING && task.status.state !== TASK_STATE.SUBMITTED) return false;
+          return peers.size === 0 ? task.toAgent !== agentId : peers.has(task.toAgent);
+        })
+        .sort((a, b) => {
+          const rank = (s) => (s === TASK_STATE.WORKING ? 0 : 1);
+          const diff = rank(a.status.state) - rank(b.status.state);
+          if (diff !== 0) return diff;
+          return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+        });
+      focusedTask = peerTasks[0] || null;
+    }
+
+    let peerStatus = 'idle';
+    const taskState = focusedTask ? focusedTask.status.state : null;
+    if (focusedTask) {
+      if (focusedTask.status.state === TASK_STATE.WORKING) {
+        peerStatus = 'working';
+      } else if (focusedTask.status.state === TASK_STATE.SUBMITTED) {
+        peerStatus = this.isAgentListening(focusedTask.toAgent) ? 'listening' : 'queued';
+      } else {
+        peerStatus = focusedTask.status.state;
+      }
+    } else {
+      let resolved = null;
+      for (const peerId of peers) {
+        if (this.isAgentListening(peerId)) {
+          resolved = 'listening';
+          break;
+        }
+      }
+      if (!resolved) {
+        for (const peerId of peers) {
+          const a = this.agents.get(peerId);
+          if (a && a.status === 'online') {
+            resolved = 'connected';
+            break;
+          }
+        }
+      }
+      peerStatus = resolved || (peers.size > 0 ? 'offline' : 'idle');
+    }
+
+    const activePeers = focusedTask && focusedTask.toAgent && focusedTask.toAgent !== agentId
+      ? [focusedTask.toAgent]
+      : Array.from(peers);
+
+    const progressMap = room?.agentProgress && typeof room.agentProgress === 'object'
+      ? room.agentProgress
+      : null;
+
+    let peerProgress = null;
+    let latestProgressMs = -1;
+    if (progressMap) {
+      for (const peerId of activePeers) {
+        const entry = progressMap[peerId];
+        if (!entry || typeof entry.text !== 'string' || !entry.text.trim()) continue;
+        const ms = Date.parse(entry.updatedAt || '');
+        const score = Number.isFinite(ms) ? ms : 0;
+        if (score >= latestProgressMs) {
+          latestProgressMs = score;
+          peerProgress = {
+            agentId: peerId,
+            text: entry.text,
+            updatedAt: entry.updatedAt || null
+          };
         }
       }
     }
-    for (const task of this.tasks.values()) {
-      if (contextId && task.contextId !== contextId) continue;
-      if (task.status.state === TASK_STATE.WORKING && (peers.size === 0 || peers.has(task.toAgent) || peers.has(task.fromAgent))) {
-        return 'working';
+
+    let latestActivityMs = -1;
+    let lastActivityAt = null;
+    const considerTs = (iso) => {
+      if (!iso) return;
+      const ms = Date.parse(iso);
+      if (Number.isFinite(ms) && ms > latestActivityMs) {
+        latestActivityMs = ms;
+        lastActivityAt = new Date(ms).toISOString();
+      }
+    };
+
+    if (focusedTask && focusedTask.toAgent !== agentId) {
+      considerTs(focusedTask.updatedAt);
+    }
+    for (const peerId of activePeers) {
+      considerTs(progressMap?.[peerId]?.updatedAt);
+      const agent = this.agents.get(peerId);
+      if (agent) {
+        considerTs(agent.lastToolCallAt);
+        considerTs(agent.lastSeenAt);
       }
     }
-    for (const peerId of peers) {
-      if (this.isAgentListening(peerId)) return 'listening';
-    }
-    for (const peerId of peers) {
-      const a = this.agents.get(peerId);
-      if (a && a.status === 'online') return 'connected';
-    }
-    return peers.size > 0 ? 'offline' : 'idle';
+
+    const thresholdMs = typeof staleMs === 'number' && staleMs > 0 ? staleMs : 300000;
+    const staleWorking = peerStatus === 'working' && latestActivityMs > 0 && (Date.now() - latestActivityMs) > thresholdMs;
+
+    return {
+      peerStatus,
+      taskState,
+      lastActivityAt,
+      staleWorking,
+      peerProgress
+    };
   }
 
   /**
