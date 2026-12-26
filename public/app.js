@@ -110,6 +110,7 @@ const els = {
   mintedSnippetPre: $('mintedSnippetPre'),
   closeTokenCardBtn: $('closeTokenCardBtn'),
   agentRosterGrid: $('agentRosterGrid'),
+  showDemoAgents: $('showDemoAgents'),
   // Lab
   labOutputPre: $('labOutputPre'),
   toggleCrossApproval: $('toggleCrossApproval'),
@@ -125,6 +126,7 @@ const els = {
   registerAgentForm: $('registerAgentForm'),
   newRoomDialog: $('newRoomDialog'),
   newRoomForm: $('newRoomForm'),
+  newRoomShowDemoAgents: $('newRoomShowDemoAgents'),
   newRoomAgentA: $('newRoomAgentA'),
   newRoomAgentB: $('newRoomAgentB'),
   cardDialog: $('cardDialog'),
@@ -348,9 +350,11 @@ async function connectObserverSocket() {
       const idx = state.agents.findIndex((a) => a.id === msg.data.id);
       if (idx >= 0) state.agents[idx] = msg.data;
       else state.agents.push(msg.data);
+      renderNavBadges();
       renderCurrentView();
     } else if (msg.event === 'agent.removed' && msg.data?.id) {
       state.agents = state.agents.filter((a) => a.id !== msg.data.id);
+      renderNavBadges();
       renderCurrentView();
     } else if (msg.event === 'settings.updated' && msg.data) {
       state.settings = msg.data;
@@ -458,8 +462,8 @@ function renderNavBadges() {
   const n = state.home.needsYouCount || 0;
   els.navNeedsBadge.textContent = String(n);
   els.navNeedsBadge.hidden = n === 0;
-  const readyAgents = state.agents.filter((a) => !a.simulated && a.ready).length;
-  els.navAgentsBadge.textContent = String(readyAgents || state.agents.length);
+  const realAgents = state.agents.filter((a) => !a.simulated);
+  els.navAgentsBadge.textContent = String(realAgents.filter((a) => a.ready).length || realAgents.length || state.agents.length);
 }
 
 function renderCurrentView() {
@@ -538,7 +542,7 @@ function renderHome() {
       const goal = room.brief?.goal || room.id;
       const settledCount = (room.board?.decisions || []).filter((d) => d.status === 'agreed' || d.status === 'you_decided').length;
       const openCount = (room.openBoardItems || []).length;
-      const peersText = (room.participants || []).map((p) => p.id).join(' ↔ ') || 'No peers yet';
+      const peersText = (room.participants || []).map((p) => p.simulated ? `${p.id} (Demo)` : p.id).join(' ↔ ') || 'No peers yet';
       const livenessCls = room.bucket === 'needs_you' ? 'pill-needs' : room.liveness?.kind === 'listening' ? 'pill-live' : '';
 
       row.innerHTML = `
@@ -638,7 +642,7 @@ function renderRoom() {
     const cls = p.presence === 'listening' ? 'pill-live' : '';
     const seen = p.seenRevision ? ` · Seen rev ${p.seenRevision}` : '';
     const model = p.model ? ` (${p.model})` : '';
-    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(p.id)}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span>`;
+    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(p.id)}${p.simulated ? ' · Demo' : ''}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span>`;
   }).join('') + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
 
   // Priority Banners
@@ -1427,25 +1431,41 @@ els.closeTokenCardBtn.addEventListener('click', () => {
   els.oneTimeTokenCard.hidden = true;
 });
 
+function visibleAgents(toggle) {
+  const real = state.agents.filter((a) => !a.simulated);
+  const demos = state.agents.filter((a) => a.simulated);
+  // Keep a demo-only installation usable regardless of a previous preference.
+  toggle.parentElement.hidden = !real.length || !demos.length;
+  toggle.checked = !real.length || localStorage.getItem('openboardroom-show-demos') === 'true';
+  return toggle.checked ? [...real, ...demos] : real;
+}
+
+for (const toggle of [els.showDemoAgents, els.newRoomShowDemoAgents]) {
+  toggle.addEventListener('change', () => {
+    localStorage.setItem('openboardroom-show-demos', String(toggle.checked));
+    if (state.route.view === 'agents') renderAgents();
+    if (els.newRoomDialog.open) renderRoomChoices();
+  });
+}
+
 function renderAgents() {
   els.mcpEndpointCode.textContent = state.endpoints.mcp || `${location.origin}/mcp`;
   renderMintedSecretCard();
 
-  const sorted = [...state.agents].sort((a, b) => Number(Boolean(a.simulated)) - Number(Boolean(b.simulated)));
-  els.agentRosterGrid.innerHTML = sorted.map((a) => {
+  els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
     const presCls = a.presence === 'listening' ? 'pill-live' : '';
-    const readyLabel = a.simulated ? 'Built-in Demo' : (a.ready ? 'Ready' : 'Connected · no calls yet');
+    const readyLabel = a.ready ? 'Ready' : 'Connected · no calls yet';
     return `
       <article class="surface agent-card">
         <div class="row-between">
           <div>
-            <strong>${escapeHtml(a.id)}</strong>
+            <strong>${escapeHtml(a.id)}</strong> ${a.simulated ? '<span class="pill">Demo</span>' : ''}
             <div class="muted small">${escapeHtml(a.harness || a.provider)}${a.model ? ` · ${escapeHtml(a.model)}` : ''}</div>
           </div>
           <span class="pill ${presCls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(presenceLabel(a.presence))}</span>
         </div>
         <div class="cluster">
-          <span class="pill">${escapeHtml(readyLabel)}</span>
+          ${a.simulated ? '' : `<span class="pill">${escapeHtml(readyLabel)}</span>`}
           <span class="pill pill-mono">${escapeHtml(a.binding)}</span>
           ${a.tokenPrefix ? `<span class="pill pill-mono">${escapeHtml(a.tokenPrefix)}…</span>` : ''}
           ${a.revoked ? `<span class="pill pill-danger">Token revoked</span>` : ''}
@@ -1552,11 +1572,23 @@ els.registerAgentForm.addEventListener('submit', async (ev) => {
 });
 
 /* --- New Room Modal --- */
+function renderRoomChoices() {
+  const agents = visibleAgents(els.newRoomShowDemoAgents);
+  const options = agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${a.simulated ? 'Demo · ' : ''}${escapeHtml(presenceLabel(a.presence))})</option>`).join('');
+  for (const select of [els.newRoomAgentA, els.newRoomAgentB]) {
+    const previous = select.value;
+    select.innerHTML = options || '<option value="">No agents yet</option>';
+    if (els.newRoomDialog.open && agents.some((a) => a.id === previous)) {
+      select.value = previous;
+    }
+  }
+  if (agents.length > 1 && els.newRoomAgentA.value === els.newRoomAgentB.value) {
+    els.newRoomAgentB.value = agents.find((a) => a.id !== els.newRoomAgentA.value).id;
+  }
+}
+
 function openNewRoomModal() {
-  const options = state.agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${escapeHtml(presenceLabel(a.presence))})</option>`).join('');
-  els.newRoomAgentA.innerHTML = options || '<option value="">No agents yet</option>';
-  els.newRoomAgentB.innerHTML = options || '<option value="">No agents yet</option>';
-  if (state.agents.length > 1) els.newRoomAgentB.selectedIndex = 1;
+  renderRoomChoices();
   els.newRoomDialog.showModal();
 }
 

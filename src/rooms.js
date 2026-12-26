@@ -743,6 +743,7 @@ export function serializeRoomForUi(store, room) {
       id,
       name: a?.card?.name || id,
       provider: a?.provider || 'custom',
+      simulated: Boolean(a?.simulated),
       model: a?.model || null,
       harness: a?.harness || null,
       workspace: a?.workspace || null,

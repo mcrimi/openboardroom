@@ -3,26 +3,32 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
-  applyBoardOps, getOpenBoardItems, humanDecideBoardItem, normalizeStructuredArtifact
+  applyBoardOps, getOpenBoardItems, humanDecideBoardItem, normalizeStructuredArtifact, serializeRoomForUi
 } from '../src/rooms.js';
 
 // Exercise the actual Cockpit renderers without starting Firebase or a network session.
-function cockpit() {
+function cockpit(storage = new Map()) {
   const document = {
     documentElement: { removeAttribute() {} },
     addEventListener() {},
     querySelectorAll: () => [],
     getElementById: () => ({
-      addEventListener() {},
+      parentElement: {},
+      addEventListener(type, listener) { this[type] = listener; },
       querySelectorAll: () => [],
       querySelector: () => null
     })
   };
   const script = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-  return runInNewContext(`${script}\n({ els, renderBoard })`, {
+  return runInNewContext(`${script}\n({ els, state, renderBoard, renderAgents, renderRoomChoices })`, {
     document,
+    location: { origin: 'http://localhost' },
     window: { location: {}, addEventListener() {} },
-    localStorage: { getItem() {}, removeItem() {} },
+    localStorage: {
+      getItem: (key) => storage.get(key),
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: (key) => storage.delete(key)
+    },
     fetch: () => new Promise(() => {})
   });
 }
@@ -110,4 +116,48 @@ test('Cockpit shows escaped, read-only Board history even when nothing is open',
   assert.match(html, /Resolved by a · &lt;answer&gt;/);
   assert.match(html, /&lt;draft&gt;/);
   assert.doesNotMatch(html, /No Board items|data-open-item|Decide this/);
+});
+
+test('demo visibility follows the roster, persists across reloads and applies to both Room selectors', () => {
+  const storage = new Map();
+  const { els, state, renderAgents, renderRoomChoices } = cockpit(storage);
+  state.route.view = 'agents';
+  state.agents = [{ id: 'sample', simulated: true, ready: true }];
+  renderAgents();
+  assert.match(els.agentRosterGrid.innerHTML, />Demo</);
+  assert.equal(els.showDemoAgents.parentElement.hidden, true);
+
+  state.agents.push({ id: 'real', simulated: false, ready: true });
+  renderAgents();
+  renderRoomChoices();
+  assert.equal(els.showDemoAgents.parentElement.hidden, false);
+  assert.match(els.agentRosterGrid.innerHTML, />real</);
+  assert.doesNotMatch(els.agentRosterGrid.innerHTML, /sample/);
+  assert.doesNotMatch(els.newRoomAgentA.innerHTML, /sample/);
+  els.newRoomDialog.open = true;
+  els.newRoomShowDemoAgents.checked = true;
+  els.newRoomShowDemoAgents.change();
+  assert.match(els.agentRosterGrid.innerHTML, />Demo</);
+  assert.match(els.newRoomAgentA.innerHTML, /sample \(Demo/);
+  assert.equal(els.newRoomAgentB.innerHTML, els.newRoomAgentA.innerHTML);
+
+  const reload = cockpit(storage);
+  reload.state.agents = state.agents;
+  reload.renderAgents();
+  assert.equal(reload.els.showDemoAgents.checked, true);
+  assert.match(reload.els.agentRosterGrid.innerHTML, /sample/);
+  els.showDemoAgents.checked = false;
+  els.showDemoAgents.change();
+  assert.doesNotMatch(els.newRoomAgentB.innerHTML, /sample/);
+});
+
+test('existing Rooms retain demo participants with their simulated marker', () => {
+  const store = {
+    tasks: new Map(),
+    getAgent: (id) => ({ simulated: id === 'sample' }),
+    getAgentPresence: () => 'connected',
+    isAgentListening: () => false
+  };
+  const room = serializeRoomForUi(store, { participants: ['sample', 'real'] });
+  assert.deepEqual(room.participants.map((p) => p.simulated), [true, false]);
 });

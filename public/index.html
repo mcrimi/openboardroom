@@ -309,6 +309,13 @@
         </div>
       </section>
 
+      <div class="row-between">
+        <h2>Agent roster</h2>
+        <label class="toggle-row" hidden>
+          <input type="checkbox" id="showDemoAgents" aria-controls="agentRosterGrid" />
+          Show demo agents
+        </label>
+      </div>
       <div id="agentRosterGrid" class="agents-grid"></div>
     </section>
 
@@ -446,6 +453,10 @@
         <label class="field">
           <span>Constraints (optional)</span>
           <input type="text" name="constraints" placeholder="Keep backward compatibility with A2A v1.0.1" />
+        </label>
+        <label class="toggle-row" hidden>
+          <input type="checkbox" id="newRoomShowDemoAgents" aria-controls="newRoomAgentA newRoomAgentB" />
+          Show demo agents
         </label>
         <div class="two-col">
           <label class="field">
