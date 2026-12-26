@@ -99,6 +99,7 @@ export class SwitchboardStore extends EventEmitter {
     this.mcpSessions = new Map(); // sessionId -> { agentId, ownerUid, clientName, clientVersion, toolVersion, createdAt, lastSeenAt }
     this.activeListeners = new Map(); // agentId -> Map<listenerId, { contextId, fromAgent, taskId, startedAt }>
     this.activeListenerResolvers = new Map(); // listenerId -> () => void (used by SIGTERM graceful drain)
+    this.pendingRoomTurnCommits = new Map(); // `${contextId}::${fromAgent}::${toAgent}` -> Array<{ id, commit }>
     this.contexts = new Map(); // roomId / contextId -> Room
     this.tasks = new Map();
     this.idempotencyIndex = new Map(); // `${callerId}::${clientRequestId}` -> { taskId, payloadHash, createdAt }
@@ -416,6 +417,9 @@ export class SwitchboardStore extends EventEmitter {
       harness: input.harness || existing?.harness || null,
       workspace: input.workspace !== undefined ? input.workspace : (existing?.workspace || null),
       toolVersion: input.toolVersion !== undefined ? input.toolVersion : (existing?.toolVersion || null),
+      hostSupportsUiCard: input.hostSupportsUiCard !== undefined
+        ? input.hostSupportsUiCard
+        : (existing?.hostSupportsUiCard ?? 'unknown'),
       lastToolCallAt: existing?.lastToolCallAt || null,
       registeredAt: existing?.registeredAt || new Date().toISOString(),
       lastSeenAt: new Date().toISOString()
@@ -556,6 +560,21 @@ export class SwitchboardStore extends EventEmitter {
     }
   }
 
+  recordAgentCapabilities(agentId, { hostSupportsUiCard = undefined } = {}) {
+    const agent = this.agents.get(agentId);
+    if (!agent || hostSupportsUiCard === undefined) return;
+    const normalized = typeof hostSupportsUiCard === 'boolean' ? hostSupportsUiCard : 'unknown';
+    const changed = agent.hostSupportsUiCard !== normalized;
+    agent.hostSupportsUiCard = normalized;
+    agent.lastSeenAt = new Date().toISOString();
+    if (changed) {
+      if (!agent.simulated && agent.binding !== 'websocket') {
+        this.persistAgent(agent);
+      }
+      this.emitObserver('agent.updated', this.serializeAgent(agent));
+    }
+  }
+
   /**
    * Automatically registers (or refreshes heartbeat on) any Remote MCP harness
    * as an addressable `mcp-pull` agent without overwriting explicit registrations.
@@ -594,7 +613,10 @@ export class SwitchboardStore extends EventEmitter {
     );
   }
 
-  bindMcpSession(sessionId, { agentId, ownerUid = null, clientInfo = null, toolVersion = null, explicitOverride = undefined } = {}) {
+  bindMcpSession(
+    sessionId,
+    { agentId, ownerUid = null, clientInfo = null, toolVersion = null, explicitOverride = undefined, hostSupportsUiCard = undefined } = {}
+  ) {
     if (!sessionId || !agentId) return null;
     const now = new Date().toISOString();
     const existing = this.mcpSessions.get(sessionId);
@@ -604,6 +626,9 @@ export class SwitchboardStore extends EventEmitter {
       clientName: clientInfo?.name || existing?.clientName || null,
       clientVersion: clientInfo?.version || existing?.clientVersion || null,
       toolVersion: toolVersion || existing?.toolVersion || null,
+      hostSupportsUiCard: hostSupportsUiCard !== undefined
+        ? (typeof hostSupportsUiCard === 'boolean' ? hostSupportsUiCard : 'unknown')
+        : (existing?.hostSupportsUiCard ?? 'unknown'),
       explicitOverride: explicitOverride !== undefined
         ? Boolean(explicitOverride)
         : Boolean(existing?.explicitOverride),
@@ -759,6 +784,7 @@ export class SwitchboardStore extends EventEmitter {
       harness: agent.harness || null,
       workspace: agent.workspace || null,
       toolVersion: agent.toolVersion || null,
+      hostSupportsUiCard: agent.hostSupportsUiCard ?? 'unknown',
       staleTools: Boolean(agent.toolVersion && agent.toolVersion !== CURRENT_MCP_SERVER_VERSION),
       tokenPrefix: agent.tokenPrefix || null,
       hasBearerToken: Boolean(agent.tokenHash && !agent.revoked),
@@ -773,6 +799,94 @@ export class SwitchboardStore extends EventEmitter {
       registeredAt: agent.registeredAt,
       lastSeenAt: agent.lastSeenAt
     };
+  }
+
+  registerPendingRoomTurnCommit(contextId, fromAgent, toAgent, commitFn) {
+    if (!contextId || !fromAgent || !toAgent || typeof commitFn !== 'function') return null;
+    const key = `${contextId}::${fromAgent}::${toAgent}`;
+    const id = `rtc_${crypto.randomBytes(5).toString('hex')}`;
+    let queue = this.pendingRoomTurnCommits.get(key);
+    if (!queue) {
+      queue = [];
+      this.pendingRoomTurnCommits.set(key, queue);
+    }
+    queue.push({ id, commit: commitFn });
+    return id;
+  }
+
+  flushPendingRoomTurnCommit(contextId, fromAgent, toAgent, taskId = null) {
+    if (!contextId || !fromAgent || !toAgent) return null;
+    const key = `${contextId}::${fromAgent}::${toAgent}`;
+    const queue = this.pendingRoomTurnCommits.get(key);
+    if (!queue || queue.length === 0) return null;
+    const entry = queue.shift();
+    if (queue.length === 0) this.pendingRoomTurnCommits.delete(key);
+    try {
+      return entry.commit(taskId);
+    } catch {
+      return null;
+    }
+  }
+
+  clearPendingRoomTurnCommit(contextId, fromAgent, toAgent, id) {
+    if (!contextId || !fromAgent || !toAgent || !id) return;
+    const key = `${contextId}::${fromAgent}::${toAgent}`;
+    const queue = this.pendingRoomTurnCommits.get(key);
+    if (!queue) return;
+    const next = queue.filter((e) => e.id !== id);
+    if (next.length === 0) this.pendingRoomTurnCommits.delete(key);
+    else this.pendingRoomTurnCommits.set(key, next);
+  }
+
+  getRoomWaitingOn(room) {
+    if (!room || room.closed) return null;
+    if (room.paused || room.pendingHumanQuestion) return 'human';
+    const openTasks = Array.from(this.tasks.values())
+      .filter((t) => t.contextId === room.id && OPEN_STATES.has(t.status.state))
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+    if (openTasks.length > 0) {
+      if (openTasks[0].status.state === TASK_STATE.INPUT_REQUIRED) return 'human';
+      return openTasks[0].toAgent;
+    }
+    if (room.artifactProposal?.proposedBy) {
+      return (room.participants || []).find((p) => p !== room.artifactProposal.proposedBy) || null;
+    }
+    const events = Array.isArray(room.events) ? room.events : [];
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (ev.type === 'room.turn') {
+        if (ev.payload?.toAgent) return ev.payload.toAgent;
+        return (room.participants || []).find((p) => p !== ev.authorId) || null;
+      }
+    }
+    return null;
+  }
+
+  listOpenRooms({ agentId = null, ownerUid = null, participantOnly = false, baseUrl = '' } = {}) {
+    const origin = String(baseUrl || '').replace(/\/$/, '');
+    const buildUrl = (roomId) => (origin ? `${origin}/#room/${encodeURIComponent(roomId)}` : `#room/${encodeURIComponent(roomId)}`);
+    return Array.from(this.contexts.values())
+      .filter((r) => {
+        if (!r || r.closed) return false;
+        const isParticipant = Boolean(agentId && (r.participants || []).includes(agentId));
+        if (participantOnly) return isParticipant;
+        if (isParticipant) return true;
+        if (!r.ownerUid || r.ownerUid === 'local-operator') return true;
+        if (!ownerUid || ownerUid === 'local-operator') return true;
+        return r.ownerUid === ownerUid;
+      })
+      .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime())
+      .map((r) => {
+        ensureRoomFields(r);
+        return {
+          room: r.id,
+          participants: [...(r.participants || [])],
+          revision: r.revision ?? 0,
+          paused: Boolean(r.paused),
+          waitingOn: this.getRoomWaitingOn(r),
+          roomUrl: buildUrl(r.id)
+        };
+      });
   }
 
   getOrCreateContext(contextId, { participants = [], maxTurns, ownerUid = 'local-operator', brief = null } = {}) {
@@ -1129,6 +1243,9 @@ export class SwitchboardStore extends EventEmitter {
     if (!task) return null;
 
     const state = normalizeTaskState(rawState);
+    if (state === TASK_STATE.WORKING) {
+      this.flushPendingRoomTurnCommit(task.contextId, task.fromAgent, task.toAgent, task.id);
+    }
     const now = new Date().toISOString();
     const normalizedMsg = message
       ? normalizeA2AMessage(message, {
@@ -1274,6 +1391,9 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   publishInboxEvent(agentId, eventType, data) {
+    if (eventType === 'agent.message.received' && data?.contextId && data?.fromAgent) {
+      this.flushPendingRoomTurnCommit(data.contextId, data.fromAgent, agentId, data.taskId || null);
+    }
     const box = this.ensureInbox(agentId);
     const seq = box.nextSeq++;
     const item = {
