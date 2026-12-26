@@ -2301,9 +2301,11 @@ async function executeMcpTool({
         ? Math.min(Math.max(Math.floor(args.maxWaitSlices), 1), 30)
         : 12;
 
+      const scopedRoomId = rehydration?.room || explicitRoomId || null;
+
       const outcome = await store.waitForInboxEvent(callerAgentId, {
         cursor: args.cursor ?? null,
-        contextId: explicitRoomId,
+        contextId: scopedRoomId,
         taskId: args.taskId || null,
         timeoutMs: waitMs,
         signal
@@ -2317,7 +2319,7 @@ async function executeMcpTool({
             baseUrl
           })
         : null;
-      const effectiveRoomId = explicitRoomId || openRooms?.[0]?.room || discoveredRoomId || null;
+      const effectiveRoomId = scopedRoomId || openRooms?.[0]?.room || discoveredRoomId || null;
 
       const payload = formatWaitOutcome({
         store,

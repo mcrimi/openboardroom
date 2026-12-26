@@ -181,6 +181,51 @@ test('OpenBoardroom v2.0.1 MCP Protocol Core Fixes (D1, D2, D4, D5, D6, D7, D8, 
     assert.equal(bobWokenRoom2.parsed.status, 'message_received');
     assert.equal(bobWokenRoom2.parsed.room, room2Open.parsed.room);
     assert.equal(bobWokenRoom2.parsed.openRooms.length >= 2, true);
+
+    // Regression: two unread forceNew Rooms A then B to same peer + wait({ fromRevision: 0, waitMs: 0 })
+    // MUST scope inbox consumption to the hydrated Room B (never mixing Room A's message with Room B's rehydration!)
+    await callTool('alice-2r', 'list_agents');
+    await callTool('bob-2r', 'list_agents');
+    const roomA = await callTool('alice-2r', 'send', {
+      to: 'bob-2r',
+      brief: { goal: 'Room A secret scope', done_when: 'Done A' },
+      boardOps: [{ op: 'propose', text: 'Decision only for Room A' }],
+      message: 'Unread message in Room A',
+      forceNew: true,
+      waitMs: 0
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    const roomB = await callTool('alice-2r', 'send', {
+      to: 'bob-2r',
+      brief: { goal: 'Room B newer scope', done_when: 'Done B' },
+      boardOps: [{ op: 'propose', text: 'Decision only for Room B' }],
+      message: 'Unread message in Room B',
+      forceNew: true,
+      waitMs: 0
+    });
+    assert.notEqual(roomA.parsed.room, roomB.parsed.room);
+
+    const hydrated = await callTool('bob-2r', 'wait', { fromRevision: 0, waitMs: 0 });
+    assert.equal(hydrated.parsed.status, 'message_received');
+    assert.equal(hydrated.parsed.rehydration.room, roomB.parsed.room);
+    assert.equal(
+      hydrated.parsed.room,
+      roomB.parsed.room,
+      'wait({ fromRevision: 0 }) MUST scope event delivery to the same Room it hydrated (never Room A + Room B mix)'
+    );
+    assert.equal(hydrated.parsed.text, 'Unread message in Room B');
+
+    // Follow-up fromRevision wait on timeout/no_new_events also stays pinned to Room B
+    const hydratedIdle = await callTool('bob-2r', 'wait', { fromRevision: 0, waitMs: 0 });
+    assert.equal(hydratedIdle.parsed.status, 'no_new_events');
+    assert.equal(hydratedIdle.parsed.rehydration.room, roomB.parsed.room);
+    assert.equal(hydratedIdle.parsed.room, roomB.parsed.room);
+
+    // Plain zero-arg wait({ waitMs: 0 }) WITHOUT fromRevision still consumes Room A's unread message!
+    const plainCrossRoom = await callTool('bob-2r', 'wait', { waitMs: 0 });
+    assert.equal(plainCrossRoom.parsed.status, 'message_received');
+    assert.equal(plainCrossRoom.parsed.room, roomA.parsed.room);
+    assert.equal(plainCrossRoom.parsed.text, 'Unread message in Room A');
   });
 
   await t.test('4. D2: Strict runtime additionalProperties: false validation with typo hints', async () => {
