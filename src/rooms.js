@@ -770,7 +770,7 @@ export function serializeRoomForUi(store, room) {
     if (activeTask.status.state === TASK_STATE.WORKING) {
       liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} has the turn` };
     } else if (targetP !== 'listening') {
-      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — type /openboardroom:join` };
+      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — ask it to call wait()` };
     } else {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
     }

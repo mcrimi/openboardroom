@@ -5,12 +5,14 @@ import { runInNewContext } from 'node:vm';
 import {
   applyBoardOps, getOpenBoardItems, humanDecideBoardItem, normalizeStructuredArtifact, serializeRoomForUi
 } from '../src/rooms.js';
+import { TASK_STATE } from '../src/store.js';
 
 // Exercise the actual Cockpit renderers without starting Firebase or a network session.
 function cockpit(storage = new Map()) {
   const document = {
     documentElement: { removeAttribute() {} },
-    addEventListener() {},
+    addEventListener(type, listener) { this[type] = listener; },
+    querySelector: () => null,
     querySelectorAll: () => [],
     getElementById: () => ({
       parentElement: {},
@@ -20,7 +22,11 @@ function cockpit(storage = new Map()) {
     })
   };
   const script = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-  return runInNewContext(`${script}\n({ els, state, renderBoard, renderAgents, renderRoomChoices })`, {
+  return runInNewContext(`${script}\n({
+    els, state, document, renderBoard, renderAgents, renderRoomChoices, renderRoomBanners,
+    mockCopy(fn) { copyText = fn; },
+    mockApi(fn) { apiJson = fn; }
+  })`, {
     document,
     location: { origin: 'http://localhost' },
     window: { location: {}, addEventListener() {} },
@@ -160,4 +166,36 @@ test('existing Rooms retain demo participants with their simulated marker', () =
   };
   const room = serializeRoomForUi(store, { participants: ['sample', 'real'] });
   assert.deepEqual(room.participants.map((p) => p.simulated), [true, false]);
+});
+
+test('nudges and shortcuts default to wait(); cross-owner invites retain the join code', async () => {
+  const ui = cockpit();
+  const task = { contextId: 'room', toAgent: 'peer', status: { state: TASK_STATE.SUBMITTED } };
+  const room = serializeRoomForUi({
+    tasks: new Map([['task', task]]),
+    serializeTaskForUi: (t) => t,
+    getAgentPresence: () => 'offline'
+  }, { id: 'room' });
+  assert.match(room.liveness.text, /call wait\(\)/);
+  const copies = [];
+  ui.mockCopy((text) => copies.push(text));
+  const button = {};
+  ui.els.roomBanners.querySelector = (selector) => selector === '[data-copy-join]'
+    ? { addEventListener: (name, fn) => { button[name] = fn; } }
+    : null;
+  ui.renderRoomBanners(room);
+  assert.match(ui.els.roomBanners.innerHTML, /Copy wait\(\) prompt/);
+  assert.match(ui.els.roomBanners.innerHTML, /If supported, <code>\/openboardroom:join/);
+  button.click();
+  ui.state.rooms = [room];
+  ui.state.route = { view: 'room', roomId: room.id };
+  ui.document.keydown({ key: 'c', preventDefault() {} });
+  assert.match(copies[0], /^Call wait\(\) on your OpenBoardroom MCP/);
+  assert.equal(copies[1], copies[0]);
+
+  ui.mockApi(async () => ({ inviteCode: 'ABCD' }));
+  await ui.els.roomInviteBtn.click();
+  assert.match(copies[2], /wait\(\{ joinCode: "ABCD" \}\)/);
+  ui.renderRoomBanners({ paused: true, pausedAt: new Date(0).toISOString() });
+  assert.match(ui.els.roomBanners.innerHTML, /call wait\(\)/);
 });

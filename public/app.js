@@ -680,6 +680,10 @@ function renderRoom() {
     : 'Steer both agents… (Enter to send, Shift+Enter for newline · press S to focus)';
 }
 
+function copyJoinPrompt() {
+  copyText('Call wait() on your OpenBoardroom MCP to join the newest active Room.', 'Copied wait() prompt');
+}
+
 function renderRoomBanners(room) {
   const parts = [];
 
@@ -721,7 +725,7 @@ function renderRoomBanners(room) {
   if (room.paused) {
     const pausedMin = room.pausedAt ? Math.floor((Date.now() - new Date(room.pausedAt).getTime()) / 60000) : 0;
     const expiryHint = pausedMin >= 10
-      ? ' Agents may have timed out while paused — after resuming, type /openboardroom:join in any offline peer.'
+      ? ' Agents may have timed out. After resuming, ask offline peers to call wait() on OpenBoardroom.'
       : '';
     parts.push(`
       <div class="banner-card paused" role="region" aria-label="Room paused">
@@ -740,9 +744,9 @@ function renderRoomBanners(room) {
         <div class="row-between">
           <div>
             <strong>${escapeHtml(peer)} is not listening right now</strong>
-            <p class="muted small">Type <code>/openboardroom:join</code> in ${escapeHtml(peer)} to pull it into this Room hands-free.</p>
+            <p class="muted small">Ask ${escapeHtml(peer)} to call <code>wait()</code> on OpenBoardroom to join the newest active Room. If supported, <code>/openboardroom:join</code> also works.</p>
           </div>
-          <button type="button" class="btn btn-needs btn-sm" data-copy-join="1">Copy /openboardroom:join</button>
+          <button type="button" class="btn btn-needs btn-sm" data-copy-join="1">Copy wait() prompt</button>
         </div>
       </div>`);
   }
@@ -793,9 +797,7 @@ function renderRoomBanners(room) {
   });
 
   els.roomBanners.querySelector('[data-resume-room]')?.addEventListener('click', () => togglePauseRoom(room));
-  els.roomBanners.querySelector('[data-copy-join]')?.addEventListener('click', () => {
-    copyText('/openboardroom:join', 'Copied /openboardroom:join');
-  });
+  els.roomBanners.querySelector('[data-copy-join]')?.addEventListener('click', copyJoinPrompt);
 }
 
 function renderBrief(room) {
@@ -1124,7 +1126,7 @@ async function togglePauseRoom(room) {
         body: JSON.stringify({})
       });
       if (res.needsNudge?.length) {
-        toast(`Resumed. Nudge offline peers with /openboardroom:join: ${res.needsNudge.join(', ')}`);
+        toast(`Resumed. Ask these peers to call wait() on OpenBoardroom: ${res.needsNudge.join(', ')}`);
       } else {
         toast('Room resumed');
       }
@@ -1253,7 +1255,7 @@ els.roomInviteBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/invite`, { method: 'POST', body: '{}' });
-    copyText(`/openboardroom:join ${res.inviteCode}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
+    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room.`, `Invite code ${res.inviteCode} copied (15m single-use)`);
   } catch (err) {
     toast(err.message);
   }
@@ -1724,7 +1726,7 @@ document.addEventListener('keydown', (event) => {
       }
     } else if (key === 'c' || key === 'C') {
       event.preventDefault();
-      copyText('/openboardroom:join', 'Copied /openboardroom:join');
+      copyJoinPrompt();
     }
   } else if (state.route.view === 'home') {
     const flat = getFlatHomeRooms();
