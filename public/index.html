@@ -303,8 +303,9 @@
         </article>
       </div>
       <section class="surface row-between">
-        <div><h2>Custom MCP / A2A</h2><p class="muted small">Use Advanced for a custom handle, webhook or approval policy.</p></div>
+        <div><h2>Custom MCP / A2A</h2><p class="muted small">Discover a remote agent by URL or use Advanced for manual registration.</p></div>
         <div class="cluster">
+          <button id="discoverAgentBtn" class="btn btn-secondary">Discover A2A agent</button>
           <button class="btn" data-mint="custom">Create MCP token</button>
           <button id="openRegisterBtn" class="btn btn-ghost">Advanced…</button>
         </div>
@@ -344,7 +345,7 @@
         <div class="row-between">
           <div>
             <h2 id="setupDefaultsHeading">Shared instructions &amp; context</h2>
-            <p class="muted small">Set once here — automatically sent to every connected agent and inherited by new Rooms so you never copy-paste them.</p>
+            <p class="muted small">Shared with MCP agents and inherited by new Rooms. Review outbound A2A context separately in the agent roster.</p>
           </div>
           <span class="pill pill-live">Auto-injected</span>
         </div>
@@ -432,6 +433,66 @@
       </details>
     </section>
   </main>
+
+  <dialog id="discoverDialog" class="modal" aria-labelledby="discoverTitle">
+    <div class="modal-inner">
+      <div class="row-between">
+        <h2 id="discoverTitle">Discover A2A agent</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <form id="discoverForm" class="stack-sm">
+        <label class="field">Agent or card URL
+          <input id="cardUrl" type="url" placeholder="https://agent.example.com" autocomplete="off" required />
+        </label>
+        <div><button id="fetchCard" class="btn btn-secondary">Look up card</button></div>
+      </form>
+      <form id="connectCardForm" class="stack-sm" hidden>
+        <div class="surface stack-sm" id="cardSummary"></div>
+        <label class="field">New agent handle
+          <input id="cardHandle" required maxlength="48" pattern="[a-z0-9_][a-z0-9_\-]*" title="Use lowercase letters, numbers, underscores and hyphens" />
+        </label>
+        <label class="field">Authorization header value (optional)
+          <input id="cardAuth" type="password" autocomplete="new-password" placeholder="Bearer …" />
+        </label>
+        <p class="muted small">Verify the destination before adding credentials. Only task messages go to this endpoint by default. You can preview and enable extra context in the roster.</p>
+        <div class="modal-footer"><button class="btn btn-primary" id="connectCard">Register &amp; mint token</button></div>
+      </form>
+      <p class="small" role="status" id="discoverStatus"></p>
+    </div>
+  </dialog>
+
+  <dialog id="contextDialog" class="modal" aria-labelledby="contextTitle">
+    <form id="contextForm" class="modal-inner">
+      <div class="row-between">
+        <h2 id="contextTitle">Outbound A2A context</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <p id="contextPeer" class="small muted"></p>
+      <p>Task messages are always sent. These settings apply to <strong>all future handoffs to this agent</strong>, across Rooms.</p>
+      <div id="previewInputs" class="stack-sm">
+        <label class="toggle-row"><input type="checkbox" id="includeBrief" /> Room brief</label>
+        <label class="toggle-row"><input type="checkbox" id="includeBoard" /> Decision Board</label>
+        <label class="toggle-row"><input type="checkbox" id="includeAttachments" /> Attachments</label>
+        <label class="field">Example Room for preview
+          <select id="previewRoom"></select>
+        </label>
+        <label class="field">Sample task message
+          <textarea id="sampleMessage" rows="2" maxlength="2000">Review the proposed handoff.</textarea>
+        </label>
+      </div>
+      <div><button type="button" id="previewContext" class="btn btn-secondary">Preview without sending</button></div>
+      <div id="previewResult" class="stack-sm" hidden>
+        <div class="muted small" id="previewSummary"></div>
+        <pre class="code-block" id="previewText"></pre>
+        <label id="consentRow" class="toggle-row"><input type="checkbox" id="contextConsent" /> I agree to share the selected sections with this agent across Rooms.</label>
+      </div>
+      <div id="contextStatus" class="small" role="status"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog>Cancel</button>
+        <button class="btn btn-primary" id="saveContext">Save policy</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Dialog: Register Agent & Mint Token -->
   <dialog id="registerDialog" class="modal" closedby="any" aria-labelledby="registerDialogTitle">

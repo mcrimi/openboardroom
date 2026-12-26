@@ -17,11 +17,13 @@ function studio() {
   function element(id) {
     if (!nodes.has(id)) nodes.set(id, {
       value: '', checked: false, hidden: false,
-      addEventListener(name, callback) { this[name] = callback; },
+      addEventListener(name, callback) { this[name === 'close' ? 'onclose' : name] = callback; },
       querySelectorAll: () => [],
       querySelector: () => null,
       classList: { toggle() {} },
-      setAttribute() {}, focus() {}, reset() {}, close() {}, showModal() {}
+      setAttribute() {}, focus() {}, reset() {},
+      close() { this.open = false; this.onclose?.(); },
+      showModal() { this.open = true; }
     });
     return nodes.get(id);
   }
@@ -41,7 +43,7 @@ function studio() {
   const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
   const api = runInNewContext(`${source}
     toast = () => {};
-    ({ $, state, connectObserverSocket, disconnectObserverSocket, renderProgress,
+    ({ $, state, connectObserverSocket, disconnectObserverSocket, renderProgress, openContext,
        setApi(fn) { apiJson = fn; }, setCopy(fn) { copyText = fn; } })`, {
     document, URL, Headers, AbortSignal, WebSocket: Socket,
     location: { origin: 'https://studio.example', protocol: 'https:', host: 'studio.example' },
@@ -180,4 +182,99 @@ test('remote dispatch is not pickup and remote input or auth is not web approval
     assert.doesNotMatch(ui.$('roomProgress').innerHTML, /<ask>|Copy check-in/);
     if (state === TASK_STATE.INPUT_REQUIRED) assert.match(ui.$('roomProgress').innerHTML, /&lt;ask&gt;/);
   }
+});
+
+const submit = { preventDefault() {} };
+const policyOff = { includeBrief: false, includeBoard: false, includeAttachments: false };
+
+test('discovery ignores replaced cards, escapes remote data and never echoes an Authorization value', async () => {
+  const { $, state, setApi } = studio();
+  const card = {
+    card: { name: 'Example <agent>' },
+    cardUrl: 'https://peer.example/card',
+    selectedInterface: { protocolVersion: '1.0', protocolBinding: 'JSONRPC', url: 'https://peer.example/rpc' },
+    skills: [{ name: '<img>' }], warnings: ['<script>']
+  };
+  const pending = Promise.withResolvers();
+  $('discoverAgentBtn').click();
+  setApi(() => pending.promise);
+  const first = $('discoverForm').submit(submit);
+  $('cardUrl').input();
+  pending.resolve(card);
+  await first;
+  assert.equal($('connectCardForm').hidden, true);
+  const calls = [];
+  setApi(async (path, { body }) => {
+    calls.push([path, JSON.parse(body)]);
+    if (path === '/api/agents/discover-card') return card;
+    throw new Error(body);
+  });
+  $('cardUrl').value = card.cardUrl;
+  await $('discoverForm').submit(submit);
+  assert.doesNotMatch($('cardSummary').innerHTML, /<img>|<script>|<agent>/);
+  assert.match($('cardSummary').innerHTML, /&lt;script&gt;/);
+  state.agents = [{ id: 'example-agent' }];
+  await $('connectCardForm').submit(submit);
+  assert.equal(calls.length, 1);
+  $('cardHandle').value = 'new-peer';
+  $('cardAuth').value = 'Bearer example-value';
+  await $('connectCardForm').submit(submit);
+  assert.deepEqual(calls[1], ['/v1/agents/register', {
+    id: 'new-peer', provider: 'custom', createOnly: true, binding: 'a2a-http', a2aVersion: '1.0', a2aBinding: 'JSONRPC',
+    cardUrl: card.cardUrl, endpointUrl: card.selectedInterface.url, contextPolicy: policyOff, authHeader: 'Bearer example-value'
+  }]);
+  assert.equal($('cardAuth').value, '');
+  assert.doesNotMatch($('discoverStatus').textContent, /example-value/);
+});
+
+test('sharing requires a matching preview and consent, invalidated by edits; opt-out needs no preview', async () => {
+  const { $, state, setApi, openContext } = studio();
+  const agent = { id: 'peer', binding: 'a2a-http', endpointUrl: 'https://peer.example/rpc', contextPolicy: policyOff };
+  state.agents = [agent];
+  state.rooms = [{ id: 'sample' }];
+  $('previewRoom').value = 'sample';
+  openContext(agent);
+  const calls = [];
+  const pending = Promise.withResolvers();
+  const preview = { roomId: 'sample', agentId: 'peer', contextPolicy: { ...policyOff, includeBrief: true },
+    previewText: '<example>', bytes: 9, includedSections: ['brief', 'message'] };
+  setApi(async (path, { method, body }) => {
+    calls.push({ path, method, body: JSON.parse(body) });
+    if (method === 'PATCH') return { agent: { ...agent, contextPolicy: JSON.parse(body).contextPolicy } };
+    return calls.length === 1 ? pending.promise : preview;
+  });
+  $('includeBrief').checked = true;
+  $('previewInputs').input();
+  await $('contextForm').submit(submit);
+  assert.equal(calls.length, 0);
+  const first = $('previewContext').click();
+  $('sampleMessage').value = 'Changed';
+  $('previewInputs').input();
+  pending.resolve(preview);
+  await first;
+  assert.equal($('previewResult').hidden, true);
+  await $('previewContext').click();
+  assert.equal($('previewText').textContent, '<example>');
+  assert.equal($('saveContext').disabled, true);
+  $('contextConsent').checked = true;
+  $('contextConsent').change();
+  assert.equal($('saveContext').disabled, false);
+  $('includeBoard').checked = true;
+  $('previewInputs').input();
+  assert.equal($('contextConsent').checked, false);
+  await $('previewContext').click();
+  assert.equal($('previewResult').hidden, true);
+  $('includeBoard').checked = false;
+  $('previewInputs').input();
+  await $('previewContext').click();
+  $('contextConsent').checked = true;
+  $('contextConsent').change();
+  await $('contextForm').submit(submit);
+  assert.deepEqual(calls.at(-1), { path: '/api/agents/peer/policy', method: 'PATCH',
+    body: { contextPolicy: preview.contextPolicy, consentConfirmed: true } });
+  openContext(state.agents[0]);
+  $('includeBrief').checked = false;
+  $('previewInputs').input();
+  await $('contextForm').submit(submit);
+  assert.deepEqual(calls.at(-1).body, { contextPolicy: policyOff, consentConfirmed: false });
 });

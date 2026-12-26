@@ -1771,7 +1771,7 @@ function buildAgentRulesSnippet() {
     '- Use the 4 OpenBoardroom tools: `list_agents`, `send`, `wait`, `finish`.',
     `- On joining a Room via wait(): ${discussionMandate}`,
     '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message, waitMs: 0 })`.',
-    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `invitePrompt` BEFORE calling `wait()`.',
+    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `collaborationPrompt` (fallback: `invitePrompt`) BEFORE calling `wait()`.',
     '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',
     '- Close cleanly via `finish({ room, outcome: "propose" })` and peer `accept`.'
   ];
@@ -1832,7 +1832,8 @@ function renderAgents() {
 
   els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
     const presCls = a.presence === 'listening' ? 'pill-live' : '';
-    const readyLabel = a.ready ? 'Ready' : 'Connected · no calls yet';
+    const remote = a.binding === 'a2a-http';
+    const readyLabel = remote ? `Push A2A ${a.a2aVersion || ''}` : a.ready ? 'Ready' : 'Connected · no calls yet';
     return `
       <article class="surface agent-card">
         <div class="row-between">
@@ -1848,9 +1849,11 @@ function renderAgents() {
           ${a.tokenPrefix ? `<span class="pill pill-mono">${escapeHtml(a.tokenPrefix)}…</span>` : ''}
           ${a.revoked ? `<span class="pill pill-danger">Token revoked</span>` : ''}
           ${a.policy?.requireHumanApproval ? `<span class="pill pill-needs">Approval gated</span>` : ''}
+          ${remote && a.hasAuthHeader ? '<span class="pill">Auth configured</span>' : ''}
         </div>
         ${a.staleTools ? `<div class="alert alert-needs small">Stale tool version (${escapeHtml(a.toolVersion)} vs ${escapeHtml(state.currentServerVersion)}). Reload MCP in this client.</div>` : ''}
         <div class="cluster">
+          ${remote ? `<button type="button" class="btn btn-secondary btn-sm" data-context="${escapeHtml(a.id)}">Preview &amp; sharing</button>` : ''}
           ${!a.simulated ? `<button type="button" class="btn btn-secondary btn-sm" data-rotate-token="${escapeHtml(a.id)}">${a.hasBearerToken ? 'Rotate token' : 'Mint token'}</button>` : ''}
           ${!a.simulated && a.hasBearerToken ? `<button type="button" class="btn btn-ghost btn-sm" data-revoke-token="${escapeHtml(a.id)}">Revoke</button>` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-verify-card="${escapeHtml(a.id)}">Verify Card</button>
@@ -1858,6 +1861,10 @@ function renderAgents() {
         </div>
       </article>`;
   }).join('');
+
+  for (const btn of els.agentRosterGrid.querySelectorAll('[data-context]')) {
+    btn.addEventListener('click', () => openContext(state.agents.find((a) => a.id === btn.dataset.context)));
+  }
 
   for (const btn of els.agentRosterGrid.querySelectorAll('[data-rotate-token]')) {
     btn.addEventListener('click', async () => {
@@ -1917,6 +1924,198 @@ function renderAgents() {
     });
   }
 }
+
+/* --- A2A discovery and outbound policy --- */
+const sectionKeys = ['includeBrief', 'includeBoard', 'includeAttachments'];
+let discoveryRequest = 0;
+let discovered = null;
+
+function resetDiscovery() {
+  discoveryRequest++;
+  discovered = null;
+  $('connectCardForm').hidden = true;
+  $('cardAuth').value = '';
+  $('discoverStatus').textContent = '';
+  $('fetchCard').disabled = false;
+}
+
+$('discoverAgentBtn').addEventListener('click', () => {
+  resetDiscovery();
+  $('discoverDialog').showModal();
+});
+$('discoverDialog').addEventListener('close', resetDiscovery);
+$('cardUrl').addEventListener('input', resetDiscovery);
+$('discoverForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  resetDiscovery();
+  const request = discoveryRequest;
+  $('fetchCard').disabled = true;
+  $('discoverStatus').textContent = 'Looking up card…';
+  try {
+    const url = $('cardUrl').value.trim();
+    const result = await apiJson('/api/agents/discover-card', { method: 'POST', body: JSON.stringify({ url }) });
+    if (request !== discoveryRequest || !$('discoverDialog').open) return;
+    const { card, selectedInterface: endpoint, skills = [], warnings = [], authSchemes = [] } = result;
+    if (!endpoint?.url || !['1.0', '0.3'].includes(endpoint.protocolVersion)
+        || !['JSONRPC', 'HTTP+JSON'].includes(endpoint.protocolBinding)) {
+      $('discoverStatus').textContent = 'No supported A2A interface found.';
+      return;
+    }
+    const target = new URL(endpoint.url);
+    if (target.username || target.password || !['http:', 'https:'].includes(target.protocol)) throw new Error();
+    const name = card.name || target.hostname;
+    $('cardSummary').innerHTML = `
+      <strong>${escapeHtml(name)}</strong>
+      <p class="small">${escapeHtml(card.description || '')}</p>
+      <div class="cluster"><span class="pill">A2A ${escapeHtml(endpoint.protocolVersion)}</span>
+        <span class="pill">${escapeHtml(endpoint.protocolBinding)}</span></div>
+      <code>${escapeHtml(endpoint.url)}</code>
+      <div class="muted small">Skills: ${escapeHtml(skills.map((s) => s.name || s.id).join(', ') || 'None listed')}</div>
+      <div class="muted small">Auth: ${escapeHtml(authSchemes.join(', ') || 'None listed')}</div>
+      ${warnings.map((w) => `<div class="alert alert-needs small">${escapeHtml(w)}</div>`).join('')}`;
+    $('cardHandle').value = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    discovered = { cardUrl: result.cardUrl, endpointUrl: endpoint.url, a2aVersion: endpoint.protocolVersion, a2aBinding: endpoint.protocolBinding };
+    $('connectCardForm').hidden = false;
+    $('discoverStatus').textContent = '';
+  } catch {
+    if (request === discoveryRequest) $('discoverStatus').textContent = 'Could not discover this card. Check the public URL and try again.';
+  } finally {
+    if (request === discoveryRequest) $('fetchCard').disabled = false;
+  }
+});
+
+$('connectCardForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!discovered || $('connectCard').disabled) return;
+  const id = $('cardHandle').value.trim();
+  const authHeader = $('cardAuth').value.trim();
+  $('cardAuth').value = '';
+  if (state.agents.some((a) => a.id === id)) {
+    $('discoverStatus').textContent = 'That handle is already registered. Choose a new one.';
+    return;
+  }
+  if (authHeader && new URL(discovered.endpointUrl).protocol !== 'https:') {
+    $('discoverStatus').textContent = 'Use HTTPS for credentials.';
+    return;
+  }
+  const request = discoveryRequest;
+  const payload = {
+    ...discovered, id, createOnly: true, provider: 'custom', binding: 'a2a-http',
+    contextPolicy: Object.fromEntries(sectionKeys.map((key) => [key, false])),
+    ...(authHeader ? { authHeader } : {})
+  };
+  $('connectCard').disabled = true;
+  $('discoverForm').inert = $('connectCardForm').inert = true;
+  $('discoverStatus').textContent = 'Registering…';
+  try {
+    const res = await apiJson('/v1/agents/register', { method: 'POST', body: JSON.stringify(payload) });
+    if (request !== discoveryRequest || !$('discoverDialog').open) return;
+    $('discoverDialog').close();
+    revealToken(res.agent.id, res.bearerToken);
+    toast(`Registered ${res.agent.id}. Extra context is off.`);
+  } catch {
+    // Never display an upstream error that might include a submitted credential.
+    if (request === discoveryRequest) $('discoverStatus').textContent = 'Registration failed. Check the endpoint and re-enter any credentials.';
+  } finally {
+    $('discoverForm').inert = $('connectCardForm').inert = false;
+    $('connectCard').disabled = false;
+  }
+});
+
+let contextPeer = null;
+let previewRequest = 0;
+
+function selectedPolicy() {
+  return Object.fromEntries(sectionKeys.map((key) => [key, $(key).checked]));
+}
+
+function canSavePolicy() {
+  return !Object.values(selectedPolicy()).some(Boolean) || (!$('previewResult').hidden && $('contextConsent').checked);
+}
+
+function resetPreview() {
+  previewRequest++;
+  $('previewResult').hidden = true;
+  $('previewText').textContent = '';
+  $('contextConsent').checked = false;
+  $('previewContext').disabled = !$('previewRoom').value;
+  $('saveContext').disabled = !canSavePolicy();
+  $('contextStatus').textContent = $('previewRoom').value ? '' : 'Create a Room to preview and enable sharing. You can still turn off all sharing.';
+}
+
+function openContext(agent) {
+  contextPeer = agent;
+  $('contextPeer').textContent = `${agent.id} → ${agent.endpointUrl}`;
+  for (const key of sectionKeys) $(key).checked = Boolean(agent.contextPolicy?.[key]);
+  $('previewRoom').innerHTML = state.rooms.map((room) =>
+    `<option value="${escapeHtml(room.id)}">${escapeHtml(room.brief?.goal || room.id)}</option>`).join('');
+  resetPreview();
+  $('contextDialog').showModal();
+}
+
+$('contextDialog').addEventListener('close', () => {
+  contextPeer = null;
+  $('contextForm').reset();
+  resetPreview();
+});
+$('previewInputs').addEventListener('input', resetPreview);
+$('contextConsent').addEventListener('change', () => { $('saveContext').disabled = !canSavePolicy(); });
+$('previewContext').addEventListener('click', async () => {
+  resetPreview();
+  const request = previewRequest;
+  const contextPolicy = selectedPolicy();
+  const roomId = $('previewRoom').value;
+  $('previewContext').disabled = true;
+  $('contextStatus').textContent = 'Building preview…';
+  try {
+    const result = await apiJson(`/api/agents/${encodeURIComponent(contextPeer.id)}/context-preview`, {
+      method: 'POST', body: JSON.stringify({ roomId, contextPolicy, sampleMessage: $('sampleMessage').value })
+    });
+    if (request !== previewRequest || !$('contextDialog').open) return;
+    if (result.roomId !== roomId || result.agentId !== contextPeer.id || typeof result.previewText !== 'string'
+        || sectionKeys.some((key) => result.contextPolicy?.[key] !== contextPolicy[key])) throw new Error();
+    $('previewSummary').textContent = `${result.bytes} bytes · ${result.includedSections.join(', ')}`;
+    $('previewText').textContent = result.previewText;
+    $('consentRow').hidden = !Object.values(contextPolicy).some(Boolean);
+    $('previewResult').hidden = false;
+    $('contextStatus').textContent = 'Preview only. Nothing sent.';
+  } catch {
+    if (request === previewRequest) $('contextStatus').textContent = 'Preview unavailable. Check the Room and try again.';
+  } finally {
+    if (request === previewRequest) $('previewContext').disabled = false;
+  }
+});
+
+$('contextForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!contextPeer || !canSavePolicy() || $('saveContext').disabled) return;
+  const request = previewRequest;
+  const id = contextPeer.id;
+  const current = state.agents.find((a) => a.id === id);
+  if (!current || current.endpointUrl !== contextPeer.endpointUrl) {
+    $('contextStatus').textContent = 'The destination changed. Reopen the agent to review it.';
+    return;
+  }
+  $('saveContext').disabled = true;
+  $('contextForm').inert = true;
+  try {
+    const { agent } = await apiJson(`/api/agents/${encodeURIComponent(id)}/policy`, {
+      method: 'PATCH', body: JSON.stringify({ contextPolicy: selectedPolicy(), consentConfirmed: $('contextConsent').checked })
+    });
+    if (request !== previewRequest || !$('contextDialog').open) return;
+    if (agent?.id !== id) throw new Error();
+    state.agents = state.agents.map((a) => a.id === id ? agent : a);
+    $('contextDialog').close();
+    toast(`Saved sharing settings for ${id}`);
+  } catch {
+    if (request === previewRequest) {
+      $('contextStatus').textContent = 'Could not save sharing settings. Try again.';
+      $('saveContext').disabled = !canSavePolicy();
+    }
+  } finally {
+    $('contextForm').inert = false;
+  }
+});
 
 els.openRegisterBtn.addEventListener('click', () => els.registerDialog.showModal());
 
