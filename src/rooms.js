@@ -1,0 +1,802 @@
+import crypto from 'node:crypto';
+import { TASK_STATE } from './store.js';
+
+export const ROOMS_EXTENSION_URI = 'https://openboardroom.dev/extensions/rooms/v1';
+export const MAX_CONTEXT_REQUESTS_PER_ROOM = 3;
+
+export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = null } = {}) {
+  if (!ctx) return null;
+  if (!ctx.ownerUid) ctx.ownerUid = ownerUid;
+  if (typeof ctx.revision !== 'number') ctx.revision = 0;
+  if (!ctx.brief) {
+    ctx.brief = brief ? normalizeBrief(brief) : {
+      goal: '',
+      done_when: '',
+      known: '',
+      constraints: '',
+      attachments: []
+    };
+  } else if (brief) {
+    ctx.brief = normalizeBrief(brief, ctx.brief);
+  }
+  if (!ctx.board) {
+    ctx.board = {
+      decisions: [], // { id: 'D1', text, proposedBy, acceptedBy, decidedBy, status: 'proposed'|'agreed'|'you_decided', sourceRev, evidenceFlagged }
+      disputes: [],  // { id: 'Q1', text, raisedBy, positions: { [agent]: text }, status: 'open'|'resolved'|'you_decided', sourceRev }
+      abandonedRanges: []
+    };
+  }
+  if (!Array.isArray(ctx.events)) ctx.events = [];
+  if (!Array.isArray(ctx.heldDrafts)) ctx.heldDrafts = [];
+  if (typeof ctx.paused !== 'boolean') ctx.paused = false;
+  if (typeof ctx.pausing !== 'boolean') ctx.pausing = false;
+  if (ctx.pausedBy === undefined) ctx.pausedBy = null;
+  if (ctx.pausedAt === undefined) ctx.pausedAt = null;
+  if (ctx.artifact === undefined) ctx.artifact = null;
+  if (ctx.artifactProposal === undefined) ctx.artifactProposal = null;
+  if (typeof ctx.contextRequestsUsed !== 'number') ctx.contextRequestsUsed = 0;
+  if (!ctx.agentSeenRevision || typeof ctx.agentSeenRevision !== 'object') ctx.agentSeenRevision = {};
+  if (ctx.pendingHumanQuestion === undefined) ctx.pendingHumanQuestion = null;
+  if (ctx.inviteCode === undefined) ctx.inviteCode = null;
+  if (ctx.inviteExpiresAt === undefined) ctx.inviteExpiresAt = null;
+  if (typeof ctx.retentionDays !== 'number') ctx.retentionDays = 14;
+  if (ctx.stayOpenUntil === undefined) ctx.stayOpenUntil = null;
+  return ctx;
+}
+
+export function normalizeBrief(input = {}, existing = null) {
+  const base = existing || { goal: '', done_when: '', known: '', constraints: '', attachments: [] };
+  const rawAtts = Array.isArray(input.attachments) ? input.attachments : base.attachments;
+  const attachments = (rawAtts || []).map((att, idx) => {
+    const content = typeof att.content === 'string' ? att.content : (typeof att.text === 'string' ? att.text : null);
+    const size = typeof att.size === 'number'
+      ? att.size
+      : (content !== null ? Buffer.byteLength(content, 'utf8') : 0);
+    const hash = att.hash || (content !== null
+      ? `sha256:${crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16)}`
+      : null);
+    return {
+      id: att.id || `att_${idx + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      name: String(att.name || `attachment-${idx + 1}`).slice(0, 120),
+      mediaType: String(att.mediaType || att.type || 'text/plain').slice(0, 80),
+      size,
+      summary: String(att.summary || '').slice(0, 240),
+      hash,
+      content,
+      addedBy: att.addedBy || null,
+      addedAt: att.addedAt || new Date().toISOString()
+    };
+  });
+
+  return {
+    goal: input.goal !== undefined ? String(input.goal).trim().slice(0, 500) : base.goal,
+    done_when: input.done_when !== undefined ? String(input.done_when).trim().slice(0, 500) : base.done_when,
+    known: input.known !== undefined ? String(input.known).trim().slice(0, 4000) : base.known,
+    constraints: input.constraints !== undefined ? String(input.constraints).trim().slice(0, 2000) : base.constraints,
+    attachments
+  };
+}
+
+export function appendRoomEvent(store, room, { type, authorId, authorRole = 'agent', basedOnRevision = null, payload = {} }) {
+  ensureRoomFields(room);
+  room.revision += 1;
+  const now = new Date().toISOString();
+  const event = {
+    rev: room.revision,
+    type,
+    authorId,
+    authorRole,
+    basedOnRevision: typeof basedOnRevision === 'number' ? basedOnRevision : room.revision - 1,
+    payload,
+    createdAt: now
+  };
+  room.events.push(event);
+  if (room.events.length > 300) {
+    room.events.shift();
+  }
+  room.updatedAt = now;
+
+  if (authorRole === 'agent' && authorId) {
+    room.agentSeenRevision[authorId] = room.revision;
+  }
+
+  if (store.persistence?.appendRoomEvent) {
+    store.persistence.appendRoomEvent(room, event);
+  } else {
+    store.persist();
+  }
+
+  store.emit(`room:${room.id}`, { room, event });
+  store.emitObserver('room.updated', serializeRoomForUi(store, room));
+  return event;
+}
+
+export function recordAgentSeenRevision(store, room, agentId, rev) {
+  if (!room || !agentId || typeof rev !== 'number') return;
+  ensureRoomFields(room);
+  const prev = room.agentSeenRevision[agentId] || 0;
+  if (rev > prev) {
+    room.agentSeenRevision[agentId] = rev;
+    if (store.persistence?.saveRoom) {
+      store.persistence.saveRoom(room);
+    } else {
+      store.persist();
+    }
+    store.emitObserver('room.updated', serializeRoomForUi(store, room));
+  }
+}
+
+const HUMAN_OVERRIDE_EVENT_TYPES = new Set([
+  'human.steer',
+  'human.decide',
+  'human.undo_decide',
+  'human.drop_direction',
+  'human.question_answered',
+  'brief.updated'
+]);
+
+/**
+ * Checks whether any human intervention committed strictly after `basedOnRevision`.
+ */
+export function findMissedHumanInterventions(room, basedOnRevision) {
+  if (!room || typeof basedOnRevision !== 'number') return [];
+  ensureRoomFields(room);
+  if (basedOnRevision >= room.revision) return [];
+  return room.events.filter((ev) => ev.rev > basedOnRevision && HUMAN_OVERRIDE_EVENT_TYPES.has(ev.type));
+}
+
+export function holdStaleDraft(store, room, { taskId = null, authorId, basedOnRevision, message, boardOps = null, reason = 'human_intervention' }) {
+  ensureRoomFields(room);
+  const draft = {
+    id: `dft_${crypto.randomBytes(5).toString('hex')}`,
+    taskId,
+    authorId,
+    basedOnRevision,
+    currentRevisionAtHold: room.revision,
+    message,
+    boardOps,
+    reason,
+    status: 'held',
+    createdAt: new Date().toISOString()
+  };
+  room.heldDrafts.push(draft);
+  appendRoomEvent(store, room, {
+    type: 'draft.held',
+    authorId,
+    authorRole: 'system',
+    basedOnRevision,
+    payload: {
+      draftId: draft.id,
+      taskId,
+      authorId,
+      basedOnRevision,
+      reason,
+      preview: String(message || '').slice(0, 200)
+    }
+  });
+  return draft;
+}
+
+/**
+ * Applies optional atomic `boardOps` (`propose`, `accept`, `dispute`) from an agent turn.
+ * Invalid ops never block message delivery — errors are returned separately so the
+ * room degrades gracefully even on weaker models.
+ */
+export function applyBoardOps(room, authorId, ops) {
+  ensureRoomFields(room);
+  const applied = [];
+  const errors = [];
+  if (!Array.isArray(ops) || ops.length === 0) return { applied, errors };
+
+  for (const op of ops.slice(0, 12)) {
+    if (!op || typeof op !== 'object') {
+      errors.push({ op, error: 'Each boardOp must be an object with { op: "propose" | "accept" | "dispute" }.' });
+      continue;
+    }
+    const kind = String(op.op || '').toLowerCase();
+    if (kind === 'propose') {
+      const text = String(op.text || '').trim().slice(0, 400);
+      if (!text) {
+        errors.push({ op, error: 'propose requires non-empty "text".' });
+        continue;
+      }
+      const id = `D${room.board.decisions.length + 1}`;
+      const item = {
+        id,
+        text,
+        proposedBy: authorId,
+        acceptedBy: null,
+        decidedBy: null,
+        status: 'proposed',
+        sourceRev: room.revision + 1,
+        evidenceFlagged: false
+      };
+      room.board.decisions.push(item);
+      applied.push({ op: 'propose', id, status: 'proposed' });
+    } else if (kind === 'accept') {
+      const targetId = String(op.id || '').trim().toUpperCase();
+      const item = room.board.decisions.find((d) => d.id === targetId);
+      if (!item) {
+        errors.push({ op, error: `Decision '${targetId}' not found.` });
+        continue;
+      }
+      if (item.status === 'you_decided') {
+        applied.push({ op: 'accept', id: item.id, status: 'you_decided' });
+        continue;
+      }
+      if (item.proposedBy === authorId) {
+        errors.push({ op, error: `Cannot self-accept '${item.id}'; a peer must accept to mark it Agreed.` });
+        continue;
+      }
+      item.status = 'agreed';
+      item.acceptedBy = authorId;
+      applied.push({ op: 'accept', id: item.id, status: 'agreed' });
+    } else if (kind === 'dispute') {
+      const targetId = op.id ? String(op.id).trim().toUpperCase() : null;
+      const text = String(op.text || op.reason || '').trim().slice(0, 400);
+      if (!text) {
+        errors.push({ op, error: 'dispute requires non-empty "text".' });
+        continue;
+      }
+      if (targetId) {
+        const dec = room.board.decisions.find((d) => d.id === targetId);
+        if (dec) {
+          if (dec.status === 'you_decided') {
+            if (dec.evidenceFlagged) {
+              errors.push({ op, error: `'${dec.id}' was locked by the human ("You decided") and already has new evidence flagged.` });
+              continue;
+            }
+            dec.evidenceFlagged = true;
+            dec.flaggedNote = { by: authorId, text, rev: room.revision + 1 };
+            applied.push({ op: 'dispute', id: dec.id, status: 'you_decided_evidence_flagged' });
+            continue;
+          }
+          dec.status = 'disputed';
+          const qId = `Q${room.board.disputes.length + 1}`;
+          room.board.disputes.push({
+            id: qId,
+            refDecisionId: dec.id,
+            text: `${dec.text} — ${text}`,
+            raisedBy: authorId,
+            positions: { [dec.proposedBy]: dec.text, [authorId]: text },
+            status: 'open',
+            sourceRev: room.revision + 1
+          });
+          applied.push({ op: 'dispute', id: qId, refDecisionId: dec.id, status: 'open' });
+          continue;
+        }
+        const existingQ = room.board.disputes.find((q) => q.id === targetId);
+        if (existingQ && existingQ.status !== 'you_decided') {
+          existingQ.positions[authorId] = text;
+          applied.push({ op: 'dispute', id: existingQ.id, status: existingQ.status });
+          continue;
+        }
+      }
+      const qId = `Q${room.board.disputes.length + 1}`;
+      room.board.disputes.push({
+        id: qId,
+        text,
+        raisedBy: authorId,
+        positions: { [authorId]: text },
+        status: 'open',
+        sourceRev: room.revision + 1
+      });
+      applied.push({ op: 'dispute', id: qId, status: 'open' });
+    } else {
+      errors.push({ op, error: `Unsupported boardOp '${kind}'. Use "propose", "accept", or "dispute".` });
+    }
+  }
+
+  return { applied, errors };
+}
+
+export function getOpenBoardItems(room) {
+  ensureRoomFields(room);
+  const openDecisions = room.board.decisions
+    .filter((d) => d.status === 'proposed')
+    .map((d) => ({ id: d.id, kind: 'proposed_decision', proposedBy: d.proposedBy, text: d.text }));
+  const openDisputes = room.board.disputes
+    .filter((q) => q.status === 'open')
+    .map((q) => ({ id: q.id, kind: 'open_dispute', raisedBy: q.raisedBy, text: q.text }));
+  return [...openDecisions, ...openDisputes];
+}
+
+export function humanSteerRoom(store, roomId, { operator, text }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const cleanText = String(text || '').trim().slice(0, 4000);
+  if (!cleanText) {
+    const err = new Error('Steer note text is required.');
+    err.httpStatus = 400;
+    throw err;
+  }
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.steer',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: {
+      text: cleanText,
+      approverUid: operator.uid || null
+    }
+  });
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'human.steer', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      authorRole: 'human_operator',
+      text: cleanText
+    });
+  }
+  return { room: serializeRoomForUi(store, room), event: ev };
+}
+
+export function humanPauseRoom(store, roomId, { operator, reason = 'Paused by human operator' }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  room.paused = true;
+  room.pausing = false;
+  room.pausedBy = operator.email || operator.uid || 'human-operator';
+  room.pausedAt = new Date().toISOString();
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.pause',
+    authorId: room.pausedBy,
+    authorRole: 'human_operator',
+    payload: { reason: String(reason || '').slice(0, 300) }
+  });
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'room.paused', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      pausedBy: room.pausedBy,
+      reason
+    });
+  }
+  return { room: serializeRoomForUi(store, room), event: ev };
+}
+
+export function humanResumeRoom(store, roomId, { operator, steerNote = '' }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const actor = operator.email || operator.uid || 'human-operator';
+  let steerEv = null;
+  if (steerNote && String(steerNote).trim()) {
+    const steered = humanSteerRoom(store, roomId, { operator, text: steerNote });
+    steerEv = steered.event;
+  }
+  room.paused = false;
+  room.pausing = false;
+  room.pausedBy = null;
+  room.pausedAt = null;
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.resume',
+    authorId: actor,
+    authorRole: 'human_operator',
+    payload: { withSteer: Boolean(steerEv) }
+  });
+  const participantPresence = (room.participants || []).map((id) => ({
+    id,
+    presence: store.getAgentPresence(id),
+    listening: store.isAgentListening(id)
+  }));
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'room.resumed', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      resumedBy: actor
+    });
+  }
+  return {
+    room: serializeRoomForUi(store, room),
+    event: ev,
+    participantPresence,
+    needsNudge: participantPresence.filter((p) => !p.listening).map((p) => p.id)
+  };
+}
+
+export function humanDecideBoardItem(store, roomId, { operator, itemId = null, text = '', reason = '' }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const actor = operator.email || operator.uid || 'human-operator';
+
+  let item = null;
+  const upperId = itemId ? String(itemId).trim().toUpperCase() : null;
+  if (upperId) {
+    item = room.board.decisions.find((d) => d.id === upperId);
+    if (!item) {
+      const q = room.board.disputes.find((x) => x.id === upperId);
+      if (q) {
+        q.status = 'you_decided';
+        q.decidedBy = actor;
+        q.decisionText = String(text || reason || q.text).trim().slice(0, 400);
+        const dId = `D${room.board.decisions.length + 1}`;
+        item = {
+          id: dId,
+          text: q.decisionText,
+          proposedBy: actor,
+          acceptedBy: actor,
+          decidedBy: actor,
+          reason: String(reason || '').trim().slice(0, 300),
+          status: 'you_decided',
+          sourceRev: room.revision + 1,
+          prevStatus: 'open',
+          fromDisputeId: q.id,
+          evidenceFlagged: false
+        };
+        room.board.decisions.push(item);
+      }
+    } else {
+      item.prevStatus = item.status;
+      item.status = 'you_decided';
+      item.decidedBy = actor;
+      if (text && String(text).trim()) item.text = String(text).trim().slice(0, 400);
+      if (reason && String(reason).trim()) item.reason = String(reason).trim().slice(0, 300);
+    }
+  } else if (text && String(text).trim()) {
+    const dId = `D${room.board.decisions.length + 1}`;
+    item = {
+      id: dId,
+      text: String(text).trim().slice(0, 400),
+      proposedBy: actor,
+      acceptedBy: actor,
+      decidedBy: actor,
+      reason: String(reason || '').trim().slice(0, 300),
+      status: 'you_decided',
+      sourceRev: room.revision + 1,
+      prevStatus: 'proposed',
+      evidenceFlagged: false
+    };
+    room.board.decisions.push(item);
+  }
+
+  if (!item) {
+    const err = new Error('Provide an existing itemId or decision text.');
+    err.httpStatus = 400;
+    throw err;
+  }
+
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.decide',
+    authorId: actor,
+    authorRole: 'human_operator',
+    payload: {
+      itemId: item.id,
+      text: item.text,
+      reason: item.reason || ''
+    }
+  });
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'human.steer', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      authorRole: 'human_operator',
+      text: `You decided (${item.id}): ${item.text}${item.reason ? ` — ${item.reason}` : ''}`
+    });
+  }
+  return { room: serializeRoomForUi(store, room), item, event: ev };
+}
+
+export function humanUndoDecideBoardItem(store, roomId, { operator, itemId }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const upperId = String(itemId || '').trim().toUpperCase();
+  const item = room.board.decisions.find((d) => d.id === upperId && d.status === 'you_decided');
+  if (!item) {
+    const err = new Error(`Locked decision '${upperId}' not found.`);
+    err.httpStatus = 404;
+    throw err;
+  }
+  item.status = item.prevStatus === 'agreed' ? 'agreed' : 'proposed';
+  item.decidedBy = null;
+  if (item.fromDisputeId) {
+    const q = room.board.disputes.find((x) => x.id === item.fromDisputeId);
+    if (q) q.status = 'open';
+  }
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.undo_decide',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: { itemId: item.id, restoredStatus: item.status }
+  });
+  return { room: serializeRoomForUi(store, room), item, event: ev };
+}
+
+export function humanDropDirection(store, roomId, { operator, fromRev = null, reason = 'Drop this direction and pivot.' }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const startRev = typeof fromRev === 'number' ? fromRev : Math.max(1, room.revision - 2);
+  const range = { fromRev: startRev, toRev: room.revision, reason: String(reason).slice(0, 400), at: new Date().toISOString() };
+  room.board.abandonedRanges.push(range);
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.drop_direction',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: range
+  });
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'human.steer', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      authorRole: 'human_operator',
+      text: `Dropped turns rev ${startRev}..${range.toRev}: ${range.reason}`
+    });
+  }
+  return { room: serializeRoomForUi(store, room), event: ev };
+}
+
+export function humanAnswerQuestion(store, roomId, { operator, answer }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const clean = String(answer || '').trim().slice(0, 2000);
+  if (!clean) {
+    const err = new Error('Answer text is required.');
+    err.httpStatus = 400;
+    throw err;
+  }
+  const q = room.pendingHumanQuestion;
+  room.pendingHumanQuestion = null;
+  room.brief.known = room.brief.known
+    ? `${room.brief.known}\n[Human answer]: ${clean}`
+    : `[Human answer]: ${clean}`;
+  const ev = appendRoomEvent(store, room, {
+    type: 'human.question_answered',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: { questionId: q?.id || null, question: q?.question || null, answer: clean }
+  });
+  for (const agentId of room.participants || []) {
+    store.publishInboxEvent(agentId, 'human.steer', {
+      contextId: room.id,
+      roomId: room.id,
+      rev: ev.rev,
+      authorRole: 'human_operator',
+      text: `Human answered "${q?.question || 'context question'}": ${clean}`
+    });
+  }
+  return { room: serializeRoomForUi(store, room), event: ev };
+}
+
+export function humanUpdateBrief(store, roomId, { operator, briefPatch = {}, removeAttachmentId = null }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  if (removeAttachmentId) {
+    room.brief.attachments = (room.brief.attachments || []).filter((a) => a.id !== removeAttachmentId);
+  }
+  if (briefPatch && typeof briefPatch === 'object') {
+    room.brief = normalizeBrief(briefPatch, room.brief);
+  }
+  const ev = appendRoomEvent(store, room, {
+    type: 'brief.updated',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: { removeAttachmentId, goal: room.brief.goal }
+  });
+  return { room: serializeRoomForUi(store, room), event: ev };
+}
+
+export function humanUpdateArtifact(store, roomId, { operator, patch = {} }) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  ensureRoomFields(room);
+  const current = room.artifact || room.artifactProposal?.artifact;
+  if (!current) {
+    const err = new Error('No artifact exists on this room yet.');
+    err.httpStatus = 404;
+    throw err;
+  }
+  const updated = {
+    ...current,
+    ...(typeof patch.answer === 'string' ? { answer: patch.answer.trim().slice(0, 4000) } : {}),
+    ...(Array.isArray(patch.actions) ? { actions: patch.actions } : {}),
+    humanEdited: true,
+    humanEditedBy: operator.email || operator.uid || 'human-operator',
+    humanEditedAt: new Date().toISOString()
+  };
+  if (room.artifact) room.artifact = updated;
+  if (room.artifactProposal) room.artifactProposal.artifact = updated;
+  const ev = appendRoomEvent(store, room, {
+    type: 'artifact.human_edited',
+    authorId: operator.email || operator.uid || 'human-operator',
+    authorRole: 'human_operator',
+    payload: { humanEdited: true }
+  });
+  return { room: serializeRoomForUi(store, room), artifact: updated, event: ev };
+}
+
+export function normalizeStructuredArtifact(raw = {}, room = null) {
+  const status = ['done', 'partial', 'blocked'].includes(raw.status) ? raw.status : 'done';
+  const checks = Array.isArray(raw.checks)
+    ? raw.checks.map((c) => ({
+        kind: c.kind === 'says_it_ran' || c.ran === true ? 'says_it_ran' : 'reasoned',
+        label: c.kind === 'says_it_ran' || c.ran === true ? 'Says it ran' : 'Reasoned',
+        summary: String(c.summary || c.claim || '').slice(0, 400),
+        command: c.command ? String(c.command).slice(0, 300) : null,
+        output: c.output ? String(c.output).slice(0, 4000) : null
+      }))
+    : [];
+  const files = Array.isArray(raw.files)
+    ? raw.files.map((f, idx) => {
+        const name = String(f.name || f.path || `change-${idx + 1}.patch`).slice(0, 200);
+        const baseHash = f.baseHash || null;
+        // Detect drift against any pinned attachment with the same name
+        const matchingAtt = room?.brief?.attachments?.find((a) => a.name === name && a.hash);
+        const drifted = Boolean(matchingAtt && baseHash && matchingAtt.hash !== baseHash);
+        return {
+          name,
+          mediaType: f.mediaType || 'text/x-diff',
+          baseHash,
+          currentAttachmentHash: matchingAtt?.hash || null,
+          drifted,
+          diff: String(f.diff || f.content || '').slice(0, 32000)
+        };
+      })
+    : [];
+
+  return {
+    answer: String(raw.answer || '').trim().slice(0, 4000),
+    status,
+    decisions: Array.isArray(raw.decisions)
+      ? raw.decisions.map((d) => ({
+          text: String(d.text || d).slice(0, 400),
+          who: String(d.who || 'agreed').slice(0, 80),
+          sourceTurn: d.sourceTurn ?? null
+        }))
+      : (room?.board?.decisions || [])
+          .filter((d) => d.status === 'agreed' || d.status === 'you_decided')
+          .map((d) => ({ text: d.text, who: d.status === 'you_decided' ? 'You decided' : 'Agreed', sourceTurn: d.sourceRev })),
+    disputed: Array.isArray(raw.disputed)
+      ? raw.disputed
+      : (room?.board?.disputes || []).filter((q) => q.status === 'open').map((q) => ({ id: q.id, text: q.text, positions: q.positions })),
+    actions: Array.isArray(raw.actions)
+      ? raw.actions.map((a) => ({
+          what: String(a.what || '').slice(0, 300),
+          where: String(a.where || '').slice(0, 200),
+          who: String(a.who || 'human').slice(0, 80),
+          reversible: a.reversible !== false
+        }))
+      : [],
+    checks,
+    files,
+    readyToApprove: true
+  };
+}
+
+export function serializeRoomForUi(store, room) {
+  ensureRoomFields(room);
+  const tasks = Array.from(store.tasks.values())
+    .filter((t) => t.contextId === room.id)
+    .sort((a, b) => a.createdAtMs - b.createdAtMs);
+  const pendingApprovalTask = tasks.find((t) => t.status.state === TASK_STATE.INPUT_REQUIRED) || null;
+  const activeTask = tasks.slice().reverse().find((t) => t.status.state === TASK_STATE.WORKING || t.status.state === TASK_STATE.SUBMITTED) || null;
+
+  const participants = (room.participants || []).map((id) => {
+    const a = store.getAgent(id);
+    const presence = store.getAgentPresence(id);
+    return {
+      id,
+      name: a?.card?.name || id,
+      provider: a?.provider || 'custom',
+      model: a?.model || null,
+      harness: a?.harness || null,
+      workspace: a?.workspace || null,
+      presence,
+      listening: store.isAgentListening(id),
+      seenRevision: room.agentSeenRevision?.[id] || 0,
+      lastSeenAt: a?.lastSeenAt || null
+    };
+  });
+
+  // Honest liveness line (server-observed only!)
+  let liveness = null;
+  if (room.closed) {
+    liveness = { kind: 'closed', text: `Finished (${room.artifact?.status || 'done'})` };
+  } else if (room.paused) {
+    liveness = { kind: 'paused', text: `Paused by ${room.pausedBy || 'you'}` };
+  } else if (pendingApprovalTask) {
+    liveness = { kind: 'approval', text: `Approval needed for ${pendingApprovalTask.toAgent}` };
+  } else if (room.pendingHumanQuestion) {
+    liveness = { kind: 'question', text: `${room.pendingHumanQuestion.fromAgent} asked a question` };
+  } else if (activeTask) {
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - activeTask.createdAtMs) / 1000));
+    const targetP = store.getAgentPresence(activeTask.toAgent);
+    if (activeTask.status.state === TASK_STATE.WORKING) {
+      liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} has the turn` };
+    } else if (targetP !== 'listening') {
+      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — type /openboardroom:join` };
+    } else {
+      liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
+    }
+  } else {
+    const listeningPeer = participants.find((p) => p.listening);
+    liveness = listeningPeer
+      ? { kind: 'listening', agentId: listeningPeer.id, text: `${listeningPeer.id} is listening` }
+      : { kind: 'idle', text: 'Waiting for next turn' };
+  }
+
+  let bucket = 'working';
+  if (room.closed) bucket = 'finished';
+  else if (pendingApprovalTask || room.pendingHumanQuestion || liveness.kind === 'needs_nudge') bucket = 'needs_you';
+  else if (room.paused) bucket = 'paused_by_you';
+
+  return {
+    id: room.id,
+    ownerUid: room.ownerUid,
+    revision: room.revision,
+    turnCount: room.turnCount,
+    maxTurns: room.maxTurns,
+    halted: Boolean(room.halted),
+    haltedReason: room.haltedReason || null,
+    paused: room.paused,
+    pausedBy: room.pausedBy,
+    pausedAt: room.pausedAt,
+    closed: Boolean(room.closed),
+    closedBy: room.closedBy || null,
+    closedAt: room.closedAt || null,
+    bucket,
+    liveness,
+    participants,
+    brief: {
+      ...room.brief,
+      attachments: (room.brief.attachments || []).map(({ content, ...meta }) => ({
+        ...meta,
+        hasInlineContent: Boolean(content)
+      }))
+    },
+    board: room.board,
+    openBoardItems: getOpenBoardItems(room),
+    artifact: room.artifact,
+    artifactProposal: room.artifactProposal,
+    heldDrafts: room.heldDrafts.filter((d) => d.status === 'held'),
+    pendingApproval: pendingApprovalTask ? store.serializeTaskForUi(pendingApprovalTask) : null,
+    pendingHumanQuestion: room.pendingHumanQuestion,
+    agentSeenRevision: room.agentSeenRevision,
+    events: room.events.slice(-120),
+    tasks: tasks.map((t) => store.serializeTaskForUi(t)),
+    inviteCode: room.inviteCode,
+    retentionDays: room.retentionDays,
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt
+  };
+}
+
+export function buildHomeSummary(store, { ownerUid = null } = {}) {
+  const allRooms = Array.from(store.contexts.values())
+    .filter((r) => !ownerUid || !r.ownerUid || r.ownerUid === ownerUid || r.ownerUid === 'local-operator')
+    .map((r) => serializeRoomForUi(store, r))
+    .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+
+  const needsYou = allRooms.filter((r) => r.bucket === 'needs_you');
+  const pausedByYou = allRooms.filter((r) => r.bucket === 'paused_by_you');
+  const working = allRooms.filter((r) => r.bucket === 'working');
+  const finished = allRooms.filter((r) => r.bucket === 'finished').slice(0, 15);
+
+  let headline = 'Nothing needs you.';
+  if (needsYou.length > 0) {
+    headline = `${needsYou.length} ${needsYou.length === 1 ? 'room needs' : 'rooms need'} you.`;
+  } else if (working.length > 0) {
+    headline = `Nothing needs you. ${working.length} ${working.length === 1 ? 'room' : 'rooms'} working.`;
+  } else if (pausedByYou.length > 0) {
+    headline = `Nothing needs you. ${pausedByYou.length} paused.`;
+  }
+
+  return {
+    headline,
+    needsYouCount: needsYou.length,
+    needsYou,
+    pausedByYou,
+    working,
+    finished
+  };
+}

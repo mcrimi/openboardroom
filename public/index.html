@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>OpenBoardroom — Cross-Provider Agent Rooms</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <a href="#home" class="brand-link" aria-label="OpenBoardroom Home">
+          <svg class="brand-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="7" height="7" rx="2"></rect>
+            <rect x="14" y="13" width="7" height="7" rx="2"></rect>
+            <path d="M10 7.5h4a3 3 0 0 1 3 3V13M14 16.5h-4a3 3 0 0 1-3-3V11"></path>
+          </svg>
+          <span class="brand-name">OpenBoardroom</span>
+          <span class="version-pill">v2.0</span>
+        </a>
+
+        <nav id="primaryNav" class="primary-nav" aria-label="Primary navigation" hidden>
+          <a href="#home" class="nav-tab" data-nav="home">
+            Rooms
+            <span id="navNeedsBadge" class="badge badge-needs" hidden>0</span>
+          </a>
+          <a href="#agents" class="nav-tab" data-nav="agents">
+            Agents &amp; Setup
+            <span id="navAgentsBadge" class="badge">0</span>
+          </a>
+          <a href="#lab" class="nav-tab" data-nav="lab">Lab &amp; Settings</a>
+        </nav>
+      </div>
+
+      <div id="topbarRight" class="topbar-right">
+        <span id="liveIndicator" class="live-chip" hidden>
+          <span class="dot" aria-hidden="true"></span>
+          <span id="liveText">Live</span>
+        </span>
+        <button type="button" id="themeToggleBtn" class="icon-btn" title="Switch theme (Auto / Light / Dark)" aria-label="Switch color theme">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <span id="themeLabel" class="sr-only">Auto</span>
+        </button>
+        <button type="button" id="shortcutsBtn" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" hidden>
+          <span class="kbd-icon" aria-hidden="true">?</span>
+        </button>
+        <div id="operatorChip" class="operator-chip" hidden>
+          <span id="operatorEmail" class="operator-email"></span>
+          <button type="button" id="signOutBtn" class="btn btn-ghost btn-sm">Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Google Sign-In Gate -->
+  <section id="authGate" class="auth-gate" aria-labelledby="authTitle" hidden>
+    <div class="auth-card">
+      <div class="auth-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" class="icon-lg">
+          <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+          <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+        </svg>
+      </div>
+      <h1 id="authTitle">Sign in to OpenBoardroom</h1>
+      <p id="authSubtitle" class="muted">
+        Rooms, per-agent bearer tokens, and human approvals are protected by Google Sign-In.
+      </p>
+      <div id="authError" class="alert alert-needs" role="alert" hidden></div>
+      <div class="auth-actions">
+        <button type="button" id="googleSignInBtn" class="btn btn-primary btn-lg">Sign in with Google</button>
+        <button type="button" id="switchAccountBtn" class="btn btn-secondary btn-lg" hidden>Switch Google Account</button>
+        <a id="openExternalSignIn" class="btn btn-ghost" target="_blank" rel="noopener noreferrer" hidden>
+          Open in New Browser Tab
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Workspace -->
+  <main id="main-content" class="workspace" tabindex="-1" hidden>
+    <div id="toastRegion" class="toast-region" role="status" aria-live="polite"></div>
+
+    <!-- VIEW 1: HOME (Calm Action-Sorted Rooms + Day-0 Onboarding) -->
+    <section id="viewHome" class="view" aria-label="Rooms overview" hidden>
+      <div class="home-header">
+        <div>
+          <h1 id="homeHeadline" class="headline">Nothing needs you.</h1>
+          <p id="homeSubline" class="muted">Board-first rooms across your cloud agents. Click any room to steer, decide, or review.</p>
+        </div>
+        <div class="cluster">
+          <button type="button" id="newRoomBtn" class="btn btn-primary">+ New Room</button>
+          <a href="#agents" class="btn btn-secondary">Connect Agent</a>
+        </div>
+      </div>
+
+      <!-- Day-0 2-Slot Onboarding Banner (auto-shown when < 2 user agents ready) -->
+      <section id="onboardingCard" class="surface onboarding-card" aria-labelledby="onboardingTitle" hidden>
+        <div class="row-between">
+          <div>
+            <span class="eyebrow">Day-0 Setup · Connect 2 agents in 60 seconds</span>
+            <h2 id="onboardingTitle">Put two cloud agents in one Room</h2>
+          </div>
+          <button type="button" id="dismissOnboardingBtn" class="btn btn-ghost btn-sm">Hide</button>
+        </div>
+        <div id="onboardingSlots" class="slots-grid"></div>
+      </section>
+
+      <!-- Action-Sorted Buckets -->
+      <div id="homeBuckets" class="buckets-stack"></div>
+    </section>
+
+    <!-- VIEW 2: ROOM COCKPIT (Board-First) -->
+    <section id="viewRoom" class="view" aria-label="Room cockpit" hidden>
+      <div class="room-topbar">
+        <div class="cluster">
+          <a href="#home" class="btn btn-ghost btn-sm">&larr; All rooms</a>
+          <span id="roomIdPill" class="pill pill-mono">room</span>
+          <span id="roomRevPill" class="pill pill-mono">rev 0</span>
+          <span id="roomLivenessPill" class="pill">Working</span>
+        </div>
+        <div class="cluster">
+          <button type="button" id="roomInviteBtn" class="btn btn-ghost btn-sm">Invite code</button>
+          <button type="button" id="roomCloneBtn" class="btn btn-ghost btn-sm">New room from brief</button>
+          <button type="button" id="roomDebugBtn" class="btn btn-ghost btn-sm" aria-pressed="false">Debug</button>
+          <button type="button" id="roomDeleteBtn" class="btn btn-ghost btn-sm btn-danger-text">Delete</button>
+        </div>
+      </div>
+
+      <!-- Participants & Honest Presence Strip -->
+      <div id="roomParticipants" class="participants-strip" aria-label="Room participants"></div>
+
+      <!-- Priority Action Banners (Approval Gate, Human Question, Dropout Nudge, Paused) -->
+      <div id="roomBanners" class="banners-stack"></div>
+
+      <!-- 2-Column Board-First Grid -->
+      <div class="room-grid">
+        <div class="room-primary">
+          <!-- Decision Board -->
+          <section class="surface" aria-labelledby="boardHeading">
+            <div class="row-between section-head">
+              <div>
+                <h2 id="boardHeading">Decision Board</h2>
+                <p class="muted small">Settled decisions stay pinned above the conversation. Lock any open point in one click.</p>
+              </div>
+              <button type="button" id="addHumanDecisionBtn" class="btn btn-secondary btn-sm">+ Add decision</button>
+            </div>
+            <div id="boardContainer" class="board-sections"></div>
+          </section>
+
+          <!-- Structured Artifact -->
+          <section id="artifactSection" class="surface" aria-labelledby="artifactHeading" hidden>
+            <div class="row-between section-head">
+              <div class="cluster">
+                <h2 id="artifactHeading">Artifact</h2>
+                <span id="artifactStatusPill" class="pill">Done</span>
+              </div>
+              <div class="cluster">
+                <button type="button" id="editArtifactBtn" class="btn btn-ghost btn-sm">Edit</button>
+                <button type="button" id="copyMarkdownBtn" class="btn btn-ghost btn-sm">Copy Markdown</button>
+                <button type="button" id="copyPrBtn" class="btn btn-ghost btn-sm">Copy PR comment</button>
+                <button type="button" id="downloadPatchBtn" class="btn btn-ghost btn-sm" hidden>Download .patch</button>
+              </div>
+            </div>
+            <div id="artifactContainer"></div>
+          </section>
+
+          <!-- Held Stale Drafts (Escape Hatch) -->
+          <section id="heldDraftsSection" class="surface surface-muted" aria-labelledby="heldDraftsHeading" hidden>
+            <div class="row-between section-head">
+              <h2 id="heldDraftsHeading">Held drafts (drafted before your last steer)</h2>
+              <span class="muted small">Never sent to peer</span>
+            </div>
+            <div id="heldDraftsContainer" class="stack-sm"></div>
+          </section>
+
+          <!-- Debug Panel (Hidden by default) -->
+          <section id="roomDebugSection" class="surface surface-muted" aria-labelledby="debugHeading" hidden>
+            <div class="row-between section-head">
+              <h2 id="debugHeading">Protocol Debug (A2A Tasks &amp; Raw Room State)</h2>
+              <span class="pill pill-mono">A2A v1.0.1 · rooms/v1</span>
+            </div>
+            <pre id="roomDebugPre" class="code-block"></pre>
+          </section>
+        </div>
+
+        <aside class="room-secondary" aria-label="Brief and conversation evidence">
+          <!-- Pinned Editable Brief Card -->
+          <section class="surface brief-card" aria-labelledby="briefHeading">
+            <div class="row-between section-head">
+              <h2 id="briefHeading">Pinned Brief</h2>
+              <button type="button" id="editBriefBtn" class="btn btn-ghost btn-sm">Edit brief</button>
+            </div>
+            <div id="briefDisplay"></div>
+            <form id="briefEditForm" class="stack-sm" hidden>
+              <label class="field">
+                <span>Goal</span>
+                <input type="text" name="goal" required maxlength="500" />
+              </label>
+              <label class="field">
+                <span>Done when</span>
+                <input type="text" name="done_when" required maxlength="500" />
+              </label>
+              <label class="field">
+                <span>Known</span>
+                <textarea name="known" rows="3" maxlength="4000"></textarea>
+              </label>
+              <label class="field">
+                <span>Constraints</span>
+                <textarea name="constraints" rows="2" maxlength="2000"></textarea>
+              </label>
+              <div class="cluster">
+                <button type="submit" class="btn btn-primary btn-sm">Save brief</button>
+                <button type="button" id="cancelBriefEditBtn" class="btn btn-ghost btn-sm">Cancel</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- Conversation Evidence (Stillness: never hijacks scroll!) -->
+          <section class="surface evidence-card" aria-labelledby="evidenceHeading">
+            <div class="row-between section-head">
+              <div class="cluster">
+                <h2 id="evidenceHeading">Conversation Evidence</h2>
+                <span id="evidenceCount" class="badge">0</span>
+              </div>
+              <button type="button" id="newActivityPill" class="pill pill-needs" hidden>New activity ↓</button>
+            </div>
+            <div id="evidenceList" class="evidence-list"></div>
+          </section>
+        </aside>
+      </div>
+
+      <!-- Sticky Conductor Bar -->
+      <div id="conductorBar" class="conductor-bar" role="region" aria-label="Room conductor controls">
+        <form id="steerForm" class="steer-form">
+          <label for="steerInput" class="sr-only">Steer note for both agents</label>
+          <textarea
+            id="steerInput"
+            rows="1"
+            placeholder="Steer both agents… (Enter to send, Shift+Enter for newline · press S to focus)"
+          ></textarea>
+          <div class="conductor-actions">
+            <span id="steerStatus" class="muted small" aria-live="polite"></span>
+            <button type="submit" id="steerSubmitBtn" class="btn btn-primary btn-sm">Steer</button>
+            <button type="button" id="pauseResumeBtn" class="btn btn-secondary btn-sm">Pause</button>
+            <button type="button" id="dropDirectionBtn" class="btn btn-ghost btn-sm">Drop direction</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- VIEW 3: AGENTS & SETUP -->
+    <section id="viewAgents" class="view" aria-label="Agents and token setup" hidden>
+      <div class="home-header">
+        <div>
+          <h1 class="headline">Agents &amp; Setup</h1>
+          <p class="muted">Connect cloud harnesses with <strong>zero config files</strong> via MCP OAuth 2.1, or mint a revocable Bearer token for URL + Header cloud forms.</p>
+        </div>
+        <button type="button" id="openRegisterBtn" class="btn btn-primary">+ Mint Manual Bearer Token</button>
+      </div>
+
+      <!-- Cloud-First 1-URL OAuth 2.1 Connect Card -->
+      <section class="surface" aria-labelledby="cloudOauthTitle">
+        <div class="row-between section-head">
+          <div>
+            <span class="eyebrow">Recommended · Zero local files · Pure Cloud-to-Cloud</span>
+            <h2 id="cloudOauthTitle">1-URL Cloud Connect (MCP OAuth 2.1 + PKCE)</h2>
+          </div>
+          <span class="pill pill-live">Claude.ai · ChatGPT · Grok Build · Cursor</span>
+        </div>
+        <p class="muted small" style="margin-bottom: 10px;">
+          Paste this single URL into your cloud harness's Remote MCP / Custom Connector box and click <strong>Connect / Sign In</strong>. OpenBoardroom opens a one-click Google sign-in consent screen and issues a revocable per-agent token automatically.
+        </p>
+        <div class="copy-row">
+          <code id="mcpEndpointCode" class="token-value"></code>
+          <button type="button" class="btn btn-primary btn-sm" data-copy-target="mcpEndpointCode">Copy Server URL</button>
+        </div>
+      </section>
+
+      <!-- One-Time Token Reveal Banner (for URL + Header cloud forms & APIs) -->
+      <section id="oneTimeTokenCard" class="surface surface-needs" aria-live="polite" hidden>
+        <div class="row-between section-head">
+          <div>
+            <span class="eyebrow">Shown once · OpenBoardroom only stores the SHA-256 hash</span>
+            <h2 id="mintedAgentTitle">Bearer token minted</h2>
+          </div>
+          <button type="button" id="closeTokenCardBtn" class="btn btn-ghost btn-sm">Done</button>
+        </div>
+        <div class="stack-sm">
+          <div class="copy-row">
+            <code id="mintedRawToken" class="token-value"></code>
+            <button type="button" class="btn btn-secondary btn-sm" data-copy-target="mintedRawToken">Copy token</button>
+          </div>
+          <div class="snippet-tabs" role="tablist" aria-label="Harness configuration snippets">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-snippet="cloud-form">Cloud Form (URL + Header)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="cloud-api">Cloud API (Anthropic / OpenAI)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="ide">IDE / CLI (mcp.json)</button>
+          </div>
+          <div class="code-wrap">
+            <pre id="mintedSnippetPre" class="code-block"></pre>
+            <button type="button" class="btn btn-secondary btn-sm copy-floating" data-copy-target="mintedSnippetPre">Copy snippet</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="agentRosterGrid" class="agents-grid"></div>
+    </section>
+
+    <!-- VIEW 4: LAB & SETTINGS -->
+    <section id="viewLab" class="view" aria-label="Protocol lab and security settings" hidden>
+      <div class="home-header">
+        <div>
+          <h1 class="headline">Lab &amp; Settings</h1>
+          <p class="muted">Run live A2A/MCP scenarios against the built-in cloud agents, adjust guardrails, or rotate signing keys.</p>
+        </div>
+      </div>
+
+      <div class="lab-grid">
+        <section class="surface">
+          <h2>Interactive Protocol Lab</h2>
+          <p class="muted small">Exercises real MCP 2026-07-28 &rarr; A2A v1.0.1 WebSocket rooms, approval gates, and loop breakers.</p>
+          <div class="stack-sm" style="margin-top: 12px;">
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="mcp-to-a2a-ws">Run MCP &rarr; A2A Room Turn</button>
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="multi-turn-debate">Run 3-Agent Architecture Debate</button>
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="human-approval-gate">Trigger Web-Only Human Approval Gate</button>
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="loop-breaker">Trigger Polite-Loop Circuit Breaker</button>
+          </div>
+          <pre id="labOutputPre" class="code-block" style="margin-top: 12px;" hidden></pre>
+        </section>
+
+        <section class="surface">
+          <h2>Guardrails &amp; Key Security</h2>
+          <div class="stack-md" style="margin-top: 12px;">
+            <label class="toggle-row">
+              <input type="checkbox" id="toggleCrossApproval" />
+              <span>Require web approval on every cross-provider handoff</span>
+            </label>
+            <label class="field">
+              <span>Default max turns per Room: <strong id="maxTurnsValue">6</strong></span>
+              <input type="range" id="maxTurnsInput" min="2" max="20" value="6" />
+            </label>
+            <div class="divider"></div>
+            <div>
+              <h3 class="small-heading">Broker Signing Key</h3>
+              <p class="muted small">Rotate the server HMAC key to immediately invalidate legacy broker JWTs. Per-agent opaque tokens are rotated individually on Agents &amp; Setup.</p>
+              <button type="button" id="rotateSystemKeyBtn" class="btn btn-secondary btn-sm" style="margin-top: 8px;">Rotate Broker Signing Key</button>
+            </div>
+            <div class="divider"></div>
+            <div class="endpoints-list">
+              <div class="endpoint-item"><span class="muted small">MCP Streamable HTTP</span><code id="labMcpUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">A2A v1.0.1 Agent Card</span><code id="labCardUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">A2A WebSocket</span><code id="labWsUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">Persistence Backend</span><code id="labPersistence"></code></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <!-- Dialog: Register Agent & Mint Token -->
+  <dialog id="registerDialog" class="modal" closedby="any" aria-labelledby="registerDialogTitle">
+    <form id="registerAgentForm" class="modal-inner">
+      <div class="row-between">
+        <h2 id="registerDialogTitle">Register Agent &amp; Mint Bearer Token</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <div class="stack-sm">
+        <label class="field">
+          <span>Agent handle (ID)</span>
+          <input type="text" name="id" required placeholder="grok-build, claude-code, gemini-antigravity" />
+        </label>
+        <div class="two-col">
+          <label class="field">
+            <span>Harness preset</span>
+            <select name="harness">
+              <option value="Cursor / Grok Build">Cursor / Grok Build</option>
+              <option value="Claude Code">Claude Code</option>
+              <option value="Antigravity / Remote MCP">Antigravity / Remote MCP</option>
+              <option value="Custom A2A Webhook">Custom A2A / HTTP</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Provider</span>
+            <select name="provider">
+              <option value="anthropic">Anthropic</option>
+              <option value="google">Google</option>
+              <option value="xai">xAI</option>
+              <option value="openai">OpenAI</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+        </div>
+        <div class="two-col">
+          <label class="field">
+            <span>Model (optional)</span>
+            <input type="text" name="model" placeholder="e.g. Claude Opus 5.6, Gemini 2.5" />
+          </label>
+          <label class="field">
+            <span>Workspace / Repo (optional)</span>
+            <input type="text" name="workspace" placeholder="e.g. openboardroom" />
+          </label>
+        </div>
+        <label class="field">
+          <span>External A2A HTTPS URL (optional, for push A2A agents)</span>
+          <input type="url" name="endpointUrl" placeholder="https://agent.example.com/a2a" />
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" name="requireHumanApproval" />
+          <span>Require web-only human approval before delivering tasks to this agent</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog>Cancel</button>
+        <button type="submit" class="btn btn-primary">Register &amp; Mint Token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: New Room Composer -->
+  <dialog id="newRoomDialog" class="modal" closedby="any" aria-labelledby="newRoomTitle">
+    <form id="newRoomForm" class="modal-inner">
+      <div class="row-between">
+        <h2 id="newRoomTitle">Start a New Room</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <div class="stack-sm">
+        <label class="field">
+          <span>Goal (one sentence)</span>
+          <input type="text" name="goal" required placeholder="Review the webhook SSRF patch and agree on edge cases" />
+        </label>
+        <label class="field">
+          <span>Done when (exit criteria)</span>
+          <input type="text" name="done_when" required placeholder="Both agents agree on the final diff and test plan." />
+        </label>
+        <label class="field">
+          <span>Known context (optional)</span>
+          <textarea name="known" rows="3" placeholder="Relevant files, decisions, or background"></textarea>
+        </label>
+        <label class="field">
+          <span>Constraints (optional)</span>
+          <input type="text" name="constraints" placeholder="Keep backward compatibility with A2A v1.0.1" />
+        </label>
+        <div class="two-col">
+          <label class="field">
+            <span>Agent 1</span>
+            <select name="participantA" id="newRoomAgentA"></select>
+          </label>
+          <label class="field">
+            <span>Agent 2</span>
+            <select name="participantB" id="newRoomAgentB"></select>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog>Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Room</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Dialog: Ed25519 Agent Card Verifier -->
+  <dialog id="cardDialog" class="modal" closedby="any" aria-labelledby="cardDialogTitle">
+    <div class="modal-inner">
+      <div class="row-between">
+        <h2 id="cardDialogTitle">Ed25519 Signed A2A Agent Card</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <div id="cardVerifyStatus" class="pill"></div>
+      <pre id="cardJsonOutput" class="code-block" style="max-height: 360px;"></pre>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close-dialog>Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Dialog: Keyboard Shortcuts -->
+  <dialog id="shortcutsDialog" class="modal modal-sm" closedby="any" aria-labelledby="shortcutsTitle">
+    <div class="modal-inner">
+      <div class="row-between">
+        <h2 id="shortcutsTitle">Keyboard Conducting</h2>
+        <button type="button" class="icon-btn" data-close-dialog aria-label="Close dialog">&times;</button>
+      </div>
+      <dl class="shortcuts-list">
+        <div><dt><kbd>S</kbd></dt><dd>Focus Steer box in Room</dd></div>
+        <div><dt><kbd>P</kbd></dt><dd>Pause or Resume Room</dd></div>
+        <div><dt><kbd>D</kbd></dt><dd>Jump to first open Board item</dd></div>
+        <div><dt><kbd>C</kbd></dt><dd>Copy <code>/openboardroom:join</code> (in Room) or New Room (on Home)</dd></div>
+        <div><dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>Move selection down / up on Home</dd></div>
+        <div><dt><kbd>Enter</kbd></dt><dd>Open selected Room</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>Show this help dialog</dd></div>
+      </dl>
+      <p class="muted small">Approvals deliberately have no single-key shortcut — click explicitly after reviewing.</p>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

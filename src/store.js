@@ -1,0 +1,1855 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { constantTimeHashEqual, hashBearerToken, isAgentBearerToken, mintAgentBearerToken } from './security.js';
+import {
+  ROOMS_EXTENSION_URI,
+  buildHomeSummary,
+  ensureRoomFields,
+  serializeRoomForUi
+} from './rooms.js';
+
+export const CURRENT_MCP_SERVER_VERSION = '2.0.0';
+
+export const TASK_STATE = {
+  UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
+  SUBMITTED: 'TASK_STATE_SUBMITTED',
+  WORKING: 'TASK_STATE_WORKING',
+  COMPLETED: 'TASK_STATE_COMPLETED',
+  FAILED: 'TASK_STATE_FAILED',
+  CANCELED: 'TASK_STATE_CANCELED',
+  INPUT_REQUIRED: 'TASK_STATE_INPUT_REQUIRED',
+  REJECTED: 'TASK_STATE_REJECTED',
+  AUTH_REQUIRED: 'TASK_STATE_AUTH_REQUIRED'
+};
+
+export const ROLE = {
+  UNSPECIFIED: 'ROLE_UNSPECIFIED',
+  USER: 'ROLE_USER',
+  AGENT: 'ROLE_AGENT'
+};
+
+export const TERMINAL_STATES = new Set([
+  TASK_STATE.COMPLETED,
+  TASK_STATE.FAILED,
+  TASK_STATE.CANCELED,
+  TASK_STATE.REJECTED
+]);
+
+export const INTERRUPTED_STATES = new Set([
+  TASK_STATE.INPUT_REQUIRED,
+  TASK_STATE.AUTH_REQUIRED
+]);
+
+export const OPEN_STATES = new Set([
+  TASK_STATE.SUBMITTED,
+  TASK_STATE.WORKING,
+  TASK_STATE.INPUT_REQUIRED,
+  TASK_STATE.AUTH_REQUIRED
+]);
+
+export const LEGACY_STATE_MAP = {
+  submitted: TASK_STATE.SUBMITTED,
+  working: TASK_STATE.WORKING,
+  completed: TASK_STATE.COMPLETED,
+  failed: TASK_STATE.FAILED,
+  canceled: TASK_STATE.CANCELED,
+  cancelled: TASK_STATE.CANCELED,
+  'input-required': TASK_STATE.INPUT_REQUIRED,
+  input_required: TASK_STATE.INPUT_REQUIRED,
+  rejected: TASK_STATE.REJECTED,
+  'auth-required': TASK_STATE.AUTH_REQUIRED,
+  auth_required: TASK_STATE.AUTH_REQUIRED
+};
+
+export function normalizeTaskState(state) {
+  if (!state) return TASK_STATE.WORKING;
+  if (Object.values(TASK_STATE).includes(state)) return state;
+  return LEGACY_STATE_MAP[String(state).toLowerCase()] || TASK_STATE.WORKING;
+}
+
+export function normalizeRole(role, fallback = ROLE.USER) {
+  if (role === ROLE.AGENT || role === 'agent') return ROLE.AGENT;
+  if (role === ROLE.USER || role === 'user') return ROLE.USER;
+  return fallback;
+}
+
+const POLITE_LOOP_PATTERNS = [
+  /thank(s| you).*(let me know|anything else|happy to help|reach out)/i,
+  /you'?re welcome.*(let me know|anything else|happy to help)/i,
+  /glad (i could|to) help.*(anything else|let me know)/i
+];
+
+/**
+ * Canonical A2A v1.0.1 (`lf.a2a.v1`) state store, Room revision sequencer,
+ * revocable hashed Bearer token store, idempotency ledger, approval receipts,
+ * guardrail engine, SEP-3415 MCP Events feed, and live observer broadcast bus.
+ */
+export class SwitchboardStore extends EventEmitter {
+  constructor({
+    trust,
+    persistence = null,
+    maxEventsPerInbox = 250,
+    defaultMaxTurns = 6,
+    maxPayloadBytes = 65536
+  } = {}) {
+    super();
+    this.trust = trust;
+    this.persistence = persistence;
+    this.agents = new Map();
+    this.mcpSessions = new Map(); // sessionId -> { agentId, ownerUid, clientName, clientVersion, toolVersion, createdAt, lastSeenAt }
+    this.activeListeners = new Map(); // agentId -> Map<listenerId, { contextId, fromAgent, taskId, startedAt }>
+    this.activeListenerResolvers = new Map(); // listenerId -> () => void (used by SIGTERM graceful drain)
+    this.contexts = new Map(); // roomId / contextId -> Room
+    this.tasks = new Map();
+    this.idempotencyIndex = new Map(); // `${callerId}::${clientRequestId}` -> { taskId, payloadHash, createdAt }
+    this.pushConfigs = new Map(); // taskId -> Map<configId, TaskPushNotificationConfig>
+    this.inboxes = new Map(); // agentId -> { scope, nextSeq, items: [...], deliveredEventIds: [...] }
+    this.traceLog = [];
+    this.maxEventsPerInbox = maxEventsPerInbox;
+    this.settings = {
+      defaultMaxTurns,
+      maxPayloadBytes,
+      requireCrossProviderApproval: false
+    };
+
+    if (this.persistence) {
+      const saved = this.persistence.load();
+      if (saved) this.importPersistentState(saved);
+    }
+  }
+
+  async hydrateFromPersistence() {
+    if (!this.persistence?.loadAsync) return null;
+    const saved = await this.persistence.loadAsync();
+    if (saved) this.importPersistentState(saved);
+    return saved;
+  }
+
+  exportPersistentState() {
+    const persistentAgents = Array.from(this.agents.values())
+      .filter((a) => !a.simulated && a.binding !== 'websocket')
+      .map(({ ws, token, ...rest }) => [rest.id, rest]);
+    return {
+      version: 3,
+      keyVersion: this.trust?.keyVersion || 2,
+      settings: this.settings,
+      agents: persistentAgents,
+      mcpSessions: Array.from(this.mcpSessions.entries()),
+      contexts: Array.from(this.contexts.entries()),
+      tasks: Array.from(this.tasks.entries()),
+      idempotencyIndex: Array.from(this.idempotencyIndex.entries()),
+      inboxes: Array.from(this.inboxes.entries())
+    };
+  }
+
+  importPersistentState(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.settings) this.settings = { ...this.settings, ...data.settings };
+    if (Array.isArray(data.agents)) {
+      for (const [id, agent] of data.agents) {
+        if (id && agent && !agent.simulated && agent.binding !== 'websocket') {
+          this.agents.set(id, { ...agent, ws: null });
+        }
+      }
+    }
+    if (Array.isArray(data.mcpSessions)) {
+      this.mcpSessions = new Map(data.mcpSessions);
+    }
+    if (Array.isArray(data.contexts)) {
+      this.contexts = new Map(
+        data.contexts.map(([id, ctx]) => [id, ensureRoomFields({ ...ctx, id })])
+      );
+    }
+    if (Array.isArray(data.tasks)) {
+      this.tasks = new Map(data.tasks);
+    }
+    if (Array.isArray(data.idempotencyIndex)) {
+      this.idempotencyIndex = new Map(data.idempotencyIndex);
+    }
+    if (Array.isArray(data.inboxes)) {
+      this.inboxes = new Map(
+        data.inboxes.map(([id, box]) => [
+          id,
+          {
+            ...box,
+            deliveredEventIds: Array.isArray(box?.deliveredEventIds) ? box.deliveredEventIds : []
+          }
+        ])
+      );
+    }
+  }
+
+  persist() {
+    if (this.persistence) {
+      this.persistence.save(this.exportPersistentState());
+    }
+  }
+
+  persistAgent(agent) {
+    if (this.persistence?.saveAgent) this.persistence.saveAgent(agent);
+    else this.persist();
+  }
+
+  persistRoom(room) {
+    if (this.persistence?.saveRoom) this.persistence.saveRoom(room);
+    else this.persist();
+  }
+
+  persistTask(task) {
+    if (this.persistence?.saveTask) this.persistence.saveTask(task);
+    else this.persist();
+  }
+
+  persistInbox(agentId) {
+    const box = this.inboxes.get(agentId);
+    if (!box) return;
+    if (this.persistence?.saveInbox) this.persistence.saveInbox(agentId, box);
+    else this.persist();
+  }
+
+  persistSession(sessionId, entry) {
+    if (this.persistence?.saveSession) this.persistence.saveSession(sessionId, entry);
+    else this.persist();
+  }
+
+  getSettings() {
+    return { ...this.settings };
+  }
+
+  updateSettings(patch = {}) {
+    if (typeof patch.defaultMaxTurns === 'number' && patch.defaultMaxTurns >= 1 && patch.defaultMaxTurns <= 50) {
+      this.settings.defaultMaxTurns = Math.floor(patch.defaultMaxTurns);
+    }
+    if (typeof patch.maxPayloadBytes === 'number' && patch.maxPayloadBytes >= 1024 && patch.maxPayloadBytes <= 1048576) {
+      this.settings.maxPayloadBytes = Math.floor(patch.maxPayloadBytes);
+    }
+    if (typeof patch.requireCrossProviderApproval === 'boolean') {
+      this.settings.requireCrossProviderApproval = patch.requireCrossProviderApproval;
+    }
+    this.persist();
+    this.emitObserver('settings.updated', this.getSettings());
+    return this.getSettings();
+  }
+
+  ensureInbox(agentId) {
+    let box = this.inboxes.get(agentId);
+    if (!box) {
+      box = {
+        scope: crypto.randomBytes(4).toString('hex'),
+        nextSeq: 1,
+        items: [],
+        deliveredEventIds: []
+      };
+      this.inboxes.set(agentId, box);
+    } else if (!Array.isArray(box.deliveredEventIds)) {
+      box.deliveredEventIds = [];
+    }
+    return box;
+  }
+
+  getInboxCursor(agentId) {
+    const box = this.ensureInbox(agentId);
+    return `seq_${box.nextSeq - 1}_${box.scope}`;
+  }
+
+  /**
+   * Idempotency lookup strictly on `(callerId, clientRequestId)`.
+   * `payloadHash` is compared AFTER lookup to distinguish safe retry vs 409 Conflict.
+   */
+  lookupIdempotency(callerId, clientRequestId, payloadHash) {
+    if (!clientRequestId) return { status: 'none' };
+    const key = `${callerId}::${clientRequestId}`;
+    const entry = this.idempotencyIndex.get(key);
+    if (!entry) return { status: 'miss', key };
+    if (entry.payloadHash !== payloadHash) {
+      return {
+        status: 'conflict',
+        key,
+        existingTaskId: entry.taskId,
+        expectedHash: entry.payloadHash,
+        actualHash: payloadHash
+      };
+    }
+    const existingTask = this.tasks.get(entry.taskId);
+    if (!existingTask) return { status: 'miss', key };
+    return { status: 'hit', key, task: existingTask };
+  }
+
+  recordIdempotency(callerId, clientRequestId, payloadHash, taskId) {
+    if (!clientRequestId) return;
+    const key = `${callerId}::${clientRequestId}`;
+    const entry = {
+      taskId,
+      payloadHash,
+      createdAt: new Date().toISOString()
+    };
+    this.idempotencyIndex.set(key, entry);
+    if (this.persistence?.saveIdempotency) {
+      this.persistence.saveIdempotency(key, entry);
+    } else {
+      this.persist();
+    }
+  }
+
+  /**
+   * Finds open tasks between the same caller and target agent in a given context
+   * (or across contexts when checking for reworded duplicate retries).
+   */
+  findOpenTasks({ fromAgent, toAgent, contextId = null } = {}) {
+    return Array.from(this.tasks.values()).filter((t) => {
+      if (!OPEN_STATES.has(t.status.state)) return false;
+      if (fromAgent && t.fromAgent !== fromAgent) return false;
+      if (toAgent && t.toAgent !== toAgent) return false;
+      if (contextId && t.contextId !== contextId) return false;
+      return true;
+    });
+  }
+
+  registerAgent(input, baseUrl = '') {
+    const id = sanitizeAgentId(input.id || input.name || `agent-${crypto.randomBytes(3).toString('hex')}`);
+    const existing = this.agents.get(id);
+    const binding = input.binding || existing?.binding || 'mcp-pull';
+    const provider = input.provider || existing?.provider || 'custom';
+    const skills = Array.isArray(input.skills) && input.skills.length > 0
+      ? input.skills
+      : existing?.card?.skills || [
+          {
+            id: 'general-chat',
+            name: 'General Collaboration',
+            description: 'Receives and responds to cross-agent tasks and messages.',
+            tags: ['chat', 'collaboration']
+          }
+        ];
+
+    const origin = baseUrl.replace(/\/$/, '') || 'http://localhost:8080';
+    const wsOrigin = origin.replace(/^http/, 'ws');
+
+    const unsignedCard = {
+      name: input.name || existing?.card?.name || id,
+      description: input.description || existing?.card?.description || `Cloud agent (${provider})`,
+      supportedInterfaces: [
+        {
+          url: `${origin}/a2a`,
+          protocolBinding: 'JSONRPC',
+          tenant: id,
+          protocolVersion: '1.0'
+        },
+        {
+          url: `${origin}/${encodeURIComponent(id)}`,
+          protocolBinding: 'HTTP+JSON',
+          tenant: id,
+          protocolVersion: '1.0'
+        },
+        {
+          url: `${wsOrigin}/ws/a2a?agentId=${encodeURIComponent(id)}`,
+          protocolBinding: 'https://a2a-protocol.org/bindings/websocket',
+          tenant: id,
+          protocolVersion: '1.0'
+        }
+      ],
+      provider: {
+        organization: provider,
+        url: input.providerUrl || origin
+      },
+      version: input.version || '2.0.0',
+      capabilities: {
+        streaming: binding === 'websocket' || binding === 'a2a-http',
+        pushNotifications: true,
+        extendedAgentCard: true,
+        extensions: [
+          {
+            uri: ROOMS_EXTENSION_URI,
+            description: 'OpenBoardroom Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+            required: false
+          }
+        ]
+      },
+      securitySchemes: {
+        bearerAuth: {
+          httpAuthSecurityScheme: {
+            scheme: 'bearer',
+            bearerFormat: 'Opaque or JWT'
+          }
+        }
+      },
+      securityRequirements: [{ schemes: { bearerAuth: { list: [] } } }],
+      defaultInputModes: ['text/plain', 'application/json'],
+      defaultOutputModes: ['text/plain', 'application/json'],
+      skills
+    };
+
+    const signedCard = this.trust.signAgentCard(unsignedCard);
+    const token = existing?.token || this.trust.mintToken({
+      sub: id,
+      aud: 'openboardroom',
+      scopes: input.scopes || ['agent:send', 'agent:receive', 'a2a:task']
+    });
+
+    const policy = {
+      allowFrom: input.policy?.allowFrom || existing?.policy?.allowFrom || ['*'],
+      denyFrom: input.policy?.denyFrom || existing?.policy?.denyFrom || [],
+      requireHumanApproval: Boolean(
+        input.policy?.requireHumanApproval ?? existing?.policy?.requireHumanApproval ?? false
+      ),
+      requireApprovalSkills: input.policy?.requireApprovalSkills || existing?.policy?.requireApprovalSkills || []
+    };
+
+    const agent = {
+      id,
+      ownerUid: input.ownerUid || existing?.ownerUid || 'local-operator',
+      provider,
+      model: input.model !== undefined ? input.model : (existing?.model || null),
+      binding,
+      endpointUrl: input.endpointUrl || existing?.endpointUrl || null,
+      webhookUrl: input.webhookUrl || existing?.webhookUrl || null,
+      authHeader: input.authHeader || existing?.authHeader || null,
+      status: input.status || (binding === 'websocket' ? 'offline' : 'online'),
+      ws: existing?.ws || null,
+      card: signedCard,
+      token,
+      tokenHash: input.tokenHash !== undefined ? input.tokenHash : (existing?.tokenHash || null),
+      tokenPrefix: input.tokenPrefix !== undefined ? input.tokenPrefix : (existing?.tokenPrefix || null),
+      revoked: Boolean(input.revoked ?? existing?.revoked ?? false),
+      policy,
+      simulated: Boolean(input.simulated ?? existing?.simulated ?? false),
+      autoRegistered: Boolean(input.autoRegistered ?? existing?.autoRegistered ?? false),
+      harness: input.harness || existing?.harness || null,
+      workspace: input.workspace !== undefined ? input.workspace : (existing?.workspace || null),
+      toolVersion: input.toolVersion !== undefined ? input.toolVersion : (existing?.toolVersion || null),
+      lastToolCallAt: existing?.lastToolCallAt || null,
+      registeredAt: existing?.registeredAt || new Date().toISOString(),
+      lastSeenAt: new Date().toISOString()
+    };
+
+    this.agents.set(id, agent);
+    this.ensureInbox(id);
+    if (!agent.simulated && agent.binding !== 'websocket') {
+      this.persistAgent(agent);
+    }
+    this.emitObserver('agent.updated', this.serializeAgent(agent));
+    return agent;
+  }
+
+  /**
+   * Mints a fresh revocable opaque per-agent Bearer token (`ob_tok_...`).
+   * Only the SHA-256 hash and short prefix are stored; `rawToken` is returned ONCE.
+   */
+  mintNewAgentBearerToken(agentId, { ownerUid = null } = {}) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return null;
+    const { rawToken, tokenHash, tokenPrefix } = mintAgentBearerToken();
+    agent.tokenHash = tokenHash;
+    agent.tokenPrefix = tokenPrefix;
+    agent.revoked = false;
+    if (ownerUid) agent.ownerUid = ownerUid;
+    agent.lastSeenAt = new Date().toISOString();
+    if (!agent.simulated && agent.binding !== 'websocket') {
+      this.persistAgent(agent);
+    }
+    this.emitObserver('agent.updated', this.serializeAgent(agent));
+    return {
+      agentId: agent.id,
+      rawToken,
+      tokenPrefix,
+      ownerUid: agent.ownerUid
+    };
+  }
+
+  revokeAgentToken(agentId) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return false;
+    agent.tokenHash = null;
+    agent.tokenPrefix = null;
+    agent.revoked = true;
+    agent.lastSeenAt = new Date().toISOString();
+    if (!agent.simulated && agent.binding !== 'websocket') {
+      this.persistAgent(agent);
+    }
+    this.emitObserver('agent.updated', this.serializeAgent(agent));
+    return true;
+  }
+
+  verifyAgentBearerToken(rawToken) {
+    if (!isAgentBearerToken(rawToken)) {
+      return { valid: false, reason: 'Not an opaque agent bearer token.' };
+    }
+    const candidateHash = hashBearerToken(rawToken);
+    for (const agent of this.agents.values()) {
+      if (agent.tokenHash && !agent.revoked && constantTimeHashEqual(agent.tokenHash, candidateHash)) {
+        return {
+          valid: true,
+          agentId: agent.id,
+          ownerUid: agent.ownerUid || 'local-operator',
+          agent
+        };
+      }
+    }
+    return { valid: false, reason: 'Invalid or revoked agent bearer token.' };
+  }
+
+  /**
+   * Enforces same-owner isolation by default, while permitting explicit
+   * cross-owner room participants (via invite code) and simulated demo peers.
+   */
+  canAgentAccessPeer(callerAgentId, targetAgentId, { callerOwnerUid = null, roomId = null } = {}) {
+    if (!targetAgentId) return false;
+    if (callerAgentId === targetAgentId) return true;
+    const target = this.agents.get(targetAgentId);
+    if (!target) return false;
+    if (target.simulated) return true;
+
+    if (roomId) {
+      const room = this.contexts.get(roomId);
+      if (room && (room.participants || []).includes(callerAgentId) && (room.participants || []).includes(targetAgentId)) {
+        return true;
+      }
+    }
+    for (const room of this.contexts.values()) {
+      if ((room.participants || []).includes(callerAgentId) && (room.participants || []).includes(targetAgentId)) {
+        return true;
+      }
+    }
+
+    const caller = this.agents.get(callerAgentId);
+    const effectiveCallerOwner = callerOwnerUid || caller?.ownerUid || 'local-operator';
+    const effectiveTargetOwner = target.ownerUid || 'local-operator';
+    return effectiveCallerOwner === effectiveTargetOwner;
+  }
+
+  getAgentPresence(agentId) {
+    if (this.isAgentListening(agentId)) return 'listening';
+    const agent = this.agents.get(agentId);
+    if (!agent) return 'offline';
+    if (agent.binding === 'websocket') {
+      return agent.ws && agent.ws.readyState === 1 ? 'connected' : 'offline';
+    }
+    return agent.status === 'online' ? 'connected' : 'offline';
+  }
+
+  recordAgentToolCall(agentId, { toolVersion = null } = {}) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    const now = new Date().toISOString();
+    const wasReady = Boolean(agent.lastToolCallAt);
+    agent.lastSeenAt = now;
+    agent.lastToolCallAt = now;
+    if (toolVersion) agent.toolVersion = toolVersion;
+    if (!wasReady) {
+      if (!agent.simulated && agent.binding !== 'websocket') {
+        this.persistAgent(agent);
+      }
+      this.emitObserver('agent.updated', this.serializeAgent(agent));
+    }
+  }
+
+  recordAgentToolsList(agentId, version = CURRENT_MCP_SERVER_VERSION) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return;
+    const changed = agent.toolVersion !== version;
+    agent.toolVersion = version;
+    agent.lastSeenAt = new Date().toISOString();
+    if (changed) {
+      if (!agent.simulated && agent.binding !== 'websocket') {
+        this.persistAgent(agent);
+      }
+      this.emitObserver('agent.updated', this.serializeAgent(agent));
+    }
+  }
+
+  /**
+   * Automatically registers (or refreshes heartbeat on) any Remote MCP harness
+   * as an addressable `mcp-pull` agent without overwriting explicit registrations.
+   */
+  ensureMcpAgent({ agentId, ownerUid = null, clientInfo = null, userAgent = '', baseUrl = '', explicit = false } = {}) {
+    if (!agentId || (!explicit && agentId === 'mcp-client')) return null;
+    const id = sanitizeAgentId(agentId);
+    const existing = this.agents.get(id);
+    const meta = inferHarnessMetadata({ agentId: id, clientInfo, userAgent });
+
+    if (existing) {
+      existing.lastSeenAt = new Date().toISOString();
+      if (existing.binding === 'mcp-pull') {
+        existing.status = 'online';
+        if (!existing.harness && meta.harness) existing.harness = meta.harness;
+      }
+      if (ownerUid && existing.ownerUid === 'local-operator') {
+        existing.ownerUid = ownerUid;
+      }
+      return existing;
+    }
+
+    return this.registerAgent(
+      {
+        id,
+        ownerUid: ownerUid || 'local-operator',
+        name: meta.name,
+        provider: meta.provider,
+        description: `Connected MCP harness (${meta.harness}) reachable via OpenBoardroom Rooms & SEP-3415 pull.`,
+        binding: 'mcp-pull',
+        status: 'online',
+        autoRegistered: true,
+        harness: meta.harness
+      },
+      baseUrl
+    );
+  }
+
+  bindMcpSession(sessionId, { agentId, ownerUid = null, clientInfo = null, toolVersion = null, explicitOverride = undefined } = {}) {
+    if (!sessionId || !agentId) return null;
+    const now = new Date().toISOString();
+    const existing = this.mcpSessions.get(sessionId);
+    const entry = {
+      agentId: sanitizeAgentId(agentId),
+      ownerUid: ownerUid || existing?.ownerUid || 'local-operator',
+      clientName: clientInfo?.name || existing?.clientName || null,
+      clientVersion: clientInfo?.version || existing?.clientVersion || null,
+      toolVersion: toolVersion || existing?.toolVersion || null,
+      explicitOverride: explicitOverride !== undefined
+        ? Boolean(explicitOverride)
+        : Boolean(existing?.explicitOverride),
+      createdAt: existing?.createdAt || now,
+      lastSeenAt: now
+    };
+    this.mcpSessions.set(sessionId, entry);
+    this.persistSession(sessionId, entry);
+    return entry;
+  }
+
+  resolveMcpSession(sessionId) {
+    if (!sessionId) return null;
+    const entry = this.mcpSessions.get(sessionId);
+    if (!entry) return null;
+    entry.lastSeenAt = new Date().toISOString();
+    return entry;
+  }
+
+  deleteMcpSession(sessionId) {
+    if (!sessionId) return false;
+    const removed = this.mcpSessions.delete(sessionId);
+    if (removed) {
+      if (this.persistence?.deleteSession) this.persistence.deleteSession(sessionId);
+      else this.persist();
+    }
+    return removed;
+  }
+
+  setAgentSocket(agentId, ws) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return null;
+    agent.ws = ws;
+    agent.binding = 'websocket';
+    agent.status = ws ? 'online' : 'offline';
+    agent.lastSeenAt = new Date().toISOString();
+    this.emitObserver('agent.updated', this.serializeAgent(agent));
+    return agent;
+  }
+
+  unregisterAgent(agentId) {
+    const agent = this.agents.get(agentId);
+    if (!agent) return false;
+    if (agent.ws && agent.ws.readyState === 1) {
+      agent.ws.close(1000, 'unregistered');
+    }
+    this.agents.delete(agentId);
+    if (this.persistence?.deleteAgent) this.persistence.deleteAgent(agentId);
+    else this.persist();
+    this.emitObserver('agent.removed', { id: agentId });
+    return true;
+  }
+
+  getAgent(agentId) {
+    return this.agents.get(agentId) || null;
+  }
+
+  listAgents({ ownerUid = null } = {}) {
+    let list = Array.from(this.agents.values());
+    if (ownerUid) {
+      list = list.filter((a) => a.simulated || !a.ownerUid || a.ownerUid === ownerUid || a.ownerUid === 'local-operator');
+    }
+    return list.map((a) => this.serializeAgent(a));
+  }
+
+  setListenerActive(agentId, listenerId, meta = {}) {
+    if (!agentId || !listenerId) return;
+    let map = this.activeListeners.get(agentId);
+    const wasListening = (map?.size || 0) > 0;
+    if (!map) {
+      map = new Map();
+      this.activeListeners.set(agentId, map);
+    }
+    map.set(listenerId, {
+      contextId: meta.contextId || null,
+      fromAgent: meta.fromAgent || null,
+      taskId: meta.taskId || null,
+      startedAt: new Date().toISOString()
+    });
+    const agent = this.agents.get(agentId);
+    if (agent) {
+      agent.lastSeenAt = new Date().toISOString();
+      if (!wasListening) {
+        this.emitObserver('agent.updated', this.serializeAgent(agent));
+      }
+    }
+  }
+
+  clearListenerActive(agentId, listenerId) {
+    const map = this.activeListeners.get(agentId);
+    if (!map) return;
+    map.delete(listenerId);
+    if (map.size === 0) {
+      this.activeListeners.delete(agentId);
+      const agent = this.agents.get(agentId);
+      if (agent) {
+        this.emitObserver('agent.updated', this.serializeAgent(agent));
+      }
+    }
+  }
+
+  isAgentListening(agentId) {
+    return (this.activeListeners.get(agentId)?.size || 0) > 0;
+  }
+
+  getListenerInfo(agentId) {
+    const map = this.activeListeners.get(agentId);
+    if (!map || map.size === 0) return null;
+    const latest = Array.from(map.values())[map.size - 1];
+    return { count: map.size, ...latest };
+  }
+
+  /**
+   * Gracefully wakes every open `wait()` long-poll handler on SIGTERM so Cloud Run
+   * container restarts never leave agents hanging until HTTP timeout.
+   */
+  drainActiveListeners() {
+    const resolvers = Array.from(this.activeListenerResolvers.values());
+    this.activeListenerResolvers.clear();
+    for (const resolveDrain of resolvers) {
+      try {
+        resolveDrain();
+      } catch {
+        // ignore
+      }
+    }
+    return resolvers.length;
+  }
+
+  serializeAgent(agent) {
+    const gatedSkills = Array.isArray(agent.policy?.requireApprovalSkills)
+      ? agent.policy.requireApprovalSkills
+      : [];
+    const listener = this.getListenerInfo(agent.id);
+    const presence = this.getAgentPresence(agent.id);
+    return {
+      id: agent.id,
+      ownerUid: agent.ownerUid || 'local-operator',
+      name: agent.card.name,
+      description: agent.card.description,
+      provider: agent.provider,
+      model: agent.model || null,
+      binding: agent.binding,
+      status: agent.status,
+      presence,
+      listening: Boolean(listener),
+      listeningContextId: listener?.contextId || null,
+      ready: Boolean(agent.lastToolCallAt || agent.binding === 'websocket' || agent.binding === 'a2a-http' || agent.simulated),
+      lastToolCallAt: agent.lastToolCallAt || null,
+      endpointUrl: agent.endpointUrl,
+      simulated: agent.simulated,
+      autoRegistered: Boolean(agent.autoRegistered),
+      harness: agent.harness || null,
+      workspace: agent.workspace || null,
+      toolVersion: agent.toolVersion || null,
+      staleTools: Boolean(agent.toolVersion && agent.toolVersion !== CURRENT_MCP_SERVER_VERSION),
+      tokenPrefix: agent.tokenPrefix || null,
+      hasBearerToken: Boolean(agent.tokenHash && !agent.revoked),
+      revoked: Boolean(agent.revoked),
+      policy: agent.policy,
+      gatedSkills,
+      skills: agent.card.skills.map((s) => ({
+        ...s,
+        requiresHumanApproval: Boolean(agent.policy?.requireHumanApproval || gatedSkills.includes(s.id))
+      })),
+      card: agent.card,
+      registeredAt: agent.registeredAt,
+      lastSeenAt: agent.lastSeenAt
+    };
+  }
+
+  getOrCreateContext(contextId, { participants = [], maxTurns, ownerUid = 'local-operator', brief = null } = {}) {
+    const id = contextId || `room_${crypto.randomBytes(6).toString('hex')}`;
+    let ctx = this.contexts.get(id);
+    if (!ctx) {
+      ctx = ensureRoomFields({
+        id,
+        ownerUid,
+        participants: Array.from(new Set(participants.filter(Boolean))),
+        turnCount: 0,
+        maxTurns: typeof maxTurns === 'number' && maxTurns > 0 ? maxTurns : this.settings.defaultMaxTurns,
+        recentFingerprints: [],
+        halted: false,
+        haltedReason: null,
+        closed: false,
+        closedBy: null,
+        closedAt: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      }, { ownerUid, brief });
+      this.contexts.set(id, ctx);
+      this.persistRoom(ctx);
+    } else {
+      ensureRoomFields(ctx, { ownerUid, brief });
+      for (const p of participants) {
+        if (p && !ctx.participants.includes(p)) ctx.participants.push(p);
+      }
+      if (typeof maxTurns === 'number' && maxTurns > 0 && maxTurns < ctx.maxTurns) {
+        ctx.maxTurns = maxTurns;
+      }
+      ctx.updatedAt = new Date().toISOString();
+      this.persistRoom(ctx);
+    }
+    return ctx;
+  }
+
+  deleteRoom(roomId) {
+    const room = this.contexts.get(roomId);
+    if (!room) return false;
+    this.contexts.delete(roomId);
+    for (const [taskId, task] of this.tasks.entries()) {
+      if (task.contextId === roomId) {
+        this.tasks.delete(taskId);
+      }
+    }
+    for (const p of room.participants || []) {
+      this.publishInboxEvent(p, 'room.deleted', { contextId: roomId, roomId });
+    }
+    if (this.persistence?.deleteRoom) {
+      Promise.resolve(this.persistence.deleteRoom(roomId)).catch(() => {});
+    } else {
+      this.persist();
+    }
+    this.emitObserver('room.deleted', { id: roomId });
+    return true;
+  }
+
+  closeContext(contextId, { closedBy = 'agent', reason = 'Conversation completed' } = {}) {
+    const ctx = this.contexts.get(contextId);
+    if (!ctx) return null;
+    ensureRoomFields(ctx);
+    ctx.closed = true;
+    ctx.closedBy = closedBy;
+    ctx.closedAt = new Date().toISOString();
+    ctx.updatedAt = ctx.closedAt;
+    this.persistRoom(ctx);
+    for (const participant of ctx.participants || []) {
+      if (participant && participant !== closedBy) {
+        this.publishInboxEvent(participant, 'conversation.ended', {
+          contextId: ctx.id,
+          roomId: ctx.id,
+          closedBy,
+          reason,
+          turnCount: ctx.turnCount,
+          maxTurns: ctx.maxTurns
+        });
+      }
+    }
+    this.recordTrace({
+      kind: 'context.closed',
+      contextId: ctx.id,
+      fromAgent: closedBy,
+      toAgent: (ctx.participants || []).filter((p) => p !== closedBy).join(', ') || 'all',
+      state: TASK_STATE.COMPLETED,
+      preview: `Room closed by ${closedBy}: ${reason}`
+    });
+    this.emitObserver('room.updated', serializeRoomForUi(this, ctx));
+    return ctx;
+  }
+
+  evaluateGuardrails({ fromAgentId, toAgent, message, context, skill }) {
+    const text = extractMessageText(message);
+    const payloadSize = Buffer.byteLength(JSON.stringify(message || {}), 'utf8');
+    if (payloadSize > this.settings.maxPayloadBytes) {
+      return {
+        decision: 'deny',
+        code: -32602,
+        reason: `Payload size (${payloadSize}B) exceeds broker limit (${this.settings.maxPayloadBytes}B).`
+      };
+    }
+
+    const policy = toAgent.policy || {};
+    if (Array.isArray(policy.denyFrom) && policy.denyFrom.includes(fromAgentId)) {
+      return {
+        decision: 'deny',
+        code: -32003,
+        reason: `Policy denied: '${fromAgentId}' is blocked from messaging '${toAgent.id}'.`
+      };
+    }
+    if (
+      Array.isArray(policy.allowFrom) &&
+      !policy.allowFrom.includes('*') &&
+      !policy.allowFrom.includes(fromAgentId)
+    ) {
+      return {
+        decision: 'deny',
+        code: -32003,
+        reason: `Policy denied: '${fromAgentId}' is not in '${toAgent.id}' allowlist [${policy.allowFrom.join(', ')}].`
+      };
+    }
+
+    if (context.halted) {
+      return {
+        decision: 'halt',
+        code: -32010,
+        reason: `Circuit breaker open on context ${context.id}: ${context.haltedReason}`
+      };
+    }
+    if (context.turnCount >= context.maxTurns) {
+      context.halted = true;
+      context.haltedReason = `Max turn budget reached (${context.maxTurns}/${context.maxTurns})`;
+      this.persist();
+      this.emitObserver('guardrail.tripped', {
+        type: 'max_turns',
+        contextId: context.id,
+        fromAgent: fromAgentId,
+        toAgent: toAgent.id,
+        reason: context.haltedReason
+      });
+      return {
+        decision: 'halt',
+        code: -32010,
+        reason: context.haltedReason
+      };
+    }
+
+    const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ');
+    const isPoliteClosing = POLITE_LOOP_PATTERNS.some((re) => re.test(normalized));
+    const priorPolite = context.recentFingerprints.filter((f) => f.isPoliteClosing).length;
+    const repeatedSame = context.recentFingerprints.filter((f) => f.text === normalized && normalized.length > 0).length;
+
+    if (repeatedSame >= 2 || (isPoliteClosing && priorPolite >= 1)) {
+      context.halted = true;
+      context.haltedReason = repeatedSame >= 2
+        ? 'Loop breaker tripped: identical message repeated across turns.'
+        : 'Loop breaker tripped: detected polite closing ping-pong between agents.';
+      this.persist();
+      this.emitObserver('guardrail.tripped', {
+        type: 'loop_detected',
+        contextId: context.id,
+        fromAgent: fromAgentId,
+        toAgent: toAgent.id,
+        reason: context.haltedReason
+      });
+      return {
+        decision: 'halt',
+        code: -32011,
+        reason: context.haltedReason
+      };
+    }
+
+    const fromAgent = this.getAgent(fromAgentId);
+    const isCrossProvider = Boolean(
+      fromAgent && fromAgent.provider && toAgent.provider && fromAgent.provider !== toAgent.provider
+    );
+    const needsSkillApproval = Boolean(
+      skill && Array.isArray(policy.requireApprovalSkills) && policy.requireApprovalSkills.includes(skill)
+    );
+    if (
+      policy.requireHumanApproval ||
+      needsSkillApproval ||
+      (this.settings.requireCrossProviderApproval && isCrossProvider)
+    ) {
+      const reason = needsSkillApproval
+        ? `Skill '${skill}' on '${toAgent.id}' requires human approval.`
+        : policy.requireHumanApproval
+          ? `Target agent '${toAgent.id}' requires human sign-off before execution.`
+          : `Cross-provider boundary (${fromAgent.provider} -> ${toAgent.provider}) requires human approval.`;
+      return {
+        decision: 'require_approval',
+        reason
+      };
+    }
+
+    return { decision: 'allow', normalized, isPoliteClosing };
+  }
+
+  createTask({
+    id,
+    contextId,
+    fromAgent,
+    callerAuth = 'anonymous',
+    toAgent,
+    originProtocol,
+    targetProtocol,
+    message,
+    skill = null,
+    clientRequestId = null,
+    payloadHash = null,
+    metadata = {},
+    maxTurns,
+    pushNotificationConfig = null
+  }) {
+    const taskId = id || `task_${crypto.randomBytes(6).toString('hex')}`;
+    const fromAgentObj = this.agents.get(fromAgent);
+    const toAgentObj = this.agents.get(toAgent);
+    const inferredOwner = (fromAgentObj?.ownerUid && fromAgentObj.ownerUid !== 'local-operator' ? fromAgentObj.ownerUid : null)
+      || (toAgentObj?.ownerUid && toAgentObj.ownerUid !== 'local-operator' ? toAgentObj.ownerUid : null)
+      || 'local-operator';
+
+    const ctx = this.getOrCreateContext(contextId, {
+      participants: [fromAgent, toAgent],
+      maxTurns,
+      ownerUid: inferredOwner
+    });
+    const now = new Date().toISOString();
+    const normalizedMsg = normalizeA2AMessage(message, {
+      defaultRole: ROLE.USER,
+      contextId: ctx.id,
+      taskId,
+      sender: fromAgent,
+      forcedMessageId: clientRequestId || undefined
+    });
+
+    const task = {
+      id: taskId,
+      contextId: ctx.id,
+      fromAgent,
+      callerAuth,
+      toAgent,
+      originProtocol,
+      targetProtocol,
+      skill,
+      clientRequestId,
+      payloadHash,
+      metadata: {
+        fromAgent,
+        callerAuth,
+        toAgent,
+        originProtocol,
+        targetProtocol,
+        ...(skill ? { skill } : {}),
+        ...(clientRequestId ? { clientRequestId } : {}),
+        ...metadata
+      },
+      status: {
+        state: TASK_STATE.SUBMITTED,
+        message: normalizedMsg,
+        timestamp: now
+      },
+      history: [normalizedMsg],
+      artifacts: [],
+      pendingApproval: null,
+      approvalReceipt: null,
+      cancelState: null,
+      createdAt: now,
+      updatedAt: now,
+      createdAtMs: Date.now(),
+      latencyMs: null
+    };
+
+    this.tasks.set(taskId, task);
+    this.persistTask(task);
+    if (clientRequestId && payloadHash) {
+      this.recordIdempotency(fromAgent, clientRequestId, payloadHash, taskId);
+    }
+
+    if (pushNotificationConfig?.url) {
+      this.createPushConfig(taskId, { ...pushNotificationConfig, tenant: toAgent });
+    }
+
+    this.recordTrace({
+      kind: 'task.created',
+      taskId,
+      contextId: ctx.id,
+      fromAgent,
+      toAgent,
+      originProtocol,
+      targetProtocol,
+      state: TASK_STATE.SUBMITTED,
+      preview: extractMessageText(normalizedMsg).slice(0, 240),
+      payload: normalizedMsg
+    });
+    this.emitObserver('task.updated', this.serializeTaskForUi(task));
+    this.emitObserver('room.updated', serializeRoomForUi(this, ctx));
+    return { task, context: ctx };
+  }
+
+  createPushConfig(taskId, config) {
+    if (!this.tasks.has(taskId)) return null;
+    let map = this.pushConfigs.get(taskId);
+    if (!map) {
+      map = new Map();
+      this.pushConfigs.set(taskId, map);
+    }
+    const id = config.id || `pnc_${crypto.randomBytes(5).toString('hex')}`;
+    const saved = {
+      tenant: config.tenant || this.tasks.get(taskId).toAgent,
+      id,
+      taskId,
+      url: config.url,
+      token: config.token || undefined,
+      authentication: config.authentication || undefined
+    };
+    map.set(id, saved);
+    return saved;
+  }
+
+  getPushConfig(taskId, configId) {
+    return this.pushConfigs.get(taskId)?.get(configId) || null;
+  }
+
+  listPushConfigs(taskId) {
+    const map = this.pushConfigs.get(taskId);
+    return map ? Array.from(map.values()) : [];
+  }
+
+  deletePushConfig(taskId, configId) {
+    return Boolean(this.pushConfigs.get(taskId)?.delete(configId));
+  }
+
+  recordContextTurn(context, message) {
+    const text = extractMessageText(message).trim().toLowerCase().replace(/\s+/g, ' ');
+    context.turnCount += 1;
+    context.recentFingerprints.push({
+      text,
+      isPoliteClosing: POLITE_LOOP_PATTERNS.some((re) => re.test(text)),
+      at: Date.now()
+    });
+    if (context.recentFingerprints.length > 10) {
+      context.recentFingerprints.shift();
+    }
+    context.updatedAt = new Date().toISOString();
+    this.persistRoom(context);
+  }
+
+  updateTaskStatus(
+    taskId,
+    rawState,
+    { message = null, artifact = null, pendingApproval = undefined, approvalReceipt = undefined, cancelState = undefined } = {}
+  ) {
+    const task = this.tasks.get(taskId);
+    if (!task) return null;
+
+    const state = normalizeTaskState(rawState);
+    const now = new Date().toISOString();
+    const normalizedMsg = message
+      ? normalizeA2AMessage(message, {
+          defaultRole: ROLE.AGENT,
+          contextId: task.contextId,
+          taskId: task.id,
+          sender: task.toAgent
+        })
+      : null;
+
+    if (normalizedMsg) {
+      task.history.push(normalizedMsg);
+    }
+
+    if (artifact) {
+      const normalizedArtifact = normalizeA2AArtifact(artifact);
+      task.artifacts.push(normalizedArtifact);
+      this.emit(`task:${taskId}`, {
+        artifactUpdate: {
+          taskId,
+          contextId: task.contextId,
+          artifact: normalizedArtifact,
+          append: false,
+          lastChunk: true
+        }
+      });
+    }
+
+    if (pendingApproval !== undefined) {
+      task.pendingApproval = pendingApproval;
+    }
+    if (approvalReceipt !== undefined) {
+      task.approvalReceipt = approvalReceipt;
+    }
+    if (cancelState !== undefined) {
+      task.cancelState = cancelState;
+    }
+
+    task.status = {
+      state,
+      message: normalizedMsg || task.status.message,
+      timestamp: now
+    };
+    task.updatedAt = now;
+    if (TERMINAL_STATES.has(state) && task.latencyMs === null) {
+      task.latencyMs = Date.now() - task.createdAtMs;
+    }
+
+    this.persistTask(task);
+
+    this.emit(`task:${taskId}`, {
+      statusUpdate: {
+        taskId,
+        contextId: task.contextId,
+        status: task.status
+      }
+    });
+
+    this.recordTrace({
+      kind: 'task.status',
+      taskId,
+      contextId: task.contextId,
+      fromAgent: task.fromAgent,
+      toAgent: task.toAgent,
+      originProtocol: task.originProtocol,
+      targetProtocol: task.targetProtocol,
+      state,
+      latencyMs: task.latencyMs,
+      preview: extractMessageText(normalizedMsg || artifact || task.status.message).slice(0, 240),
+      payload: { status: task.status, artifact: artifact || undefined }
+    });
+
+    this.emitObserver('task.updated', this.serializeTaskForUi(task));
+    const room = this.contexts.get(task.contextId);
+    if (room) {
+      this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    }
+    return task;
+  }
+
+  getTask(taskId) {
+    return this.tasks.get(taskId) || null;
+  }
+
+  serializeA2ATask(task, { historyLength = undefined } = {}) {
+    let history = task.history;
+    if (typeof historyLength === 'number') {
+      history = historyLength === 0 ? [] : task.history.slice(-historyLength);
+    }
+    const ctx = this.contexts.get(task.contextId);
+    return {
+      id: task.id,
+      contextId: task.contextId,
+      status: task.status,
+      artifacts: task.artifacts,
+      history,
+      metadata: {
+        ...task.metadata,
+        turnCount: ctx?.turnCount ?? 0,
+        maxTurns: ctx?.maxTurns ?? this.settings.defaultMaxTurns,
+        ...(ctx ? { roomRevision: ctx.revision || 0, paused: Boolean(ctx.paused) } : {}),
+        ...(task.latencyMs !== null ? { latencyMs: task.latencyMs } : {}),
+        ...(task.pendingApproval ? { pendingApproval: task.pendingApproval } : {}),
+        ...(task.approvalReceipt ? { approvalReceipt: task.approvalReceipt } : {}),
+        ...(task.cancelState ? { cancelState: task.cancelState } : {})
+      }
+    };
+  }
+
+  serializeTaskForUi(task) {
+    const ctx = this.contexts.get(task.contextId);
+    return {
+      ...this.serializeA2ATask(task),
+      fromAgent: task.fromAgent,
+      callerAuth: task.callerAuth,
+      toAgent: task.toAgent,
+      originProtocol: task.originProtocol,
+      targetProtocol: task.targetProtocol,
+      skill: task.skill,
+      clientRequestId: task.clientRequestId,
+      pendingApproval: task.pendingApproval,
+      approvalReceipt: task.approvalReceipt,
+      cancelState: task.cancelState,
+      latencyMs: task.latencyMs,
+      turnCount: ctx?.turnCount ?? 0,
+      maxTurns: ctx?.maxTurns ?? this.settings.defaultMaxTurns,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt
+    };
+  }
+
+  listTasks({ contextId = null, agentId = null, tenant = null, status = null, limit = 50, forUi = false } = {}) {
+    let list = Array.from(this.tasks.values());
+    if (contextId) list = list.filter((t) => t.contextId === contextId);
+    if (tenant) list = list.filter((t) => t.toAgent === tenant);
+    if (agentId) list = list.filter((t) => t.fromAgent === agentId || t.toAgent === agentId);
+    if (status) {
+      const want = normalizeTaskState(status);
+      list = list.filter((t) => t.status.state === want);
+    }
+    list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return list.slice(0, limit).map((t) => (forUi ? this.serializeTaskForUi(t) : this.serializeA2ATask(t)));
+  }
+
+  publishInboxEvent(agentId, eventType, data) {
+    const box = this.ensureInbox(agentId);
+    const seq = box.nextSeq++;
+    const item = {
+      seq,
+      cursor: `seq_${seq}_${box.scope}`,
+      id: `evt_${crypto.randomBytes(6).toString('hex')}`,
+      type: eventType,
+      timestamp: new Date().toISOString(),
+      data
+    };
+    box.items.push(item);
+    if (box.items.length > this.maxEventsPerInbox) {
+      box.items.shift();
+    }
+    this.persistInbox(agentId);
+    this.emit(`inbox:${agentId}`, item);
+    return item;
+  }
+
+  pollInboxEvents(agentId, { cursor = null, eventType = null, maxEvents = 25, includeBacklogOnNull = false } = {}) {
+    const box = this.ensureInbox(agentId);
+    const oldestSeq = box.items.length > 0 ? box.items[0].seq : box.nextSeq;
+    const latestSeq = box.nextSeq - 1;
+    let truncated = false;
+    let startAfterSeq = latestSeq;
+
+    if (cursor === null || cursor === undefined) {
+      startAfterSeq = includeBacklogOnNull ? 0 : latestSeq;
+    } else {
+      const match = /^seq_(\d+)_([a-f0-9]+)$/.exec(String(cursor));
+      if (!match || match[2] !== box.scope) {
+        truncated = true;
+        startAfterSeq = oldestSeq - 1;
+      } else {
+        const requestedSeq = Number(match[1]);
+        if (requestedSeq < oldestSeq - 1) {
+          truncated = true;
+          startAfterSeq = oldestSeq - 1;
+        } else {
+          startAfterSeq = requestedSeq;
+        }
+      }
+    }
+
+    let matching = box.items.filter((it) => it.seq > startAfterSeq);
+    if (eventType) {
+      matching = matching.filter((it) => matchesEventType(it.type, eventType));
+    }
+
+    const sliced = matching.slice(0, maxEvents);
+    const hasMore = matching.length > sliced.length;
+    const nextCursor = sliced.length > 0
+      ? sliced[sliced.length - 1].cursor
+      : `seq_${Math.max(startAfterSeq, latestSeq)}_${box.scope}`;
+
+    return {
+      events: sliced.map(({ id, type, timestamp, data, cursor: evCursor }) => ({
+        id,
+        type,
+        timestamp,
+        cursor: evCursor,
+        data
+      })),
+      cursor: nextCursor,
+      hasMore,
+      truncated,
+      nextPollMs: hasMore ? 100 : 1000
+    };
+  }
+
+  markInboxEventDelivered(agentId, eventId) {
+    if (!agentId || !eventId) return;
+    const box = this.ensureInbox(agentId);
+    if (!box.deliveredEventIds.includes(eventId)) {
+      box.deliveredEventIds.push(eventId);
+      if (box.deliveredEventIds.length > this.maxEventsPerInbox * 2) {
+        box.deliveredEventIds.shift();
+      }
+      this.persistInbox(agentId);
+    }
+  }
+
+  /**
+   * Summarizes peer activity for a waiting agent so empty wait slices give clear situational awareness.
+   */
+  getPeerStatus(agentId, { contextId = null, fromAgent = null, taskId = null } = {}) {
+    if (taskId) {
+      const t = this.tasks.get(taskId);
+      if (t) {
+        if (t.status.state === TASK_STATE.WORKING) return 'working';
+        if (t.status.state === TASK_STATE.SUBMITTED) {
+          return this.isAgentListening(t.toAgent) ? 'listening' : 'queued';
+        }
+        return t.status.state;
+      }
+    }
+    const peers = new Set();
+    if (fromAgent) peers.add(fromAgent);
+    if (contextId) {
+      const ctx = this.contexts.get(contextId);
+      if (ctx) {
+        for (const p of ctx.participants || []) {
+          if (p && p !== agentId) peers.add(p);
+        }
+      }
+    }
+    for (const task of this.tasks.values()) {
+      if (contextId && task.contextId !== contextId) continue;
+      if (task.status.state === TASK_STATE.WORKING && (peers.size === 0 || peers.has(task.toAgent) || peers.has(task.fromAgent))) {
+        return 'working';
+      }
+    }
+    for (const peerId of peers) {
+      if (this.isAgentListening(peerId)) return 'listening';
+    }
+    for (const peerId of peers) {
+      const a = this.agents.get(peerId);
+      if (a && a.status === 'online') return 'connected';
+    }
+    return peers.size > 0 ? 'offline' : 'idle';
+  }
+
+  /**
+   * Cursor-anchored atomic check-then-wait long-poll for autonomous multi-turn agent rendezvous.
+   * v2.0.0 fixes:
+   * - Never replays stale `conversation.ended` / `room.deleted` events from closed rooms when `contextId` is omitted.
+   * - Supports `timeoutMs === 0` for instant non-blocking checks.
+   * - Wakes immediately on `human.steer`, `room.paused`, `room.resumed`, `artifact.proposed`, and `SIGTERM` drain.
+   */
+  waitForInboxEvent(
+    agentId,
+    {
+      cursor = null,
+      contextId = null,
+      fromAgent = null,
+      taskId = null,
+      eventTypes = null,
+      timeoutMs = 25000,
+      signal = null
+    } = {}
+  ) {
+    const startedMs = Date.now();
+    const isInstantCheck = timeoutMs === 0;
+    const clampedTimeout = isInstantCheck
+      ? 0
+      : Math.min(Math.max(Number(timeoutMs) || 25000, 100), 55000);
+    const allowedTypes = eventTypes
+      ? new Set(eventTypes)
+      : new Set([
+          'agent.message.received',
+          'task.completed',
+          'task.failed',
+          'task.input_required',
+          'conversation.ended',
+          'human.steer',
+          'room.paused',
+          'room.resumed',
+          'artifact.proposed',
+          'room.deleted'
+        ]);
+
+    const box = this.ensureInbox(agentId);
+    const matchesItem = (item, { enforceUndelivered = false } = {}) => {
+      if (!item || !allowedTypes.has(item.type)) return false;
+      if (enforceUndelivered && box.deliveredEventIds.includes(item.id)) return false;
+
+      const itemRoomId = item.data?.contextId || item.data?.roomId || null;
+
+      // Critical fix: when listening generically (no explicit room/contextId), NEVER replay
+      // stale events (conversation.ended, artifact.proposed, human.steer, messages, etc.) from closed rooms!
+      if (!contextId && (item.type === 'conversation.ended' || item.type === 'room.deleted')) {
+        return false;
+      }
+      if (!contextId && itemRoomId) {
+        const room = this.contexts.get(itemRoomId);
+        if (room?.closed) {
+          return false;
+        }
+      }
+
+      if (contextId && itemRoomId && itemRoomId !== contextId) return false;
+      if (fromAgent) {
+        const sender = item.data?.fromAgent || item.data?.closedBy || null;
+        if (item.type === 'agent.message.received' && sender !== fromAgent) return false;
+      }
+      if (taskId && item.type !== 'conversation.ended' && item.type !== 'human.steer' && item.type !== 'room.paused' && item.data?.taskId !== taskId) {
+        return false;
+      }
+      if (enforceUndelivered && item.type === 'agent.message.received' && item.data?.taskId) {
+        const task = this.tasks.get(item.data.taskId);
+        if (task && TERMINAL_STATES.has(task.status.state)) return false;
+      }
+      return true;
+    };
+
+    // 1. Atomic check-first for explicit taskId already terminal/interrupted
+    if (taskId) {
+      const existingTask = this.tasks.get(taskId);
+      if (existingTask && (TERMINAL_STATES.has(existingTask.status.state) || INTERRUPTED_STATES.has(existingTask.status.state))) {
+        return Promise.resolve({
+          status: 'task_update',
+          task: this.serializeA2ATask(existingTask),
+          cursor: this.getInboxCursor(agentId),
+          waitedMs: 0
+        });
+      }
+    }
+
+    // 2. Check if explicit room is already closed
+    if (contextId && !taskId) {
+      const ctx = this.contexts.get(contextId);
+      if (ctx?.closed) {
+        return Promise.resolve({
+          status: 'event',
+          event: {
+            id: `evt_closed_${ctx.id}`,
+            type: 'conversation.ended',
+            timestamp: ctx.closedAt || new Date().toISOString(),
+            cursor: this.getInboxCursor(agentId),
+            data: { contextId: ctx.id, roomId: ctx.id, closedBy: ctx.closedBy, reason: 'Room is already closed.' }
+          },
+          cursor: this.getInboxCursor(agentId),
+          waitedMs: 0
+        });
+      }
+    }
+
+    // 3. Atomic check-first on inbox backlog / cursor
+    if (cursor !== null && cursor !== undefined) {
+      const polled = this.pollInboxEvents(agentId, { cursor, maxEvents: 50, includeBacklogOnNull: true });
+      const hit = polled.events.find((ev) => matchesItem(ev, { enforceUndelivered: false }));
+      if (hit) {
+        this.markInboxEventDelivered(agentId, hit.id);
+        return Promise.resolve({
+          status: 'event',
+          event: hit,
+          cursor: hit.cursor,
+          waitedMs: 0
+        });
+      }
+    } else if (!taskId) {
+      // No cursor and no taskId: deliver only undelivered live inbound messages, steers, pause, or artifact proposals
+      // (NEVER stale conversation.ended when contextId is omitted!)
+      const hit = box.items.find(
+        (ev) =>
+          (ev.type === 'agent.message.received' ||
+            ev.type === 'human.steer' ||
+            ev.type === 'room.paused' ||
+            ev.type === 'artifact.proposed' ||
+            (contextId && ev.type === 'conversation.ended')) &&
+          matchesItem(ev, { enforceUndelivered: true })
+      );
+      if (hit) {
+        this.markInboxEventDelivered(agentId, hit.id);
+        return Promise.resolve({
+          status: 'event',
+          event: { id: hit.id, type: hit.type, timestamp: hit.timestamp, cursor: hit.cursor, data: hit.data },
+          cursor: hit.cursor,
+          waitedMs: 0
+        });
+      }
+    }
+
+    // Non-blocking instant check (`waitMs: 0`)
+    if (isInstantCheck) {
+      return Promise.resolve({
+        status: 'waiting',
+        cursor: this.getInboxCursor(agentId),
+        waitedMs: 0
+      });
+    }
+
+    // 4. Register live listener presence & attach listener before returning Promise
+    const listenerId = `lsn_${crypto.randomBytes(5).toString('hex')}`;
+    this.setListenerActive(agentId, listenerId, { contextId, fromAgent, taskId });
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.off(`inbox:${agentId}`, onInboxEvent);
+        if (taskId) this.off(`task:${taskId}`, onTaskEvent);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        this.activeListenerResolvers.delete(listenerId);
+        this.clearListenerActive(agentId, listenerId);
+      };
+
+      const onInboxEvent = (item) => {
+        if (!matchesItem(item, { enforceUndelivered: false })) return;
+        cleanup();
+        this.markInboxEventDelivered(agentId, item.id);
+        resolve({
+          status: 'event',
+          event: { id: item.id, type: item.type, timestamp: item.timestamp, cursor: item.cursor, data: item.data },
+          cursor: item.cursor,
+          waitedMs: Date.now() - startedMs
+        });
+      };
+
+      const onTaskEvent = () => {
+        const current = this.tasks.get(taskId);
+        if (!current) return;
+        if (TERMINAL_STATES.has(current.status.state) || INTERRUPTED_STATES.has(current.status.state)) {
+          cleanup();
+          resolve({
+            status: 'task_update',
+            task: this.serializeA2ATask(current),
+            cursor: this.getInboxCursor(agentId),
+            waitedMs: Date.now() - startedMs
+          });
+        }
+      };
+
+      const onAbort = () => {
+        cleanup();
+        resolve({
+          status: 'aborted',
+          cursor: this.getInboxCursor(agentId),
+          waitedMs: Date.now() - startedMs
+        });
+      };
+
+      const onDrain = () => {
+        cleanup();
+        resolve({
+          status: 'server_draining',
+          cursor: this.getInboxCursor(agentId),
+          waitedMs: Date.now() - startedMs
+        });
+      };
+
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve({
+          status: 'waiting',
+          cursor: this.getInboxCursor(agentId),
+          waitedMs: Date.now() - startedMs
+        });
+      }, clampedTimeout);
+
+      this.activeListenerResolvers.set(listenerId, onDrain);
+      this.on(`inbox:${agentId}`, onInboxEvent);
+      if (taskId) this.on(`task:${taskId}`, onTaskEvent);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+    });
+  }
+
+  recordTrace(entry) {
+    const enriched = {
+      id: `tr_${crypto.randomBytes(5).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      ...entry
+    };
+    this.traceLog.unshift(enriched);
+    if (this.traceLog.length > 150) {
+      this.traceLog.pop();
+    }
+    this.emitObserver('trace.event', enriched);
+  }
+
+  emitObserver(event, data) {
+    this.emit('observer', { event, data, timestamp: new Date().toISOString() });
+  }
+
+  getSnapshot({ ownerUid = null } = {}) {
+    const rooms = Array.from(this.contexts.values())
+      .filter((r) => !ownerUid || !r.ownerUid || r.ownerUid === ownerUid || r.ownerUid === 'local-operator')
+      .map((r) => serializeRoomForUi(this, r))
+      .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+    return {
+      agents: this.listAgents({ ownerUid }),
+      tasks: this.listTasks({ limit: 50, forUi: true }),
+      contexts: Array.from(this.contexts.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+      rooms,
+      home: buildHomeSummary(this, { ownerUid }),
+      traces: this.traceLog.slice(0, 60),
+      settings: this.getSettings(),
+      currentServerVersion: CURRENT_MCP_SERVER_VERSION,
+      persistenceKind: this.persistence?.kind || 'memory'
+    };
+  }
+}
+
+export function computePayloadHash({ toAgentId, skill = null, contextId = null, message }) {
+  const text = extractMessageText(message).trim();
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ toAgentId, skill: skill || null, contextId: contextId || null, text }))
+    .digest('hex');
+}
+
+/**
+ * Token-level Jaccard similarity used to detect reworded duplicate retries
+ * when a caller omits `clientRequestId` while a previous task is still in-flight.
+ */
+export function textSimilarity(a, b) {
+  const tokenize = (s) => new Set(
+    String(s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 2)
+  );
+  const setA = tokenize(a);
+  const setB = tokenize(b);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let intersection = 0;
+  for (const w of setA) {
+    if (setB.has(w)) intersection += 1;
+  }
+  return intersection / (setA.size + setB.size - intersection);
+}
+
+export function sanitizeAgentId(raw) {
+  return String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'agent';
+}
+
+export function normalizeA2APart(part) {
+  if (typeof part === 'string') {
+    return { text: part, mediaType: 'text/plain' };
+  }
+  if (!part || typeof part !== 'object') {
+    return { text: String(part ?? ''), mediaType: 'text/plain' };
+  }
+  if (typeof part.text === 'string') {
+    return {
+      text: part.text,
+      mediaType: part.mediaType || 'text/plain',
+      ...(part.metadata ? { metadata: part.metadata } : {})
+    };
+  }
+  if (part.data !== undefined) {
+    return {
+      data: part.data,
+      mediaType: part.mediaType || 'application/json',
+      ...(part.metadata ? { metadata: part.metadata } : {})
+    };
+  }
+  if (typeof part.url === 'string') {
+    return {
+      url: part.url,
+      ...(part.filename ? { filename: part.filename } : {}),
+      ...(part.mediaType ? { mediaType: part.mediaType } : {}),
+      ...(part.metadata ? { metadata: part.metadata } : {})
+    };
+  }
+  if (typeof part.raw === 'string') {
+    return {
+      raw: part.raw,
+      ...(part.filename ? { filename: part.filename } : {}),
+      ...(part.mediaType ? { mediaType: part.mediaType } : {}),
+      ...(part.metadata ? { metadata: part.metadata } : {})
+    };
+  }
+  if (part.file?.uri || part.file?.bytes) {
+    return {
+      ...(part.file.uri ? { url: part.file.uri } : { raw: part.file.bytes }),
+      ...(part.file.name ? { filename: part.file.name } : {}),
+      ...(part.file.mimeType ? { mediaType: part.file.mimeType } : {})
+    };
+  }
+  return { text: JSON.stringify(part), mediaType: 'text/plain' };
+}
+
+export function normalizeA2AMessage(
+  input,
+  { defaultRole = ROLE.USER, contextId, taskId, sender, forcedMessageId } = {}
+) {
+  if (typeof input === 'string') {
+    return {
+      messageId: forcedMessageId || `msg_${crypto.randomBytes(6).toString('hex')}`,
+      ...(contextId ? { contextId } : {}),
+      ...(taskId ? { taskId } : {}),
+      role: defaultRole,
+      parts: [{ text: input, mediaType: 'text/plain' }],
+      ...(sender ? { metadata: { sender } } : {})
+    };
+  }
+  const rawParts = Array.isArray(input?.parts) && input.parts.length > 0
+    ? input.parts
+    : [{ text: String(input?.text || '') }];
+
+  return {
+    messageId: forcedMessageId || input?.messageId || `msg_${crypto.randomBytes(6).toString('hex')}`,
+    ...(input?.contextId || contextId ? { contextId: input?.contextId || contextId } : {}),
+    ...(input?.taskId || taskId ? { taskId: input?.taskId || taskId } : {}),
+    role: normalizeRole(input?.role, defaultRole),
+    parts: rawParts.map(normalizeA2APart),
+    metadata: { ...(sender ? { sender } : {}), ...(input?.metadata || {}) }
+  };
+}
+
+export function normalizeA2AArtifact(input) {
+  if (typeof input === 'string') {
+    return {
+      artifactId: `art_${crypto.randomBytes(6).toString('hex')}`,
+      name: 'response',
+      parts: [{ text: input, mediaType: 'text/plain' }]
+    };
+  }
+  const rawParts = Array.isArray(input?.parts) && input.parts.length > 0
+    ? input.parts
+    : [{ text: String(input?.text || '') }];
+  return {
+    artifactId: input?.artifactId || `art_${crypto.randomBytes(6).toString('hex')}`,
+    name: input?.name || 'response',
+    ...(input?.description ? { description: input.description } : {}),
+    parts: rawParts.map(normalizeA2APart),
+    ...(input?.metadata ? { metadata: input.metadata } : {})
+  };
+}
+
+export function extractMessageText(msgOrArtifact) {
+  if (!msgOrArtifact) return '';
+  if (typeof msgOrArtifact === 'string') return msgOrArtifact;
+  if (Array.isArray(msgOrArtifact.parts)) {
+    return msgOrArtifact.parts
+      .map((p) => {
+        if (typeof p === 'string') return p;
+        if (typeof p.text === 'string') return p.text;
+        if (p.data !== undefined) return JSON.stringify(p.data);
+        if (p.filename || p.url) return `[file:${p.filename || p.url}]`;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (typeof msgOrArtifact.text === 'string') return msgOrArtifact.text;
+  return '';
+}
+
+export function matchesEventType(actual, filter) {
+  if (!filter || filter === '*') return true;
+  if (filter.endsWith('*')) {
+    return actual.startsWith(filter.slice(0, -1));
+  }
+  return actual === filter;
+}
+
+export function inferHarnessMetadata({ agentId = '', clientInfo = null, userAgent = '' } = {}) {
+  const haystack = `${agentId} ${clientInfo?.name || ''} ${userAgent || ''}`.toLowerCase();
+  let provider = 'custom';
+  if (/grok|\bxai\b/.test(haystack)) provider = 'xai';
+  else if (/claude|anthropic/.test(haystack)) provider = 'anthropic';
+  else if (/gemini|google|antigravity|vertex/.test(haystack)) provider = 'google';
+  else if (/openai|chatgpt|codex/.test(haystack)) provider = 'openai';
+  else if (/copilot|visual studio|\bvscode\b/.test(haystack)) provider = 'microsoft';
+
+  const harness = clientInfo?.name
+    ? `${clientInfo.name}${clientInfo.version ? `/${clientInfo.version}` : ''}`
+    : (userAgent && userAgent !== 'node' && !userAgent.startsWith('curl/')
+        ? userAgent.split(/\s+/)[0]
+        : 'remote-mcp');
+
+  const prettify = (slug) => slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+
+  const name = agentId
+    ? prettify(agentId)
+    : (clientInfo?.name || 'Remote MCP Agent');
+
+  return { provider, name, harness };
+}

@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "Agent": {
+      "title": "Cloud Agent",
+      "description": "Registered cloud agent with hashed per-agent Bearer token, model/harness identity, and A2A v1.0.1 signed Agent Card (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 48 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "provider": { "type": "string", "maxLength": 48 },
+        "model": { "type": "string", "maxLength": 120 },
+        "harness": { "type": "string", "maxLength": 120 },
+        "workspace": { "type": "string", "maxLength": 240 },
+        "binding": { "type": "string", "enum": ["websocket", "a2a-http", "webhook-wake", "mcp-pull"] },
+        "status": { "type": "string", "enum": ["online", "offline"] },
+        "tokenHash": { "type": "string", "maxLength": 128 },
+        "tokenPrefix": { "type": "string", "maxLength": 24 },
+        "revoked": { "type": "boolean" },
+        "lastSeenAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerUid", "binding", "status"]
+    },
+    "Room": {
+      "title": "Collaborative A2A Room",
+      "description": "Shared A2A contextId room with monotonic revision counter, pinned Brief, live Board, pause state, and final Artifact (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "revision": { "type": "integer", "minimum": 0 },
+        "turnCount": { "type": "integer", "minimum": 0 },
+        "maxTurns": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "paused": { "type": "boolean" },
+        "closed": { "type": "boolean" },
+        "retentionDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "ownerUid", "revision", "turnCount", "maxTurns"]
+    },
+    "RoomEvent": {
+      "title": "Room Event",
+      "description": "Append-only monotonic revision log entry inside a room (turns, human steer/pause/decide, held drafts, artifact proposals).",
+      "type": "object",
+      "properties": {
+        "rev": { "type": "integer", "minimum": 1 },
+        "type": { "type": "string", "maxLength": 64 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "authorRole": { "type": "string", "enum": ["agent", "human_operator", "system"] },
+        "basedOnRevision": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["rev", "type", "authorId", "authorRole", "createdAt"]
+    },
+    "Task": {
+      "title": "A2A v1.0.1 Task",
+      "description": "Per-turn A2A task with idempotency hash, approval receipt, and honest cancel state (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "contextId": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "fromAgent": { "type": "string", "maxLength": 64 },
+        "toAgent": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "contextId", "fromAgent", "toAgent"]
+    },
+    "Inbox": {
+      "title": "Agent SEP-3415 Inbox",
+      "description": "Durable per-agent inbox cursor scope, events, and delivered event IDs (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "agentId": { "type": "string", "maxLength": 64 },
+        "scope": { "type": "string", "maxLength": 32 },
+        "nextSeq": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["agentId", "scope", "nextSeq"]
+    },
+    "McpSession": {
+      "title": "MCP Session Binding",
+      "description": "Persisted Mcp-Session-Id to agent/owner/tool-version mapping (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "maxLength": 64 },
+        "agentId": { "type": "string", "maxLength": 64 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "toolVersion": { "type": "string", "maxLength": 32 }
+      },
+      "required": ["sessionId", "agentId"]
+    }
+  },
+  "firestore": {
+    "/agents/{agentId}": {
+      "schema": "Agent",
+      "description": "Registered cloud agents with hashed Bearer tokens (server-only Admin SDK)."
+    },
+    "/rooms/{roomId}": {
+      "schema": "Room",
+      "description": "Collaborative A2A rooms with monotonic revision, Brief, Board, and Artifact (server-only Admin SDK)."
+    },
+    "/rooms/{roomId}/events/{eventId}": {
+      "schema": "RoomEvent",
+      "description": "Append-only room revision events (server-only Admin SDK)."
+    },
+    "/tasks/{taskId}": {
+      "schema": "Task",
+      "description": "A2A v1.0.1 per-turn tasks (server-only Admin SDK)."
+    },
+    "/idempotency/{keyHash}": {
+      "schema": "Task",
+      "description": "Strict (callerId, clientRequestId) deduplication ledger (server-only Admin SDK)."
+    },
+    "/inboxes/{agentId}": {
+      "schema": "Inbox",
+      "description": "SEP-3415 durable agent inboxes (server-only Admin SDK)."
+    },
+    "/mcpSessions/{sessionId}": {
+      "schema": "McpSession",
+      "description": "Persisted MCP sessions and negotiated tool version (server-only Admin SDK)."
+    },
+    "/system/{docId}": {
+      "schema": "Room",
+      "description": "Broker settings and key rotation state (server-only Admin SDK)."
+    }
+  }
+}

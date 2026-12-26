@@ -1,0 +1,1096 @@
+import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { TrustAuthority } from './src/crypto.js';
+import { FileStatePersistence, FirestoreStatePersistence, loadFirestoreConfig } from './src/persistence.js';
+import { OperatorAuth } from './src/auth.js';
+import {
+  CURRENT_MCP_SERVER_VERSION,
+  ROLE,
+  SwitchboardStore,
+  TASK_STATE,
+  TERMINAL_STATES
+} from './src/store.js';
+import { SwitchboardRouter } from './src/router.js';
+import {
+  A2A_VERSION,
+  attachA2AWebSocket,
+  buildHubAgentCard,
+  handleA2AJsonRpc,
+  resolveCallerIdentity,
+  sendA2AJson,
+  sendJson,
+  streamTaskAsSse
+} from './src/a2a.js';
+import { handleMcpRequest, streamMcpEventsSse } from './src/mcp.js';
+import { McpOAuthServer, renderOAuthAuthorizePage } from './src/oauth.js';
+import { LiveCloudAgentPool } from './src/sim-agents.js';
+import { assertSafeOutboundUrl } from './src/security.js';
+import {
+  appendRoomEvent,
+  buildHomeSummary,
+  ensureRoomFields,
+  humanAnswerQuestion,
+  humanDecideBoardItem,
+  humanDropDirection,
+  humanPauseRoom,
+  humanResumeRoom,
+  humanSteerRoom,
+  humanUndoDecideBoardItem,
+  humanUpdateArtifact,
+  humanUpdateBrief,
+  normalizeBrief,
+  serializeRoomForUi
+} from './src/rooms.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml'
+};
+
+export function createSwitchboardServer({
+  signingSecret = process.env.SWITCHBOARD_SECRET,
+  defaultMaxTurns = 6,
+  connectDemoAgents = false,
+  persistencePath = null,
+  persistence: customPersistence = null,
+  useFirestore = undefined,
+  authEnabled = process.env.NODE_ENV === 'test' ? false : undefined,
+  allowedEmails = undefined,
+  verifyIdTokenFn = null,
+  requireMcpAuth = undefined,
+  allowLoopbackWebhooks = process.env.NODE_ENV === 'test',
+  enforceOwnerIsolation = undefined
+} = {}) {
+  const trust = new TrustAuthority({ signingSecret });
+  const operatorAuth = new OperatorAuth({
+    enabled: authEnabled,
+    allowedEmails,
+    verifyIdTokenFn
+  });
+
+  const effectiveRequireMcpAuth = requireMcpAuth !== undefined
+    ? Boolean(requireMcpAuth)
+    : (operatorAuth.enabled && process.env.ALLOW_ANONYMOUS_MCP !== '1');
+  const effectiveOwnerIsolation = enforceOwnerIsolation !== undefined
+    ? Boolean(enforceOwnerIsolation)
+    : effectiveRequireMcpAuth;
+
+  const shouldUseFirestore = useFirestore !== undefined
+    ? Boolean(useFirestore)
+    : (!customPersistence && !persistencePath && process.env.NODE_ENV !== 'test' && Boolean(loadFirestoreConfig()));
+
+  const persistence = customPersistence
+    || (persistencePath ? new FileStatePersistence(persistencePath) : null)
+    || (shouldUseFirestore ? new FirestoreStatePersistence() : null);
+
+  const store = new SwitchboardStore({ trust, persistence, defaultMaxTurns });
+  const oauth = new McpOAuthServer({ store, persistence });
+  const router = new SwitchboardRouter({
+    store,
+    trust,
+    allowLoopbackWebhooks,
+    enforceOwnerIsolation: effectiveOwnerIsolation
+  });
+
+  const a2aWss = new WebSocketServer({ noServer: true });
+  const observerWss = new WebSocketServer({ noServer: true });
+  const observerClients = new Set();
+
+  store.on('observer', (eventPayload) => {
+    const serialized = JSON.stringify(eventPayload);
+    for (const client of observerClients) {
+      if (client.readyState === 1) {
+        client.send(serialized);
+      }
+    }
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const proto = req.headers['x-forwarded-proto'] || 'http';
+    const hostHeader = req.headers.host || 'localhost:8080';
+    const baseUrl = `${proto}://${hostHeader}`;
+    const url = new URL(req.url, baseUrl);
+    const pathname = url.pathname;
+
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'access-control-allow-headers',
+      'content-type, accept, authorization, x-agent-id, a2a-version, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id'
+    );
+    res.setHeader('access-control-expose-headers', 'mcp-protocol-version, mcp-session-id, a2a-version, x-cancel-state');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      // --- Public Control Plane Auth Config ---
+      if (req.method === 'GET' && pathname === '/api/auth-config') {
+        return sendJson(res, 200, operatorAuth.getClientAuthInfo());
+      }
+
+      // --- Discovery & Trust Metadata ---
+      if (req.method === 'GET' && (pathname === '/healthz' || pathname === '/api/health')) {
+        return sendJson(res, 200, {
+          status: 'ok',
+          version: CURRENT_MCP_SERVER_VERSION,
+          a2aVersion: A2A_VERSION,
+          mcpVersion: '2026-07-28',
+          persistence: persistence?.kind || 'memory',
+          agentsOnline: store.listAgents().filter((a) => a.status === 'online').length,
+          totalAgents: store.listAgents().length,
+          rooms: store.contexts.size,
+          tasks: store.tasks.size,
+          uiAuthEnabled: operatorAuth.enabled,
+          mcpAuthRequired: effectiveRequireMcpAuth,
+          oauthEnabled: true
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/.well-known/agent-card.json') {
+        return sendA2AJson(res, 200, buildHubAgentCard({ trust, baseUrl, agents: store.listAgents() }));
+      }
+
+      if (req.method === 'GET' && pathname === '/.well-known/jwks.json') {
+        return sendJson(res, 200, trust.getJwks());
+      }
+
+      // --- MCP OAuth 2.1 Discovery (RFC 9728 + RFC 8414) ---
+      if (req.method === 'GET' && (pathname === '/.well-known/oauth-protected-resource' || pathname === '/.well-known/oauth-protected-resource/mcp')) {
+        return sendJson(res, 200, oauth.buildProtectedResourceMetadata(baseUrl, '/mcp'));
+      }
+
+      if (req.method === 'GET' && (pathname === '/.well-known/oauth-authorization-server' || pathname === '/.well-known/openid-configuration')) {
+        return sendJson(res, 200, oauth.buildAuthorizationServerMetadata(baseUrl));
+      }
+
+      // --- MCP OAuth 2.1 Dynamic Client Registration (RFC 7591) ---
+      if (req.method === 'POST' && pathname === '/oauth/register') {
+        const body = await readJsonBody(req);
+        try {
+          const client = oauth.registerClient(body);
+          return sendJson(res, 201, client);
+        } catch (err) {
+          return sendJson(res, err.httpStatus || 400, {
+            error: err.oauthError || 'invalid_client_metadata',
+            error_description: err.message
+          });
+        }
+      }
+
+      // --- MCP OAuth 2.1 Authorization Consent Page (Cloud-to-Cloud Google Sign-In) ---
+      if (req.method === 'GET' && pathname === '/oauth/authorize') {
+        const params = Object.fromEntries(url.searchParams.entries());
+        const validated = oauth.validateAuthorizeParams(params);
+        if (!validated.ok) {
+          return sendJson(res, 400, { error: validated.error, error_description: validated.description });
+        }
+        const html = renderOAuthAuthorizePage({
+          client: validated.client,
+          request: validated.request,
+          authInfo: operatorAuth.getClientAuthInfo()
+        });
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(html);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/oauth/approve') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        try {
+          const issued = oauth.issueAuthorizationCode({
+            clientId: body.client_id,
+            redirectUri: body.redirect_uri,
+            codeChallenge: body.code_challenge,
+            codeChallengeMethod: body.code_challenge_method || 'S256',
+            state: body.state || '',
+            scope: body.scope || 'agent:send agent:receive a2a:task',
+            resource: body.resource || '',
+            agentId: body.agentId,
+            ownerUid: auth.user.uid,
+            provider: body.provider || 'custom',
+            model: body.model || null,
+            requireHumanApproval: Boolean(body.requireHumanApproval)
+          });
+          return sendJson(res, 200, { redirect_to: issued.redirectTo, agent_id: issued.agentId });
+        } catch (err) {
+          return sendJson(res, err.httpStatus || 400, {
+            error: err.oauthError || 'invalid_request',
+            error_description: err.message
+          });
+        }
+      }
+
+      // --- MCP OAuth 2.1 Token Endpoint (PKCE S256 Exchange -> Revocable ob_tok_ Bearer Token) ---
+      if (req.method === 'POST' && pathname === '/oauth/token') {
+        const body = await readFormOrJsonBody(req);
+        const basicAuth = parseBasicAuthHeader(req.headers.authorization);
+        try {
+          const tokenResp = oauth.exchangeToken({ body, basicAuth, baseUrl });
+          return sendJson(res, 200, tokenResp, { pragma: 'no-cache' });
+        } catch (err) {
+          return sendJson(res, err.httpStatus || 400, {
+            error: err.oauthError || 'invalid_grant',
+            error_description: err.message
+          });
+        }
+      }
+
+      // --- Stateless Remote MCP (2026-07-28 + 2025-11-25 Streamable HTTP + Rooms + Prompts + MCP Apps + Skills) ---
+      if (pathname === '/mcp') {
+        if (req.method === 'DELETE') {
+          const sid = req.headers['mcp-session-id'];
+          if (typeof sid === 'string' && sid.trim()) {
+            store.deleteMcpSession(sid.trim());
+          }
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method === 'GET') {
+          const agentId = url.searchParams.get('agent') || url.searchParams.get('agentId');
+          const cursor = url.searchParams.get('cursor');
+          const eventType = url.searchParams.get('event_type');
+          const wantsEventsStream = url.searchParams.has('events') || cursor !== null || eventType !== null;
+          if (!wantsEventsStream) {
+            if (process.env.NODE_ENV !== 'test') {
+              console.log(`[MCP] GET /mcp probe -> 405 (use POST Streamable HTTP) agent=${agentId || '-'} ua=${req.headers['user-agent'] || 'unknown'}`);
+            }
+            res.writeHead(405, { allow: 'POST, DELETE, OPTIONS' });
+            res.end();
+            return;
+          }
+          const caller = resolveCallerIdentity(req, trust, null, store);
+          if (caller.error) {
+            return sendJson(res, 401, { error: caller.error });
+          }
+          if (effectiveRequireMcpAuth && caller.authMethod !== 'verified-bearer') {
+            return sendJson(res, 401, { error: 'Unauthorized: Bearer token required for /mcp event stream.' });
+          }
+          if (caller.authMethod === 'verified-bearer' && agentId && agentId !== caller.agentId) {
+            return sendJson(res, 403, { error: 'Forbidden: ?agent= does not match Bearer token identity.' });
+          }
+          const sidHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
+          const session = sidHeader ? store.resolveMcpSession(sidHeader) : null;
+          const resolvedAgent = caller.authMethod === 'verified-bearer'
+            ? caller.agentId
+            : ((session?.explicitOverride ? session.agentId : null) || agentId || session?.agentId || 'mcp-client');
+          if (resolvedAgent !== 'mcp-client') {
+            store.ensureMcpAgent({ agentId: resolvedAgent, ownerUid: caller.ownerUid, userAgent: req.headers['user-agent'], baseUrl });
+          }
+          return streamMcpEventsSse({ req, res, store, agentId: resolvedAgent, cursor, eventType });
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req);
+          return await handleMcpRequest({
+            body,
+            req,
+            res,
+            store,
+            router,
+            trust,
+            baseUrl,
+            requireMcpAuth: effectiveRequireMcpAuth
+          });
+        }
+      }
+
+      // --- A2A v1.0.1 JSON-RPC 2.0 Binding ---
+      if (req.method === 'POST' && pathname === '/a2a') {
+        const body = await readJsonBody(req);
+        return await handleA2AJsonRpc({ body, req, res, store, router, trust, baseUrl });
+      }
+
+      // --- A2A v1.0.1 HTTP+JSON REST Binding ---
+      const sendMatch = /^(?:\/v1|\/([^/]+))?\/message:send$/.exec(pathname);
+      if (req.method === 'POST' && sendMatch) {
+        const body = await readJsonBody(req);
+        const caller = resolveCallerIdentity(req, trust, body.fromAgent || body.metadata?.fromAgent || 'rest-client', store);
+        if (caller.error) return sendA2AJson(res, 401, { error: caller.error });
+        const tenant = sendMatch[1] ? decodeURIComponent(sendMatch[1]) : (body.tenant || body.toAgent || body.targetAgent);
+        const cfg = body.configuration || {};
+        const returnImmediately = typeof cfg.returnImmediately === 'boolean'
+          ? cfg.returnImmediately
+          : body.blocking === false;
+        const task = await router.sendMessage({
+          fromAgent: caller.agentId,
+          callerAuth: caller.authMethod,
+          callerOwnerUid: caller.ownerUid,
+          toAgentId: tenant,
+          message: body.message,
+          contextId: body.contextId || body.message?.contextId || null,
+          skill: body.skill || body.metadata?.skill || null,
+          clientRequestId: body.clientRequestId || body.metadata?.clientRequestId || null,
+          forceNew: true,
+          originProtocol: 'a2a-http',
+          returnImmediately,
+          timeoutMs: cfg.timeoutMs || body.timeoutMs || 25000,
+          maxTurns: cfg.maxTurns || body.maxTurns,
+          historyLength: cfg.historyLength,
+          pushNotificationConfig: cfg.taskPushNotificationConfig || null,
+          metadata: body.metadata || {}
+        });
+        const { _timedOut, _deduplicated, _duplicateWarning, ...cleanTask } = task;
+        return sendA2AJson(res, 200, { task: cleanTask });
+      }
+
+      const streamMatch = /^(?:\/v1|\/([^/]+))?\/message:stream$/.exec(pathname);
+      if (req.method === 'POST' && streamMatch) {
+        const body = await readJsonBody(req);
+        const caller = resolveCallerIdentity(req, trust, body.fromAgent || body.metadata?.fromAgent || 'rest-client', store);
+        if (caller.error) return sendA2AJson(res, 401, { error: caller.error });
+        const tenant = streamMatch[1] ? decodeURIComponent(streamMatch[1]) : (body.tenant || body.toAgent || body.targetAgent);
+        const cfg = body.configuration || {};
+        const task = await router.sendMessage({
+          fromAgent: caller.agentId,
+          callerAuth: caller.authMethod,
+          callerOwnerUid: caller.ownerUid,
+          toAgentId: tenant,
+          message: body.message,
+          contextId: body.contextId || body.message?.contextId || null,
+          skill: body.skill || body.metadata?.skill || null,
+          clientRequestId: body.clientRequestId || body.metadata?.clientRequestId || null,
+          forceNew: true,
+          originProtocol: 'a2a-http',
+          returnImmediately: true,
+          maxTurns: cfg.maxTurns || body.maxTurns,
+          pushNotificationConfig: cfg.taskPushNotificationConfig || null,
+          metadata: body.metadata || {}
+        });
+        return streamTaskAsSse({ req, res, store, taskId: task.id });
+      }
+
+      const extCardMatch = /^(?:\/v1|\/([^/]+))?\/extendedAgentCard$/.exec(pathname);
+      if (req.method === 'GET' && extCardMatch) {
+        const tenant = extCardMatch[1] ? decodeURIComponent(extCardMatch[1]) : null;
+        const card = tenant
+          ? store.getAgent(tenant)?.card
+          : buildHubAgentCard({ trust, baseUrl, agents: store.listAgents() });
+        if (!card) return sendA2AJson(res, 404, { error: 'Agent not found.' });
+        return sendA2AJson(res, 200, card);
+      }
+
+      // Push Notification Config REST routes per a2a.proto (with SSRF URL check!)
+      const pncItemMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)\/pushNotificationConfigs\/([^/]+)$/.exec(pathname);
+      if (pncItemMatch) {
+        const taskId = decodeURIComponent(pncItemMatch[2]);
+        const cfgId = decodeURIComponent(pncItemMatch[3]);
+        if (req.method === 'GET') {
+          const cfg = store.getPushConfig(taskId, cfgId);
+          return cfg ? sendA2AJson(res, 200, cfg) : sendA2AJson(res, 404, { error: 'Push config not found.' });
+        }
+        if (req.method === 'DELETE') {
+          store.deletePushConfig(taskId, cfgId);
+          return sendA2AJson(res, 200, {});
+        }
+      }
+
+      const pncListMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)\/pushNotificationConfigs$/.exec(pathname);
+      if (pncListMatch) {
+        const tenant = pncListMatch[1] ? decodeURIComponent(pncListMatch[1]) : undefined;
+        const taskId = decodeURIComponent(pncListMatch[2]);
+        if (req.method === 'GET') {
+          return sendA2AJson(res, 200, { configs: store.listPushConfigs(taskId), nextPageToken: '' });
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (body.url) {
+            await assertSafeOutboundUrl(body.url, { allowLoopback: allowLoopbackWebhooks });
+          }
+          const saved = store.createPushConfig(taskId, { ...body, tenant });
+          return saved ? sendA2AJson(res, 200, saved) : sendA2AJson(res, 404, { error: 'Task not found.' });
+        }
+      }
+
+      const taskSubMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+):subscribe$/.exec(pathname);
+      if (req.method === 'GET' && taskSubMatch) {
+        const taskId = decodeURIComponent(taskSubMatch[2]);
+        const task = store.getTask(taskId);
+        if (!task) return sendA2AJson(res, 404, { error: 'Task not found.' });
+        if (TERMINAL_STATES.has(task.status.state)) {
+          return sendA2AJson(res, 400, { error: 'UnsupportedOperationError: task is already terminal.' });
+        }
+        return streamTaskAsSse({ req, res, store, taskId });
+      }
+
+      const taskCancelMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+):cancel$/.exec(pathname);
+      if (req.method === 'POST' && taskCancelMatch) {
+        const body = await readJsonBody(req);
+        const outcome = await router.cancelTask(decodeURIComponent(taskCancelMatch[2]), body.reason);
+        return sendA2AJson(res, 200, outcome.task, { 'x-cancel-state': outcome.cancelState });
+      }
+
+      // --- Web-Only Operator-Protected Human Approval Gate (NEVER callable via MCP or agent tokens!) ---
+      const approvalMatch = /^\/v1\/tasks\/([^/]+)\/approval$/.exec(pathname);
+      if (req.method === 'POST' && approvalMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        const updated = await router.resolveApproval(decodeURIComponent(approvalMatch[1]), {
+          action: body.action || 'approve',
+          steeringNote: body.steeringNote || '',
+          approver: auth.user.email,
+          approverUid: auth.user.uid,
+          authMethod: operatorAuth.enabled ? 'firebase-google-signin' : 'local-operator'
+        });
+        return sendJson(res, 200, updated);
+      }
+
+      const taskListMatch = /^(?:\/v1|\/([^/]+))?\/tasks$/.exec(pathname);
+      if (req.method === 'GET' && taskListMatch) {
+        const tenant = taskListMatch[1] ? decodeURIComponent(taskListMatch[1]) : null;
+        const tasks = store.listTasks({
+          tenant,
+          contextId: url.searchParams.get('contextId'),
+          agentId: url.searchParams.get('agentId'),
+          status: url.searchParams.get('status'),
+          limit: Number(url.searchParams.get('pageSize') || url.searchParams.get('limit') || 50)
+        });
+        return sendA2AJson(res, 200, { tasks, nextPageToken: '', pageSize: tasks.length, totalSize: tasks.length });
+      }
+
+      const taskGetMatch = /^(?:\/v1|\/([^/]+))?\/tasks\/([^/]+)$/.exec(pathname);
+      if (req.method === 'GET' && taskGetMatch) {
+        const task = store.getTask(decodeURIComponent(taskGetMatch[2]));
+        if (!task) return sendA2AJson(res, 404, { error: 'Task not found.' });
+        const historyLength = url.searchParams.has('historyLength')
+          ? Number(url.searchParams.get('historyLength'))
+          : undefined;
+        return sendA2AJson(res, 200, store.serializeA2ATask(task, { historyLength }));
+      }
+
+      // --- Agent Registry & Revocable Token Management API ---
+      if (req.method === 'GET' && pathname === '/v1/agents') {
+        return sendJson(res, 200, { agents: store.listAgents() });
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/agents/register') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        if (body.endpointUrl) {
+          await assertSafeOutboundUrl(body.endpointUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        if (body.webhookUrl) {
+          await assertSafeOutboundUrl(body.webhookUrl, { allowLoopback: allowLoopbackWebhooks });
+        }
+        const ownerUid = operatorAuth.enabled ? auth.user.uid : (body.ownerUid || auth.user.uid);
+        const agent = store.registerAgent({ ...body, ownerUid }, baseUrl);
+        const minted = store.mintNewAgentBearerToken(agent.id, { ownerUid });
+        return sendJson(res, 201, {
+          agent: store.serializeAgent(agent),
+          token: minted.rawToken,
+          bearerToken: minted.rawToken,
+          tokenPrefix: minted.tokenPrefix,
+          jwtToken: agent.token
+        });
+      }
+
+      const tokenRotateMatch = /^\/api\/agents\/([^/]+)\/token\/rotate$/.exec(pathname);
+      if (req.method === 'POST' && tokenRotateMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const agentId = decodeURIComponent(tokenRotateMatch[1]);
+        const minted = store.mintNewAgentBearerToken(agentId, { ownerUid: operatorAuth.enabled ? auth.user.uid : null });
+        if (!minted) return sendJson(res, 404, { error: 'Agent not found.' });
+        return sendJson(res, 200, {
+          agentId: minted.agentId,
+          bearerToken: minted.rawToken,
+          tokenPrefix: minted.tokenPrefix,
+          agent: store.serializeAgent(store.getAgent(agentId))
+        });
+      }
+
+      const tokenRevokeMatch = /^\/api\/agents\/([^/]+)\/token\/revoke$/.exec(pathname);
+      if (req.method === 'POST' && tokenRevokeMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const agentId = decodeURIComponent(tokenRevokeMatch[1]);
+        const ok = store.revokeAgentToken(agentId);
+        if (!ok) return sendJson(res, 404, { error: 'Agent not found.' });
+        return sendJson(res, 200, { revoked: true, agent: store.serializeAgent(store.getAgent(agentId)) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/system/rotate-key') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const rotated = trust.rotateSigningKey();
+        if (persistence?.saveSystemState) {
+          persistence.saveSystemState({ keyVersion: rotated.keyVersion, settings: store.getSettings() });
+        } else {
+          store.persist();
+        }
+        return sendJson(res, 200, { keyVersion: rotated.keyVersion, message: 'Signing key rotated; prior broker JWTs invalidated.' });
+      }
+
+      const cardMatch = /^\/v1\/agents\/([^/]+)\/card$/.exec(pathname);
+      if (req.method === 'GET' && cardMatch) {
+        const agent = store.getAgent(decodeURIComponent(cardMatch[1]));
+        if (!agent) return sendJson(res, 404, { error: 'Agent not found.' });
+        return sendJson(res, 200, {
+          card: agent.card,
+          verification: trust.verifyAgentCard(agent.card)
+        });
+      }
+
+      const agentDeleteMatch = /^\/v1\/agents\/([^/]+)$/.exec(pathname);
+      if (req.method === 'DELETE' && agentDeleteMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const removed = store.unregisterAgent(decodeURIComponent(agentDeleteMatch[1]));
+        return sendJson(res, removed ? 200 : 404, { removed });
+      }
+
+      // --- Operator-Protected Rooms Cockpit API ---
+      if (req.method === 'GET' && pathname === '/api/home') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const ownerFilter = operatorAuth.enabled ? auth.user.uid : null;
+        return sendJson(res, 200, buildHomeSummary(store, { ownerUid: ownerFilter }));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/rooms/from-brief') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        const sourceRoom = body.sourceRoomId ? store.contexts.get(body.sourceRoomId) : null;
+        const briefInput = body.brief || (sourceRoom?.brief ? { ...sourceRoom.brief } : { goal: 'New collaboration room', done_when: 'Both agents agree on the deliverable.' });
+        const participants = Array.isArray(body.participants) && body.participants.length
+          ? body.participants
+          : (sourceRoom?.participants || []);
+        const newRoom = store.getOrCreateContext(null, {
+          participants,
+          ownerUid: auth.user.uid,
+          brief: normalizeBrief(briefInput)
+        });
+        appendRoomEvent(store, newRoom, {
+          type: 'room.opened',
+          authorId: auth.user.email || auth.user.uid,
+          authorRole: 'human_operator',
+          payload: { sourceRoomId: body.sourceRoomId || null, goal: newRoom.brief.goal }
+        });
+        return sendJson(res, 201, serializeRoomForUi(store, newRoom));
+      }
+
+      const roomActionMatch = /^\/api\/rooms\/([^/]+)\/(steer|pause|resume|decide|undo-decide|drop-direction|answer-question|brief|artifact|release-draft|invite)$/.exec(pathname);
+      if (roomActionMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const roomId = decodeURIComponent(roomActionMatch[1]);
+        const action = roomActionMatch[2];
+        const body = await readJsonBody(req);
+
+        if (req.method === 'POST' && action === 'steer') {
+          const out = humanSteerRoom(store, roomId, { operator: auth.user, text: body.text });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'pause') {
+          const out = humanPauseRoom(store, roomId, { operator: auth.user, reason: body.reason });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'resume') {
+          const out = humanResumeRoom(store, roomId, { operator: auth.user, steerNote: body.steerNote });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'decide') {
+          const out = humanDecideBoardItem(store, roomId, {
+            operator: auth.user,
+            itemId: body.itemId,
+            text: body.text,
+            reason: body.reason
+          });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'undo-decide') {
+          const out = humanUndoDecideBoardItem(store, roomId, { operator: auth.user, itemId: body.itemId });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'drop-direction') {
+          const out = humanDropDirection(store, roomId, {
+            operator: auth.user,
+            fromRev: body.fromRev,
+            reason: body.reason
+          });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'answer-question') {
+          const out = humanAnswerQuestion(store, roomId, { operator: auth.user, answer: body.answer });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'PATCH' && action === 'brief') {
+          const out = humanUpdateBrief(store, roomId, {
+            operator: auth.user,
+            briefPatch: body.brief || body,
+            removeAttachmentId: body.removeAttachmentId || null
+          });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'PATCH' && action === 'artifact') {
+          const out = humanUpdateArtifact(store, roomId, { operator: auth.user, patch: body });
+          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'POST' && action === 'release-draft') {
+          const room = store.contexts.get(roomId);
+          if (!room) return sendJson(res, 404, { error: 'Room not found.' });
+          ensureRoomFields(room);
+          const draft = room.heldDrafts.find((d) => d.id === body.draftId && d.status === 'held');
+          if (!draft) return sendJson(res, 404, { error: 'Held draft not found.' });
+          draft.status = 'released';
+          draft.releasedBy = auth.user.email || auth.user.uid;
+          draft.releasedAt = new Date().toISOString();
+          appendRoomEvent(store, room, {
+            type: 'draft.released',
+            authorId: draft.authorId,
+            authorRole: 'agent',
+            payload: { draftId: draft.id, text: draft.message, releasedBy: draft.releasedBy }
+          });
+          for (const peer of room.participants || []) {
+            if (peer && peer !== draft.authorId) {
+              store.publishInboxEvent(peer, 'agent.message.received', {
+                contextId: room.id,
+                roomId: room.id,
+                fromAgent: draft.authorId,
+                expectReply: true,
+                message: { role: ROLE.USER, parts: [{ text: draft.message }] }
+              });
+            }
+          }
+          return sendJson(res, 200, { room: serializeRoomForUi(store, room), draft });
+        }
+        if (req.method === 'POST' && action === 'invite') {
+          const room = store.contexts.get(roomId);
+          if (!room) return sendJson(res, 404, { error: 'Room not found.' });
+          ensureRoomFields(room);
+          const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+          let code = '';
+          const bytes = crypto.randomBytes(4);
+          for (let i = 0; i < 4; i += 1) code += alphabet[bytes[i] % alphabet.length];
+          room.inviteCode = code;
+          room.inviteExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+          store.persistRoom(room);
+          store.emitObserver('room.updated', serializeRoomForUi(store, room));
+          return sendJson(res, 200, { inviteCode: code, expiresAt: room.inviteExpiresAt });
+        }
+      }
+
+      const roomItemMatch = /^\/api\/rooms\/([^/]+)$/.exec(pathname);
+      if (roomItemMatch) {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const roomId = decodeURIComponent(roomItemMatch[1]);
+        if (req.method === 'GET') {
+          const room = store.contexts.get(roomId);
+          return room ? sendJson(res, 200, serializeRoomForUi(store, room)) : sendJson(res, 404, { error: 'Room not found.' });
+        }
+        if (req.method === 'DELETE') {
+          const removed = store.deleteRoom(roomId);
+          return sendJson(res, removed ? 200 : 404, { removed });
+        }
+      }
+
+      // --- Operator-Protected Control Plane Snapshot, Settings & Interactive Protocol Lab ---
+      if (req.method === 'GET' && pathname === '/api/snapshot') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const ownerFilter = operatorAuth.enabled ? auth.user.uid : null;
+        return sendJson(res, 200, {
+          ...store.getSnapshot({ ownerUid: ownerFilter }),
+          operator: auth.user,
+          mcpAuthRequired: effectiveRequireMcpAuth,
+          endpoints: {
+            mcp: `${baseUrl}/mcp`,
+            a2a: `${baseUrl}/a2a`,
+            a2aCard: `${baseUrl}/.well-known/agent-card.json`,
+            a2aWs: `${baseUrl.replace(/^http/, 'ws')}/ws/a2a`
+          }
+        });
+      }
+
+      if (req.method === 'PATCH' && pathname === '/api/settings') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, store.updateSettings(body));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/scenarios/run') {
+        const auth = await operatorAuth.verifyHttpRequest(req);
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = await readJsonBody(req);
+        const result = await runInteractiveScenario({ scenario: body.scenario, baseUrl, store, trust, operator: auth.user });
+        return sendJson(res, 200, result);
+      }
+
+      // --- Static Control Plane UI ---
+      if (req.method === 'GET') {
+        return serveStaticFile(pathname, res);
+      }
+
+      sendJson(res, 404, { error: 'Not found' });
+    } catch (err) {
+      sendJson(res, err.httpStatus || 500, {
+        error: err.message,
+        code: err.code,
+        existingTaskId: err.existingTaskId,
+        task: err.task
+      });
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const hostHeader = req.headers.host || 'localhost:8080';
+    const baseUrl = `http://${hostHeader}`;
+    const url = new URL(req.url, baseUrl);
+
+    if (url.pathname === '/ws/a2a') {
+      a2aWss.handleUpgrade(req, socket, head, (ws) => {
+        attachA2AWebSocket({ ws, req, store, router, trust, baseUrl });
+      });
+      return;
+    }
+
+    if (url.pathname === '/ws/observer') {
+      operatorAuth.verifyWebSocketRequest(req, baseUrl).then((auth) => {
+        if (!auth.ok) {
+          const statusLine = auth.status === 403 ? '403 Forbidden' : '401 Unauthorized';
+          socket.write(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${auth.error}\r\n`);
+          socket.destroy();
+          return;
+        }
+        observerWss.handleUpgrade(req, socket, head, (ws) => {
+          observerClients.add(ws);
+          ws.send(JSON.stringify({
+            event: 'snapshot',
+            data: store.getSnapshot({ ownerUid: operatorAuth.enabled ? auth.user.uid : null }),
+            operator: auth.user,
+            timestamp: new Date().toISOString()
+          }));
+          ws.on('close', () => observerClients.delete(ws));
+        });
+      }).catch(() => {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      });
+      return;
+    }
+
+    socket.destroy();
+  });
+
+  let demoPool = null;
+
+  async function start({ port = Number(process.env.PORT || 8080), host } = {}) {
+    const hydrated = await store.hydrateFromPersistence();
+    if (hydrated?.oauthClients) {
+      oauth.importClients(hydrated.oauthClients);
+    }
+    const bindHost = host || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1');
+    await new Promise((resolve) => server.listen(port, bindHost, resolve));
+    const addr = server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+    if (connectDemoAgents) {
+      demoPool = new LiveCloudAgentPool({ wsBaseUrl: `ws://127.0.0.1:${actualPort}` });
+      await demoPool.connectDefaults();
+    }
+    return { port: actualPort, host: bindHost, url: `http://localhost:${actualPort}` };
+  }
+
+  async function stop() {
+    store.drainActiveListeners();
+    if (demoPool) {
+      demoPool.closeAll();
+      demoPool = null;
+    }
+    for (const ws of observerClients) {
+      ws.close();
+    }
+    a2aWss.close();
+    observerWss.close();
+    await new Promise((resolve) => server.close(resolve));
+    if (persistence?.flush) {
+      await persistence.flush();
+    }
+  }
+
+  return { server, store, router, trust, oauth, operatorAuth, persistence, start, stop };
+}
+
+async function runInteractiveScenario({ scenario, baseUrl, store, trust, operator }) {
+  const internalBase = baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1')
+    ? baseUrl
+    : `http://127.0.0.1:${process.env.PORT || 8080}`;
+
+  // Mint short-lived JWT for simulated protocol lab caller so it works even with requireMcpAuth=true
+  const labToken = (sub) => trust.mintToken({ sub, aud: 'openboardroom', scopes: ['agent:send', 'agent:receive', 'a2a:task'], ttlSeconds: 300 });
+
+  if (scenario === 'mcp-to-a2a-ws') {
+    store.ensureMcpAgent({ agentId: 'claude-cloud-session', ownerUid: operator?.uid || 'local-operator', baseUrl });
+    const res = await fetch(`${internalBase}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${labToken('claude-cloud-session')}`,
+        'mcp-protocol-version': '2026-07-28'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'lab-mcp-1',
+        method: 'tools/call',
+        params: {
+          name: 'send',
+          arguments: {
+            to: 'gemini-architect',
+            skill: 'architecture-review',
+            brief: {
+              goal: 'Audit our Room-first MCP-to-A2A switchboard design and token isolation',
+              done_when: 'Both agents align on auth isolation and protocol boundaries.'
+            },
+            boardOps: [{ op: 'propose', text: 'Require revocable hashed Bearer tokens on /mcp' }],
+            message: 'Audit our stateless MCP-to-A2A cloud switchboard design and verify token audience isolation.',
+            waitMs: 15000
+          }
+        }
+      })
+    });
+    return { scenario, protocol: 'MCP 2026-07-28 -> A2A v1.0.1 WebSocket', response: await res.json() };
+  }
+
+  if (scenario === 'multi-turn-debate') {
+    const ctxId = `room_debate_${Date.now().toString(36)}`;
+    store.getOrCreateContext(ctxId, {
+      participants: ['claude-reviewer', 'gemini-architect', 'openai-verifier'],
+      ownerUid: operator?.uid || 'local-operator',
+      brief: {
+        goal: 'Compare Ed25519 AgentCards vs opaque Bearer tokens for cross-cloud agent auth',
+        done_when: 'All 3 demo agents weigh in and converge on a concrete recommendation.'
+      }
+    });
+    const turns = [
+      { from: 'claude-reviewer', to: 'gemini-architect', skill: 'architecture-review', text: 'Turn 1: Should cross-cloud agent auth rely on Ed25519 AgentCards or opaque revocable Bearer tokens?' },
+      { from: 'gemini-architect', to: 'claude-reviewer', skill: 'spec-critique', text: 'Turn 2: Combine both — Ed25519 AgentCards for discovery plus revocable SHA-256 hashed Bearer tokens per agent.' },
+      { from: 'claude-reviewer', to: 'openai-verifier', skill: 'test-matrix', text: 'Turn 3: Verify our consensus contract across Rooms CAS, MCP Prompts, and A2A WebSockets.' }
+    ];
+    const results = [];
+    for (const t of turns) {
+      const r = await fetch(`${internalBase}/a2a`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/a2a+json',
+          'a2a-version': '1.0',
+          authorization: `Bearer ${labToken(t.from)}`
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `debate_${results.length + 1}`,
+          method: 'SendMessage',
+          params: {
+            tenant: t.to,
+            message: {
+              messageId: `msg_${Date.now()}_${results.length}`,
+              contextId: ctxId,
+              role: ROLE.USER,
+              parts: [{ text: t.text }]
+            },
+            metadata: { skill: t.skill }
+          }
+        })
+      });
+      results.push(await r.json());
+    }
+    return { scenario, roomId: ctxId, contextId: ctxId, turns: results.length, results };
+  }
+
+  if (scenario === 'human-approval-gate') {
+    const res = await fetch(`${internalBase}/mcp`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${labToken('gemini-architect')}`,
+        'mcp-protocol-version': '2026-07-28'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 'lab-gate-1',
+        method: 'tools/call',
+        params: {
+          name: 'send',
+          arguments: {
+            to: 'claude-reviewer',
+            skill: 'deploy-signoff',
+            brief: {
+              goal: 'Production rollout sign-off for v2.4.0 payment router migration',
+              done_when: 'Human operator approves on the web cockpit and reviewer signs off.'
+            },
+            message: 'Requesting production rollout sign-off for v2.4.0 payment router migration.',
+            waitMs: 5000
+          }
+        }
+      })
+    });
+    return { scenario, note: 'Task paused in TASK_STATE_INPUT_REQUIRED — approve, steer, or reject on this web page.', response: await res.json() };
+  }
+
+  if (scenario === 'loop-breaker') {
+    const ctxId = `room_loop_${Date.now().toString(36)}`;
+    const outcomes = [];
+    const prompts = [
+      { from: 'claude-reviewer', to: 'gemini-architect', text: 'Thank you so much! Let me know if you need anything else.' },
+      { from: 'gemini-architect', to: 'claude-reviewer', text: "You're welcome! Let me know if you need anything else, happy to help." }
+    ];
+    for (const p of prompts) {
+      const r = await fetch(`${internalBase}/a2a`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/a2a+json',
+          'a2a-version': '1.0',
+          authorization: `Bearer ${labToken(p.from)}`
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `loop_${outcomes.length + 1}`,
+          method: 'SendMessage',
+          params: {
+            tenant: p.to,
+            message: {
+              messageId: `msg_loop_${outcomes.length}`,
+              contextId: ctxId,
+              role: ROLE.USER,
+              parts: [{ text: p.text }]
+            }
+          }
+        })
+      });
+      outcomes.push({ status: r.status, body: await r.json() });
+    }
+    return { scenario, roomId: ctxId, contextId: ctxId, outcomes, context: store.contexts.get(ctxId) };
+  }
+
+  const err = new Error(`Unknown scenario '${scenario}'.`);
+  err.httpStatus = 400;
+  throw err;
+}
+
+function readRawBody(req, maxBytes = 524288) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        const err = new Error('Request body too large');
+        err.httpStatus = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req, maxBytes = 524288) {
+  const raw = (await readRawBody(req, maxBytes)).trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const err = new Error('Invalid JSON request body');
+    err.httpStatus = 400;
+    throw err;
+  }
+}
+
+async function readFormOrJsonBody(req, maxBytes = 65536) {
+  const raw = (await readRawBody(req, maxBytes)).trim();
+  if (!raw) return {};
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/json') || raw.startsWith('{')) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const err = new Error('Invalid JSON request body');
+      err.httpStatus = 400;
+      throw err;
+    }
+  }
+  return Object.fromEntries(new URLSearchParams(raw).entries());
+}
+
+function parseBasicAuthHeader(header) {
+  if (typeof header !== 'string' || !header.startsWith('Basic ')) return null;
+  try {
+    const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    if (idx < 0) return null;
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, idx)),
+      clientSecret: decodeURIComponent(decoded.slice(idx + 1))
+    };
+  } catch {
+    return null;
+  }
+}
+
+function serveStaticFile(pathname, res) {
+  const safePath = pathname === '/' ? '/index.html' : pathname;
+  const resolved = path.normalize(path.join(PUBLIC_DIR, safePath));
+  if (!resolved.startsWith(PUBLIC_DIR)) {
+    return sendJson(res, 403, { error: 'Forbidden' });
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+  const ext = path.extname(resolved);
+  res.writeHead(200, { 'content-type': MIME_TYPES[ext] || 'application/octet-stream' });
+  fs.createReadStream(resolved).pipe(res);
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const enableDemo = process.env.DISABLE_DEMO_AGENTS !== '1';
+  const explicitFile = process.env.STATE_FILE || null;
+  const hasFirestore = Boolean(loadFirestoreConfig());
+  const app = createSwitchboardServer({
+    connectDemoAgents: enableDemo,
+    persistencePath: explicitFile || (hasFirestore ? null : '/tmp/openboardroom-state.json'),
+    useFirestore: !explicitFile && hasFirestore
+  });
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[OpenBoardroom] Received ${signal} — draining active listeners and flushing persistence...`);
+    try {
+      await app.stop();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+  app.start().then(({ port }) => {
+    console.log(
+      `OpenBoardroom v${CURRENT_MCP_SERVER_VERSION} listening at http://localhost:${port} ` +
+      `(uiAuth=${app.operatorAuth.enabled ? 'google-signin' : 'disabled'}, ` +
+      `persistence=${app.persistence?.kind || 'memory'})`
+    );
+  });
+}
