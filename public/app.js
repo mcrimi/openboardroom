@@ -24,11 +24,11 @@ const state = {
   reconnectTimer: null,
   route: { view: 'home', roomId: null },
   selectedHomeIndex: 0,
-  onboardingDismissed: false,
+  overlay: null,
   mintedSecret: null, // { agentId, rawToken, harness } — held in memory only until dismissed
   activeSnippetTab: 'cloud-form',
   debugVisible: false,
-  lastRenderedRev: null,
+  renderedRoom: null,
   steerDelivery: null // { rev, state: 'sending'|'sent'|'seen' }
 };
 
@@ -58,11 +58,6 @@ const els = {
   viewRoom: $('viewRoom'),
   viewAgents: $('viewAgents'),
   viewLab: $('viewLab'),
-  homeHeadline: $('homeHeadline'),
-  homeSubline: $('homeSubline'),
-  onboardingCard: $('onboardingCard'),
-  onboardingSlots: $('onboardingSlots'),
-  dismissOnboardingBtn: $('dismissOnboardingBtn'),
   homeBuckets: $('homeBuckets'),
   newRoomBtn: $('newRoomBtn'),
   // Room
@@ -173,6 +168,7 @@ for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
 }
 
 document.addEventListener('click', (event) => {
+  if (!event.target.closest('#roomMenu summary')) $('roomMenu').open = false;
   const closeBtn = event.target.closest('[data-close-dialog]');
   if (closeBtn) closeBtn.closest('dialog')?.close();
 
@@ -242,6 +238,11 @@ function showWorkspace(operatorEmail = null) {
 
 function showAuthGate({ error = null, allowSwitch = false, showExternalLink = false } = {}) {
   disconnectObserverSocket();
+  clearToken();
+  state.overlay = null;
+  $('panelShade').hidden = true;
+  $('roomTools').hidden = true;
+  $('pageTitle').textContent = 'OpenBoardroom';
   els.workspace.hidden = true;
   els.primaryNav.hidden = true;
   els.liveIndicator.hidden = true;
@@ -435,12 +436,20 @@ function parseHash() {
     return { view: 'room', roomId: decodeURIComponent(raw.slice(5)) };
   }
   if (raw === 'agents') return { view: 'agents', roomId: null };
-  if (raw === 'lab') return { view: 'lab', roomId: null };
+  if (raw === 'lab' || raw === 'settings') return { view: 'lab', roomId: null };
   return { view: 'home', roomId: null };
 }
 
 function syncRoute() {
+  if (els.workspace.hidden) return;
   state.route = parseHash();
+  state.renderedRoom = null;
+  state.overlay = null;
+  state.debugVisible = false;
+  $('roomMenu').open = false;
+  $('developerTools').open = location.hash === '#lab';
+  els.steerInput.value = '';
+  $('roomDetails').scrollTop = 0;
   state.steerDelivery = null;
   els.steerStatus.textContent = '';
   els.newActivityPill.hidden = true;
@@ -449,7 +458,7 @@ function syncRoute() {
 
   for (const a of document.querySelectorAll('.nav-tab')) {
     const target = a.getAttribute('data-nav');
-    const active = target === state.route.view || (state.route.view === 'room' && target === 'home');
+    const active = target === state.route.view;
     a.classList.toggle('active', active);
     a.setAttribute('aria-current', active ? 'page' : 'false');
   }
@@ -458,15 +467,81 @@ function syncRoute() {
 
 window.addEventListener('hashchange', syncRoute);
 
+function narrow() {
+  return window.matchMedia('(max-width: 1080px)').matches;
+}
+
+function renderPanels() {
+  const mobile = narrow();
+  const sidebar = mobile ? state.overlay === 'sidebar' : !localStorage.getItem('studio-hide-sidebar');
+  const details = getActiveRoom() && (mobile ? state.overlay === 'details' : !localStorage.getItem('studio-hide-details'));
+  els.primaryNav.hidden = !sidebar;
+  $('openSidebar').hidden = sidebar;
+  $('openSidebar').setAttribute('aria-expanded', String(sidebar));
+  $('roomDetails').hidden = !details;
+  $('toggleDetails').setAttribute('aria-expanded', String(Boolean(details)));
+  $('panelShade').hidden = !state.overlay;
+  document.querySelector('.topbar').inert = Boolean(state.overlay);
+  document.querySelector('.thread').inert = Boolean(state.overlay);
+  els.workspace.inert = state.overlay === 'sidebar';
+}
+
+function setPanel(panel, open) {
+  if (els.workspace.hidden) return;
+  if (narrow()) state.overlay = open ? panel : null;
+  else if (open) localStorage.removeItem(`studio-hide-${panel}`);
+  else localStorage.setItem(`studio-hide-${panel}`, '1');
+  renderPanels();
+  if (panel === 'sidebar') $(open ? 'collapseSidebar' : 'openSidebar').focus();
+  else $(open ? 'closeDetails' : 'toggleDetails').focus();
+}
+
+$('openSidebar').addEventListener('click', () => setPanel('sidebar', true));
+$('collapseSidebar').addEventListener('click', () => setPanel('sidebar', false));
+$('toggleDetails').addEventListener('click', () => setPanel('details', $('roomDetails').hidden));
+$('closeDetails').addEventListener('click', () => setPanel('details', false));
+$('panelShade').addEventListener('click', () => setPanel(state.overlay, false));
+els.primaryNav.addEventListener('click', (ev) => {
+  if (state.overlay && ev.target.closest('a')) setPanel('sidebar', false);
+});
+
+function roomTitle(room) {
+  return room.brief?.goal || 'Untitled room';
+}
+
+function renderShell() {
+  const room = getActiveRoom();
+  const titles = { home: 'All rooms', agents: 'Connect agents', lab: 'Settings', room: 'Room not found' };
+  $('pageTitle').textContent = room ? roomTitle(room) : titles[state.route.view];
+  $('pageTitle').title = $('pageTitle').textContent;
+  $('roomTools').hidden = !room;
+  const links = state.rooms.map((r) => {
+    const title = escapeHtml(roomTitle(r));
+    return `<a class="nav-tab" href="#room/${encodeURIComponent(r.id)}" title="${title}" ${room === r ? 'aria-current="page"' : ''}>
+      <svg class="icon"><use href="#room-icon"/></svg><span>${title}</span>
+      ${r.bucket === 'needs_you' ? '<i class="dot" aria-label="Needs you"></i>' : ''}</a>`;
+  }).join('');
+  const recent = $('recentRooms');
+  if (state.roomLinks !== links) {
+    state.roomLinks = links;
+    recent.innerHTML = links || '<p class="muted small">No rooms yet</p>';
+  }
+  if (!room && state.overlay === 'details') state.overlay = null;
+  renderPanels();
+}
+
 function renderNavBadges() {
   const n = state.home.needsYouCount || 0;
   els.navNeedsBadge.textContent = String(n);
   els.navNeedsBadge.hidden = n === 0;
   const realAgents = state.agents.filter((a) => !a.simulated);
-  els.navAgentsBadge.textContent = String(realAgents.filter((a) => a.ready).length || realAgents.length || state.agents.length);
+  els.navAgentsBadge.textContent = String(realAgents.length);
+  els.navAgentsBadge.hidden = !realAgents.length;
 }
 
 function renderCurrentView() {
+  if (els.workspace.hidden) return;
+  renderShell();
   els.viewHome.hidden = state.route.view !== 'home';
   els.viewRoom.hidden = state.route.view !== 'room';
   els.viewAgents.hidden = state.route.view !== 'agents';
@@ -489,17 +564,8 @@ function getFlatHomeRooms() {
 }
 
 function renderHome() {
-  els.homeHeadline.textContent = state.home.headline || 'Nothing needs you.';
-
-  // Day-0 2-Slot Onboarding when fewer than 2 non-simulated agents are ready
-  const userAgents = state.agents.filter((a) => !a.simulated);
-  const readyUserAgents = userAgents.filter((a) => a.ready);
-  const showOnboarding = !state.onboardingDismissed && readyUserAgents.length < 2;
-  els.onboardingCard.hidden = !showOnboarding;
-  if (showOnboarding) {
-    renderOnboardingSlots(userAgents);
-  }
-
+  const ready = state.agents.filter((a) => !a.simulated && a.ready).length;
+  $('launchAgents').textContent = ready ? `${ready} agent${ready === 1 ? '' : 's'} ready` : 'Connect agents';
   const buckets = [
     { key: 'needsYou', title: 'Needs you', cls: 'needs', items: state.home.needsYou || [] },
     { key: 'pausedByYou', title: 'Paused by you', cls: '', items: state.home.pausedByYou || [] },
@@ -509,16 +575,7 @@ function renderHome() {
 
   const flat = getFlatHomeRooms();
   if (flat.length === 0) {
-    els.homeBuckets.innerHTML = `
-      <div class="empty-state">
-        <h2>No active rooms yet</h2>
-        <p class="muted">Start a Room between two connected agents, or run a live demo room in Lab &amp; Settings.</p>
-        <div class="cluster">
-          <button type="button" class="btn btn-primary" id="emptyNewRoomBtn">+ New Room</button>
-          <a href="#lab" class="btn btn-secondary">Try Demo Room</a>
-        </div>
-      </div>`;
-    $('emptyNewRoomBtn')?.addEventListener('click', openNewRoomModal);
+    els.homeBuckets.innerHTML = '<p class="demo-link">Just exploring? <a href="#lab">Try a demo room</a></p>';
     return;
   }
 
@@ -539,7 +596,7 @@ function renderHome() {
       const row = document.createElement('a');
       row.href = `#room/${encodeURIComponent(room.id)}`;
       row.className = `room-row${room.bucket === 'needs_you' ? ' needs-you' : ''}${idx === state.selectedHomeIndex ? ' selected' : ''}`;
-      const goal = room.brief?.goal || room.id;
+      const goal = roomTitle(room);
       const settledCount = (room.board?.decisions || []).filter((d) => d.status === 'agreed' || d.status === 'you_decided').length;
       const openCount = (room.openBoardItems || []).length;
       const peersText = (room.participants || []).map((p) => p.simulated ? `${p.id} (Demo)` : p.id).join(' ↔ ') || 'No peers yet';
@@ -567,51 +624,17 @@ function renderHome() {
   }
 }
 
-function renderOnboardingSlots(userAgents) {
-  const mcpUrl = state.endpoints.mcp || `${location.origin}/mcp`;
-  const slots = [userAgents[0] || null, userAgents[1] || null];
-  els.onboardingSlots.innerHTML = slots.map((agent, i) => {
-    if (!agent) {
-      return `
-        <div class="slot-card">
-          <span class="eyebrow">Slot ${i + 1} · Zero config files</span>
-          <strong>Not connected</strong>
-          <p class="muted small">Paste <code>${escapeHtml(mcpUrl)}</code> into Claude.ai, ChatGPT, or Grok Build and click Connect (OAuth 2.1), or mint a manual Bearer token.</p>
-          <div class="cluster">
-            <button type="button" class="btn btn-primary btn-sm" data-copy-mcp="1">Copy Server URL</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-open-register="1">Manual Token</button>
-          </div>
-        </div>`;
-    }
-    const statusText = agent.ready
-      ? `Ready · ${presenceLabel(agent.presence)}`
-      : 'Connected (waiting for first tool call)';
-    return `
-      <div class="slot-card ${agent.ready ? 'ready' : ''}">
-        <div class="row-between">
-          <span class="eyebrow">Slot ${i + 1} · ${escapeHtml(agent.harness || agent.provider)}</span>
-          <span class="pill ${agent.presence === 'listening' ? 'pill-live' : ''}">${escapeHtml(statusText)}</span>
-        </div>
-        <strong>${escapeHtml(agent.id)}</strong>
-        <p class="muted small">${agent.staleTools ? 'Stale tool cache detected — reload your MCP client.' : (agent.tokenPrefix ? `Token ${escapeHtml(agent.tokenPrefix)}…` : 'No active Bearer token')}</p>
-        <div class="cluster">
-          <a href="#agents" class="btn btn-ghost btn-sm">Manage token</a>
-        </div>
-      </div>`;
-  }).join('');
-
-  for (const btn of els.onboardingSlots.querySelectorAll('[data-copy-mcp]')) {
-    btn.addEventListener('click', () => copyText(mcpUrl, 'Copied MCP Server URL — paste into your cloud harness and click Connect'));
-  }
-  for (const btn of els.onboardingSlots.querySelectorAll('[data-open-register]')) {
-    btn.addEventListener('click', () => els.registerDialog.showModal());
-  }
-}
-
-els.dismissOnboardingBtn.addEventListener('click', () => {
-  state.onboardingDismissed = true;
-  els.onboardingCard.hidden = true;
+$('launchForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  els.newRoomForm.elements.goal.value = $('launchGoal').value.trim().replace(/\s*\n\s*/g, ' ');
+  openNewRoomModal();
 });
+for (const starter of document.querySelectorAll('[data-goal]')) {
+  starter.addEventListener('click', () => {
+    $('launchGoal').value = starter.dataset.goal;
+    $('launchGoal').focus();
+  });
+}
 
 /* --- VIEW 2: ROOM COCKPIT --- */
 function getActiveRoom() {
@@ -619,12 +642,40 @@ function getActiveRoom() {
   return state.rooms.find((r) => r.id === state.route.roomId) || null;
 }
 
+function renderProgress(room) {
+  const tasks = room.tasks || [];
+  $('taskDetails').hidden = !tasks.length;
+  $('taskList').innerHTML = tasks.map((task) => {
+    const status = (task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
+    const delivery = task.deliveredRev == null ? '' : ` · picked up at rev ${escapeHtml(task.deliveredRev)}`;
+    return `<p>${escapeHtml(task.fromAgent)} → ${escapeHtml(task.toAgent)} · ${escapeHtml(status)}
+      <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}</span></p>`;
+  }).join('');
+  const notes = [];
+  if (!room.closed && !room.paused) {
+    for (const [id, progress] of Object.entries(room.agentProgress || {})) {
+      const last = (room.events || []).findLast((ev) => ev.authorId === id && ev.type === 'room.turn');
+      if (last && Date.parse(last.createdAt) >= Date.parse(progress.updatedAt)) continue;
+      notes.push(`<div><strong>${escapeHtml(id)}</strong> · ${escapeHtml(progress.text)} · ${relativeTime(progress.updatedAt)}</div>`);
+    }
+    for (const task of tasks) {
+      if (task.state !== 'TASK_STATE_WORKING' || !(Date.now() - Date.parse(task.lastActivityAt) > 300000)) continue;
+      notes.push(`<div class="stale">${escapeHtml(task.toAgent)} picked up the task but hasn’t reported progress in over 5 minutes. Check in before waiting longer.</div>`);
+    }
+  }
+  const html = notes.join('');
+  if (state.progressHtml !== html) {
+    $('roomProgress').innerHTML = html;
+    state.progressHtml = html;
+  }
+}
+
 function renderRoom() {
   const room = getActiveRoom();
+  document.querySelector('.conductor-bar').hidden = !room;
+  document.querySelector('.thread-header').hidden = !room;
   if (!room) {
-    els.roomIdPill.textContent = state.route.roomId || 'not found';
-    els.roomRevPill.textContent = 'rev 0';
-    els.roomLivenessPill.textContent = 'Room not found';
+    state.renderedRoom = null;
     els.roomBanners.innerHTML = `<div class="alert">Room not found. <a href="#home">Return to all rooms</a>.</div>`;
     els.boardContainer.innerHTML = '';
     els.briefDisplay.innerHTML = '';
@@ -633,6 +684,9 @@ function renderRoom() {
   }
 
   els.roomIdPill.textContent = room.id;
+  $('turnBudget').textContent = `${room.turnCount} / ${room.maxTurns} turns`;
+  $('extendTurns').disabled = !room.canExtendTurns || Boolean(state.extending);
+  renderProgress(room);
   els.roomRevPill.textContent = `rev ${room.revision}`;
   els.roomLivenessPill.textContent = room.liveness?.text || 'Active';
   els.roomLivenessPill.className = 'pill' + (room.bucket === 'needs_you' ? ' pill-needs' : room.liveness?.kind === 'listening' ? ' pill-live' : '');
@@ -645,23 +699,19 @@ function renderRoom() {
     return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span><span><strong>${escapeHtml(p.id)}</strong>${p.simulated ? ' · Demo' : ''}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span></span>`;
   }).join('') + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
 
-  // Priority Banners
-  renderRoomBanners(room);
-
-  // Brief
-  renderBrief(room);
-
-  // Board
-  renderBoard(room);
-
-  // Artifact
-  renderArtifact(room);
-
-  // Held Drafts
-  renderHeldDrafts(room);
-
-  // Evidence (preserve scroll position!)
-  renderEvidence(room);
+  // Heartbeats and presence can change without a turn. Keep drafts, focus and scroll intact.
+  const prev = state.renderedRoom;
+  const changed = (...keys) => !prev || keys.some((key) => JSON.stringify(prev[key]) !== JSON.stringify(room[key]));
+  if (changed('pendingApproval', 'pendingHumanQuestion', 'paused', 'pausedAt')
+      || prev?.liveness?.kind !== room.liveness?.kind || prev?.liveness?.agentId !== room.liveness?.agentId) {
+    renderRoomBanners(room);
+  }
+  if (changed('brief')) renderBrief(room);
+  if (changed('board')) renderBoard(room);
+  if (changed('artifact', 'artifactProposal', 'board')) renderArtifact(room);
+  if (changed('heldDrafts', 'closed')) renderHeldDrafts(room);
+  if (changed('events')) renderEvidence(room);
+  state.renderedRoom = room;
 
   // Debug
   els.roomDebugSection.hidden = !state.debugVisible;
@@ -673,16 +723,42 @@ function renderRoom() {
   // Conductor Pause/Resume label
   els.pauseResumeBtn.textContent = room.paused ? 'Resume' : 'Pause';
   els.pauseResumeBtn.className = room.paused ? 'btn btn-needs btn-sm' : 'btn btn-secondary btn-sm';
-  els.steerSubmitBtn.disabled = Boolean(room.closed);
+  els.pauseResumeBtn.disabled = els.dropDirectionBtn.disabled = els.roomInviteBtn.disabled = Boolean(room.closed);
+  els.steerSubmitBtn.disabled = Boolean(room.closed || state.steerDelivery?.state === 'sending');
   els.steerInput.disabled = Boolean(room.closed);
   els.steerInput.placeholder = room.closed
-    ? 'This Room is finished. Use "New room from brief" above to continue.'
-    : 'Send guidance to both agents…';
+    ? 'Finished. Choose “New room from brief” in the ••• menu to continue.'
+    : 'Message both agents…';
 }
+
+$('extendTurns').addEventListener('click', async () => {
+  const room = getActiveRoom();
+  if (!room?.canExtendTurns || state.extending) return;
+  state.extending = $('extendTurns').disabled = true;
+  try {
+    const result = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/extend-turns`, { method: 'POST', body: '{}' });
+    const current = state.rooms.find((item) => item.id === room.id);
+    if (current && result.room.revision > current.revision) upsertRoom(result.room);
+    toast(`Turn budget extended to ${result.room.maxTurns}`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    state.extending = false;
+    $('extendTurns').disabled = !getActiveRoom()?.canExtendTurns;
+  }
+});
 
 function copyJoinPrompt() {
   copyText('Call wait() on your OpenBoardroom MCP to join the newest active Room.', 'Copied wait() prompt');
 }
+
+function copyRoomPrompt() {
+  const room = getActiveRoom();
+  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room.`, 'Copied prompt for this room');
+}
+
+$('copyRoomJoin').addEventListener('click', copyRoomPrompt);
+$('copyLatestJoin').addEventListener('click', copyJoinPrompt);
 
 function renderRoomBanners(room) {
   const parts = [];
@@ -746,7 +822,10 @@ function renderRoomBanners(room) {
             <strong>${escapeHtml(peer)} is not listening right now</strong>
             <p class="muted small">Ask ${escapeHtml(peer)} to call <code>wait()</code> on OpenBoardroom to join the newest active Room. If supported, <code>/openboardroom:join</code> also works.</p>
           </div>
-          <button type="button" class="btn btn-needs btn-sm" data-copy-join="1">Copy wait() prompt</button>
+          <div class="cluster">
+            <button type="button" class="btn btn-needs btn-sm" data-copy-room>Copy wait({ room })</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-copy-join="1">Copy wait() prompt</button>
+          </div>
         </div>
       </div>`);
   }
@@ -798,6 +877,7 @@ function renderRoomBanners(room) {
 
   els.roomBanners.querySelector('[data-resume-room]')?.addEventListener('click', () => togglePauseRoom(room));
   els.roomBanners.querySelector('[data-copy-join]')?.addEventListener('click', copyJoinPrompt);
+  els.roomBanners.querySelector('[data-copy-room]')?.addEventListener('click', copyRoomPrompt);
 }
 
 function renderBrief(room) {
@@ -1054,12 +1134,11 @@ function renderHeldDrafts(room) {
     <div class="board-item">
       <div class="row-between">
         <strong>${escapeHtml(d.authorId)}</strong>
-        <span class="pill pill-mono">drafted at rev ${d.basedOnRevision}</span>
+        <span class="pill">${escapeHtml(d.status)}${d.supersededByRev == null ? '' : ` by rev ${escapeHtml(d.supersededByRev)}`}</span>
       </div>
+      <span class="small muted">Drafted at rev ${escapeHtml(d.basedOnRevision)} · ${relativeTime(d.supersededAt || d.releasedAt || d.createdAt)}</span>
       <div class="ev-body small">${escapeHtml(d.message)}</div>
-      <div>
-        <button type="button" class="btn btn-secondary btn-sm" data-release-draft="${escapeHtml(d.id)}">Release draft anyway</button>
-      </div>
+      ${d.status === 'held' && !room.closed ? `<button type="button" class="btn btn-secondary btn-sm" data-release-draft="${escapeHtml(d.id)}">Release draft anyway</button>` : ''}
     </div>`).join('');
 
   for (const btn of els.heldDraftsContainer.querySelectorAll('[data-release-draft]')) {
@@ -1078,10 +1157,51 @@ function renderHeldDrafts(room) {
   }
 }
 
+// Tokenize plain text, never HTML. Only literal HTTPS URLs become links.
+function inlineText(text) {
+  let html = '';
+  let pos = 0;
+  for (const match of text.matchAll(/`([^`\n]+)`|https:\/\/[^\s<>"'`]+/gi)) {
+    html += escapeHtml(text.slice(pos, match.index));
+    if (match[1]) {
+      html += `<code>${escapeHtml(match[1])}</code>`;
+    } else {
+      const url = match[0].replace(/[.,;:!?)\]]+$/, '');
+      const label = escapeHtml(url);
+      html += URL.canParse(url) && !new URL(url).username
+        ? `<a href="${label}" target="_blank" rel="noopener noreferrer">${label}</a>`
+        : label;
+      html += escapeHtml(match[0].slice(url.length));
+    }
+    pos = match.index + match[0].length;
+  }
+  return html + escapeHtml(text.slice(pos));
+}
+
+function formatTranscript(text) {
+  const blocks = [];
+  let bullets = [];
+  function flush() {
+    if (bullets.length) blocks.push(`<ul>${bullets.join('')}</ul>`);
+    bullets = [];
+  }
+  for (const line of String(text).split(/\r?\n/)) {
+    const bullet = line.match(/^\s*[-*•]\s+(.+)/);
+    if (bullet) bullets.push(`<li>${inlineText(bullet[1])}</li>`);
+    else {
+      flush();
+      blocks.push(`<div>${inlineText(line) || '<br>'}</div>`);
+    }
+  }
+  flush();
+  return blocks.join('');
+}
+
 function renderEvidence(room) {
   const events = room.events || [];
-  els.evidenceCount.textContent = String(events.length);
+  els.evidenceCount.textContent = `${events.length} events`;
   const prevScrollTop = els.evidenceList.scrollTop;
+  const follow = !state.renderedRoom || els.evidenceList.scrollHeight - prevScrollTop - els.evidenceList.clientHeight < 60;
 
   if (events.length === 0) {
     els.evidenceList.innerHTML = `<p class="muted small">No turns recorded yet.</p>`;
@@ -1090,7 +1210,9 @@ function renderEvidence(room) {
 
   els.evidenceList.innerHTML = events.map((ev) => {
     const isHuman = ev.authorRole === 'human_operator';
-    const body = ev.payload?.text
+    const author = isHuman ? 'You' : (ev.authorId || 'System');
+    const color = room.participants?.[0]?.id === author ? 'mint' : 'lilac';
+    const body = ev.type === 'human.extend_turns' ? `Extended the budget to ${ev.payload.maxTurns} turns.` : ev.payload?.text
       || ev.payload?.answer
       || ev.payload?.question
       || ev.payload?.reason
@@ -1099,17 +1221,23 @@ function renderEvidence(room) {
       || ev.type;
     return `
       <article class="ev-item${isHuman ? ' human-ev' : ''}">
+        <span class="mark ${isHuman ? 'peach' : color}" aria-hidden="true">${escapeHtml(author.slice(0, 1).toUpperCase())}</span>
         <div class="ev-head">
-          <span><strong>${escapeHtml(isHuman ? 'You' : (ev.authorId || 'system'))}</strong> · ${escapeHtml(ev.type)}</span>
-          <span class="pill-mono">rev ${ev.rev}</span>
+          <span><strong>${escapeHtml(author)}</strong>${ev.type === 'room.turn' ? '' : ` · ${escapeHtml(ev.type)}`}</span>
+          <span class="pill-mono">rev ${escapeHtml(ev.rev)}</span>
         </div>
-        <div class="ev-body">${escapeHtml(body)}</div>
+        <div class="ev-body">${formatTranscript(body)}</div>
       </article>`;
   }).join('');
 
   // Stillness invariant: restore scroll position so reading never jumps
-  els.evidenceList.scrollTop = prevScrollTop;
+  els.evidenceList.scrollTop = follow ? els.evidenceList.scrollHeight : prevScrollTop;
 }
+
+els.evidenceList.addEventListener('scroll', () => {
+  const list = els.evidenceList;
+  if (list.scrollHeight - list.scrollTop - list.clientHeight < 60) els.newActivityPill.hidden = true;
+});
 
 els.newActivityPill.addEventListener('click', () => {
   els.evidenceList.scrollTop = els.evidenceList.scrollHeight;
@@ -1173,7 +1301,9 @@ els.steerForm.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const room = getActiveRoom();
   const text = els.steerInput.value.trim();
-  if (!room || !text) return;
+  if (!room || room.closed || !text || els.steerSubmitBtn.disabled) return;
+  const pending = { state: 'sending' };
+  state.steerDelivery = pending;
   els.steerSubmitBtn.disabled = true;
   els.steerStatus.textContent = 'Sending…';
   try {
@@ -1181,15 +1311,18 @@ els.steerForm.addEventListener('submit', async (ev) => {
       method: 'POST',
       body: JSON.stringify({ text })
     });
-    els.steerInput.value = '';
+    if (state.steerDelivery !== pending) return;
+    if (els.steerInput.value.trim() === text) els.steerInput.value = '';
     const rev = res.event?.rev || room.revision + 1;
     state.steerDelivery = { rev, state: 'sent' };
     els.steerStatus.textContent = `Sent (rev ${rev}) · waiting for peers to read`;
   } catch (err) {
+    if (state.steerDelivery !== pending) return;
+    state.steerDelivery = null;
     els.steerStatus.textContent = '';
     toast(err.message);
   } finally {
-    els.steerSubmitBtn.disabled = false;
+    els.steerSubmitBtn.disabled = Boolean(getActiveRoom()?.closed || state.steerDelivery?.state === 'sending');
   }
 });
 
@@ -1280,6 +1413,10 @@ els.roomCloneBtn.addEventListener('click', async () => {
 els.roomDebugBtn.addEventListener('click', () => {
   state.debugVisible = !state.debugVisible;
   renderRoom();
+  if (state.debugVisible) {
+    setPanel('details', true);
+    els.roomDebugSection.scrollIntoView({ block: 'center' });
+  }
 });
 
 els.roomDeleteBtn.addEventListener('click', async () => {
@@ -1413,6 +1550,7 @@ function renderMintedSecretCard() {
   els.oneTimeTokenCard.hidden = false;
   els.mintedAgentTitle.textContent = `Token minted for ${agentId}`;
   els.mintedRawToken.textContent = rawToken;
+  $('mintedHeader').textContent = `Authorization: Bearer ${rawToken}`;
   els.mintedSnippetPre.textContent = buildHarnessSnippet(state.activeSnippetTab, agentId, rawToken);
 }
 
@@ -1428,10 +1566,34 @@ for (const tabBtn of document.querySelectorAll('.snippet-tabs .tab-btn')) {
   });
 }
 
-els.closeTokenCardBtn.addEventListener('click', () => {
+function clearToken() {
   state.mintedSecret = null;
   els.oneTimeTokenCard.hidden = true;
-});
+  els.mintedRawToken.textContent = $('mintedHeader').textContent = els.mintedSnippetPre.textContent = '';
+}
+
+els.closeTokenCardBtn.addEventListener('click', clearToken);
+
+for (const btn of document.querySelectorAll('[data-cli]')) {
+  btn.addEventListener('click', () => {
+    const url = els.mcpEndpointCode.textContent.replaceAll("'", "'\\''");
+    copyText(btn.dataset.cli === 'claude'
+      ? `claude mcp add --transport http openboardroom '${url}'`
+      : `codex mcp add openboardroom --url '${url}'`, 'Copied terminal command');
+  });
+}
+
+for (const btn of document.querySelectorAll('[data-mint]')) {
+  btn.addEventListener('click', () => {
+    const antigravity = btn.dataset.mint === 'antigravity';
+    registerAgent({
+      id: `${btn.dataset.mint}-${crypto.randomUUID().slice(0, 12)}`,
+      harness: antigravity ? 'Antigravity / Remote MCP' : 'Custom MCP',
+      provider: antigravity ? 'google' : 'custom',
+      binding: 'mcp-pull'
+    }, btn);
+  });
+}
 
 function visibleAgents(toggle) {
   const real = state.agents.filter((a) => !a.simulated);
@@ -1504,6 +1666,7 @@ function renderAgents() {
       if (!confirm(`Revoke Bearer token for "${id}"? Active MCP calls from it will immediately fail with 401.`)) return;
       try {
         await apiJson(`/api/agents/${encodeURIComponent(id)}/token/revoke`, { method: 'POST', body: '{}' });
+        if (state.mintedSecret?.agentId === id) clearToken();
         toast(`Revoked token for ${id}`);
       } catch (err) {
         toast(err.message);
@@ -1534,6 +1697,7 @@ function renderAgents() {
       if (!confirm(`Remove agent "${id}"?`)) return;
       try {
         await apiJson(`/v1/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (state.mintedSecret?.agentId === id) clearToken();
         toast(`Removed ${id}`);
       } catch (err) {
         toast(err.message);
@@ -1544,7 +1708,7 @@ function renderAgents() {
 
 els.openRegisterBtn.addEventListener('click', () => els.registerDialog.showModal());
 
-els.registerAgentForm.addEventListener('submit', async (ev) => {
+els.registerAgentForm.addEventListener('submit', (ev) => {
   ev.preventDefault();
   const fd = new FormData(els.registerAgentForm);
   const endpointUrl = String(fd.get('endpointUrl') || '').trim();
@@ -1560,18 +1724,27 @@ els.registerAgentForm.addEventListener('submit', async (ev) => {
       requireHumanApproval: Boolean(fd.get('requireHumanApproval'))
     }
   };
+  registerAgent(payload, ev.submitter);
+});
+
+async function registerAgent(payload, button) {
+  button.disabled = true;
+  const user = state.currentUser;
   try {
     const res = await apiJson('/v1/agents/register', { method: 'POST', body: JSON.stringify(payload) });
+    if (user !== state.currentUser || els.workspace.hidden) return;
     els.registerDialog.close();
     els.registerAgentForm.reset();
     state.mintedSecret = { agentId: res.agent.id, rawToken: res.bearerToken };
-    location.hash = '#agents';
     renderMintedSecretCard();
+    els.oneTimeTokenCard.scrollIntoView({ block: 'nearest' });
     toast(`Registered ${res.agent.id} and minted one-time token`);
   } catch (err) {
     toast(err.message);
+  } finally {
+    button.disabled = false;
   }
-});
+}
 
 /* --- New Room Modal --- */
 function renderRoomChoices() {
@@ -1590,6 +1763,7 @@ function renderRoomChoices() {
 }
 
 function openNewRoomModal() {
+  if (state.overlay) setPanel(state.overlay, false);
   renderRoomChoices();
   els.newRoomDialog.showModal();
 }
@@ -1615,6 +1789,7 @@ els.newRoomForm.addEventListener('submit', async (ev) => {
     });
     els.newRoomDialog.close();
     els.newRoomForm.reset();
+    $('launchGoal').value = '';
     upsertRoom(created);
     location.hash = `#room/${encodeURIComponent(created.id)}`;
     toast('Room created');
@@ -1698,9 +1873,16 @@ els.shortcutsBtn.addEventListener('click', () => els.shortcutsDialog.showModal()
 document.addEventListener('keydown', (event) => {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.isComposing || event.keyCode === 229) return;
+  if (els.workspace.hidden || document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape') {
+    if ($('roomMenu').open) $('roomMenu').open = false;
+    else if (state.overlay) setPanel(state.overlay, false);
+    return;
+  }
+  if (state.overlay) return;
   const tag = document.activeElement?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
-  if (document.querySelector('dialog[open]')) return;
+  if (event.key === 'Enter' && ['BUTTON', 'A', 'SUMMARY'].includes(tag)) return;
 
   const key = event.key;
   if (key === '?') {
@@ -1719,6 +1901,7 @@ document.addEventListener('keydown', (event) => {
       togglePauseRoom(room);
     } else if (key === 'd' || key === 'D') {
       event.preventDefault();
+      setPanel('details', true);
       const firstOpenBtn = els.boardContainer.querySelector('[data-open-decide-form]');
       if (firstOpenBtn) {
         firstOpenBtn.click();
@@ -1773,6 +1956,14 @@ async function init() {
     const cfgRes = await fetch('/api/auth-config');
     const authCfg = await cfgRes.json();
     state.authRequired = Boolean(authCfg.authRequired);
+    window.matchMedia('(max-width: 1080px)').addEventListener('change', () => {
+      state.overlay = null;
+      if (!els.workspace.hidden) renderPanels();
+    });
+    setInterval(() => {
+      const room = getActiveRoom();
+      if (!els.workspace.hidden && room) renderProgress(room);
+    }, 15000);
 
     if (!state.authRequired || !authCfg.firebaseConfig) {
       await bootstrapAuthorizedSession();
