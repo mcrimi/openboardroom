@@ -3,6 +3,8 @@ import { TASK_STATE } from './store.js';
 
 export const ROOMS_EXTENSION_URI = 'https://openboardroom.dev/extensions/rooms/v1';
 export const MAX_CONTEXT_REQUESTS_PER_ROOM = 3;
+const TURN_EXTENSION = 5;
+const MAX_ROOM_TURNS = 50;
 
 export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = null } = {}) {
   if (!ctx) return null;
@@ -349,6 +351,47 @@ export function getOpenBoardItems(room) {
     .filter((q) => q.status === 'open')
     .map((q) => ({ id: q.id, kind: 'open_dispute', raisedBy: q.raisedBy, text: q.text }));
   return [...openDecisions, ...openDisputes];
+}
+
+function turnExtensionBlocker(room) {
+  if (room.closed) return 'Cannot extend a closed Room.';
+  // Only the budget breaker in evaluateGuardrails can be lifted by an extension.
+  if (room.halted && !/^Max turn budget reached \(\d+\/\d+\)$/.test(room.haltedReason)) {
+    return 'Cannot extend a Room halted by another guardrail.';
+  }
+  if (!Number.isInteger(room.maxTurns) || room.maxTurns < 1 || room.maxTurns + TURN_EXTENSION > MAX_ROOM_TURNS) {
+    return `Cannot add ${TURN_EXTENSION} turns within the ${MAX_ROOM_TURNS}-turn limit.`;
+  }
+  return null;
+}
+
+export function humanExtendRoomTurns(store, roomId, { operator } = {}) {
+  const room = store.contexts.get(roomId);
+  if (!room) return null;
+  if (operator?.uid !== (room.ownerUid || 'local-operator')) {
+    const err = new Error('Only the Room owner can extend its turn budget.');
+    err.httpStatus = 403;
+    throw err;
+  }
+  const blocker = turnExtensionBlocker(room);
+  if (blocker) {
+    const err = new Error(blocker);
+    err.httpStatus = 409;
+    throw err;
+  }
+  const previousMaxTurns = room.maxTurns;
+  room.maxTurns += TURN_EXTENSION;
+  if (room.halted && room.turnCount < room.maxTurns) {
+    room.halted = false;
+    room.haltedReason = null;
+  }
+  const event = appendRoomEvent(store, room, {
+    type: 'human.extend_turns',
+    authorId: 'human-operator',
+    authorRole: 'human_operator',
+    payload: { previousMaxTurns, maxTurns: room.maxTurns, addedTurns: TURN_EXTENSION }
+  });
+  return { room: serializeRoomForUi(store, room), event };
 }
 
 export function humanSteerRoom(store, roomId, { operator, text }) {
@@ -792,6 +835,7 @@ export function serializeRoomForUi(store, room) {
     revision: room.revision,
     turnCount: room.turnCount,
     maxTurns: room.maxTurns,
+    canExtendTurns: !turnExtensionBlocker(room),
     halted: Boolean(room.halted),
     haltedReason: room.haltedReason || null,
     paused: room.paused,
