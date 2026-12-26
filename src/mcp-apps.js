@@ -473,7 +473,8 @@ html, body {
     if (pres === 'working') return 'Working';
     if (pres === 'queued') return 'Queued';
     if (pres === 'connected') return 'Connected';
-    return 'Offline';
+    if (pres === 'offline') return 'Offline';
+    return 'Unknown';
   }
   function getSelectablePeers() {
     const agents = Array.isArray(state?.agents) ? state.agents : [];
@@ -591,23 +592,14 @@ html, body {
     if (!prev || !(prev.room || prev.contextId)) return next;
     if (next.room && prev.room && next.room !== prev.room) return next;
     const merged = { ...prev, ...next };
-    const isWaitSnapshot = next.status === 'no_new_events'
-      || next.status === 'waiting'
-      || next.status === 'wait_budget_reached'
-      || next.status === 'message_received'
-      || next.status === 'reply_received'
-      || next.status === 'room_closed'
-      || next.status === 'room_canceled'
-      || next.status === 'conversation_ended';
-    if (isWaitSnapshot) {
-      if (next.taskState) merged.state = next.taskState;
-      else if (!next.state) delete merged.state;
-      if (next.peerStatus) delete merged.peerPresence;
-      if (!next.peerProgress) delete merged.peerProgress;
-      if (next.staleWorking === undefined) delete merged.staleWorking;
-      if (!next.pendingApproval && next.state !== 'TASK_STATE_INPUT_REQUIRED') delete merged.pendingApproval;
-    } else if (next.state && !next.taskState) {
-      merged.taskState = next.state;
+    if (next.targetProtocol && next.pushOnly === undefined) delete merged.pushOnly;
+    // A fresh handoff snapshot replaces transient state, including fields now absent.
+    if (next.error || next.state || next.taskState || next.handoffPhase || (next.status && next.status !== 'progress_recorded')) {
+      for (const key of ['status', 'taskState', 'state', 'peerStatus', 'peerPresence', 'peerProgress',
+        'staleWorking', 'gentleNudge', 'silenceSeconds', 'handoffPhase', 'pendingApproval', 'paused',
+        'error', 'reason', 'message', 'statusMessage', 'reply', 'cancelState', 'invitePrompt', 'collaborationPrompt', 'expectReply']) {
+        if (!(key in next)) delete merged[key];
+      }
     }
     return merged;
   }
@@ -620,44 +612,58 @@ html, body {
     const rev = typeof state.revision === 'number' ? state.revision : 0;
     const goal = state.brief?.goal || state.goal || state.reply?.slice(0, 120) || 'Active collaboration room';
     const roomUrl = state.roomUrl || (CONTROL_PLANE_URL ? CONTROL_PLANE_URL + '/#room/' + encodeURIComponent(roomId) : '');
-    const peerName = state.toAgent || state.fromAgent || 'peer';
-    const effectiveTaskState = state.taskState || state.state || null;
+    const peerName = state.peerProgress?.agentId || state.toAgent || state.fromAgent || 'peer';
+    const effectiveTaskState = state.state || state.taskState || null;
     const effectivePeerStatus = state.peerStatus || state.peerPresence || null;
-    const isClosed = state.status === 'room_closed' || state.status === 'conversation_ended' || state.status === 'room_canceled';
-    const needsApproval = effectiveTaskState === 'TASK_STATE_INPUT_REQUIRED' || Boolean(state.pendingApproval);
-    const awaitingPeer = !isClosed && !needsApproval && (
+    const phase = state.handoffPhase;
+    const isClosed = ['room_closed', 'conversation_ended', 'room_canceled', 'room_deleted'].includes(state.status);
+    const taskKind = effectiveTaskState?.replace(/^TASK_STATE_/, '').toLowerCase()
+      || (state.status?.startsWith('task.') ? state.status.slice(5) : phase);
+    const needsApproval = !isClosed && taskKind === 'input_required' && Boolean(state.pendingApproval);
+    const issue = state.error ? 'Request failed' : {
+      input_required: needsApproval ? 'Needs approval' : 'Input required',
+      auth_required: 'Authentication required',
+      failed: 'Task failed',
+      rejected: 'Task rejected',
+      canceled: state.cancelState === 'cancel_requested' ? 'Cancellation requested' : 'Task canceled',
+      stopped: 'Task stopped',
+      expired: 'Task expired'
+    }[taskKind];
+    const paused = state.paused || state.status === 'room_paused';
+    const budgetReached = state.status === 'wait_budget_reached';
+    const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && phase === 'replied');
+    const active = !isClosed && !issue && !paused && !completed;
+    const working = phase === 'picked_up' || phase === 'progress' || (!phase && effectivePeerStatus === 'working');
+    const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http' || state.targetProtocol === 'websocket');
+    const awaitingPeer = !pushOnly && active && !working && !budgetReached && (
       state.status === 'awaiting_peer_join'
-      || effectivePeerStatus === 'queued'
-      || (effectiveTaskState === 'TASK_STATE_SUBMITTED'
-          && effectivePeerStatus
-          && effectivePeerStatus !== 'listening'
-          && effectivePeerStatus !== 'working')
+      || (state.targetProtocol === 'mcp-pull' && effectivePeerStatus === 'queued')
     );
+    const quiet = active && working && state.expectReply !== false && (state.staleWorking || state.gentleNudge);
+    const silence = Number.isFinite(state.silenceSeconds) ? ' for ' + state.silenceSeconds + 's' : '';
 
     document.getElementById('room-id').textContent = roomId;
     document.getElementById('rev-badge').textContent = 'rev ' + rev;
     document.getElementById('room-goal').textContent = goal;
 
     const pillEl = document.getElementById('room-state-pill');
-    if (needsApproval) {
-      pillEl.className = 'pill pill-warn';
-      pillEl.textContent = 'Needs approval';
-    } else if (state.paused) {
-      pillEl.className = 'pill pill-warn';
-      pillEl.textContent = 'Paused';
-    } else if (isClosed) {
-      pillEl.className = 'pill pill-ok';
-      pillEl.textContent = 'Finished';
-    } else if (awaitingPeer) {
-      pillEl.className = 'pill pill-warn';
-      pillEl.textContent = 'Awaiting peer join';
-    } else if (state.staleWorking) {
-      pillEl.className = 'pill pill-warn';
-      pillEl.textContent = 'Peer may be stalled';
-    } else {
-      pillEl.className = 'pill pill-ok';
-      pillEl.textContent = effectivePeerStatus === 'working' ? 'Peer working' : 'Live';
-    }
+    pillEl.className = 'pill' + (issue || paused || awaitingPeer || quiet || budgetReached ? ' pill-warn' : '');
+    if (isClosed) pillEl.textContent = state.status === 'room_canceled' ? 'Room canceled' : state.status === 'room_deleted' ? 'Room deleted' : 'Room closed';
+    else if (issue) pillEl.textContent = issue;
+    else if (paused) pillEl.textContent = 'Paused';
+    else if (budgetReached) pillEl.textContent = 'Wait budget reached';
+    else if (state.status === 'reply_sent') pillEl.textContent = 'Reply sent';
+    else if (state.status === 'message_received') pillEl.textContent = 'Message received';
+    else if (phase === 'continued') pillEl.textContent = 'Continued in another turn';
+    else if (completed) pillEl.textContent = 'Reply received';
+    else if (awaitingPeer) pillEl.textContent = 'Awaiting peer join';
+    else if (quiet) pillEl.textContent = state.staleWorking ? 'Peer may be stalled' : 'Peer quiet';
+    else if (phase === 'picked_up') pillEl.textContent = 'Picked up';
+    else if (phase === 'progress') pillEl.textContent = 'Progress reported';
+    else if (working) pillEl.textContent = 'Peer working';
+    else if (phase === 'queued' || taskKind === 'submitted' || effectivePeerStatus === 'queued') pillEl.textContent = 'Queued';
+    else if (taskKind === 'working') pillEl.textContent = 'Working';
+    else pillEl.textContent = 'Room open';
 
     const presRow = document.getElementById('presence-row');
     presRow.innerHTML = '';
@@ -666,11 +672,11 @@ html, body {
       ? participants
       : [state.fromAgent, state.toAgent].filter(Boolean).map((id) => ({
           id,
-          presence: id === state.toAgent ? (effectivePeerStatus || 'connected') : 'connected'
+          presence: id === state.toAgent ? effectivePeerStatus : null
         }));
     for (const p of displayPeers.slice(0, 4)) {
       const span = document.createElement('span');
-      const pres = p.presence || (p.listening ? 'listening' : 'connected');
+      const pres = p.presence || (p.listening ? 'listening' : null);
       span.className = 'pill' + (pres === 'listening' ? ' pill-ok' : '');
       const dot = document.createElement('span');
       dot.className = 'dot';
@@ -680,22 +686,22 @@ html, body {
     }
 
     const progBox = document.getElementById('progress-box');
-    if (state.peerProgress && state.peerProgress.text) {
+    if (active && (working || !phase) && state.peerProgress?.text) {
       progBox.hidden = false;
-      progBox.className = state.staleWorking ? 'panel panel-warn' : 'panel';
-      document.getElementById('progress-label').textContent = (state.peerProgress.agentId || peerName) + (state.staleWorking ? ' · Stale progress' : ' · Live progress');
+      progBox.className = quiet ? 'panel panel-warn' : 'panel';
+      document.getElementById('progress-label').textContent = peerName + (state.staleWorking ? ' · Stale progress' : ' · Last progress');
       document.getElementById('progress-text').textContent = state.peerProgress.text;
-    } else if (state.staleWorking) {
+    } else if (active && working) {
       progBox.hidden = false;
-      progBox.className = 'panel panel-warn';
-      document.getElementById('progress-label').textContent = 'Stale working state';
-      document.getElementById('progress-text').textContent = 'No peer activity detected recently. Check the peer tab or open the Room Cockpit.';
+      progBox.className = quiet ? 'panel panel-warn' : 'panel';
+      document.getElementById('progress-label').textContent = 'Handoff';
+      document.getElementById('progress-text').textContent = phase === 'progress' ? 'Progress reported.' : 'No progress update yet.';
     } else {
       progBox.hidden = true;
     }
 
     const inviteBox = document.getElementById('invite-box');
-    const invitePrompt = typeof state.invitePrompt === 'string' && state.invitePrompt.trim() ? state.invitePrompt.trim() : '';
+    const invitePrompt = [state.collaborationPrompt, state.invitePrompt].find((text) => typeof text === 'string' && text.trim());
     if (awaitingPeer && invitePrompt) {
       inviteBox.hidden = false;
       document.getElementById('invite-label').textContent = 'Paste into ' + peerName + ' to join';
@@ -725,14 +731,26 @@ html, body {
 
     const openCount = Array.isArray(state.openBoardItems) ? state.openBoardItems.length : 0;
     const statusLine = document.getElementById('status-line');
-    if (needsApproval) {
+    if (isClosed) {
+      statusLine.textContent = state.reason || 'Room closed.';
+    } else if (needsApproval) {
       statusLine.textContent = 'Approval required on the web cockpit before this handoff runs.';
-    } else if (state.paused) {
+    } else if (issue) {
+      statusLine.textContent = state.error || state.statusMessage || state.message || issue;
+    } else if (paused) {
       statusLine.textContent = 'Paused by human operator.';
-    } else if (isClosed) {
-      statusLine.textContent = 'Room finished.';
+    } else if (budgetReached) {
+      statusLine.textContent = 'Waiting stopped. Resume only if requested.';
+    } else if (quiet) {
+      statusLine.textContent = 'No peer activity' + silence + (pushOnly ? '. Check the remote service.' : '. Check the peer tab; do not resend the turn.');
     } else if (awaitingPeer) {
       statusLine.textContent = peerName + ' is not listening yet. Copy the join prompt above into ' + peerName + ' to start.';
+    } else if (state.expectReply === false) {
+      statusLine.textContent = 'Final turn. No reply requested.';
+    } else if (phase === 'queued') {
+      statusLine.textContent = 'Queued' + silence + '. Pickup not confirmed.';
+    } else if (working && silence) {
+      statusLine.textContent = 'No new activity' + silence + '.';
     } else {
       statusLine.textContent = openCount > 0 ? openCount + ' open item(s) on the Board.' : (state.status || effectiveTaskState || 'Room active');
     }
@@ -748,7 +766,15 @@ html, body {
       actions.appendChild(openBtn);
     }
 
-    if (!awaitingPeer && !isClosed && invitePrompt) {
+    if (!pushOnly && quiet && !budgetReached) {
+      const nudge = document.createElement('button');
+      nudge.type = 'button';
+      nudge.className = 'btn';
+      nudge.textContent = 'Copy gentle nudge';
+      const text = 'If still working in this active Room, share a progress update without consuming a turn: send({ room: ' + JSON.stringify(roomId) + ', kind: "progress", message: "..." }).';
+      nudge.addEventListener('click', () => copyText(text, nudge, 'Copy gentle nudge'));
+      actions.appendChild(nudge);
+    } else if (!pushOnly && !awaitingPeer && active && !budgetReached && state.expectReply !== false && invitePrompt) {
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.className = 'btn';

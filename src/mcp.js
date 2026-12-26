@@ -285,7 +285,7 @@ const MCP_PROMPTS = [
   {
     name: 'join',
     title: 'Join OpenBoardroom Room',
-    description: 'Join the newest OpenBoardroom Room waiting for this agent (or join a shared room by 4-character invite code) and collaborate hands-free until the room finishes.',
+    description: 'Join the newest OpenBoardroom Room waiting for this agent (or use an invite code) and collaborate within the Room and wait budgets.',
     arguments: [
       {
         name: 'code',
@@ -340,13 +340,21 @@ const MCP_EVENTS = [
   },
   {
     name: 'task.input_required',
-    description: 'Emitted when a task pauses awaiting web-only human approval.'
+    description: 'Emitted when a task needs input, including web-only human approval.'
   },
+  { name: 'task.auth_required', description: 'A task needs authentication.' },
+  { name: 'task.failed', description: 'A task failed.' },
+  { name: 'task.rejected', description: 'A task was rejected.' },
+  { name: 'task.canceled', description: 'A task was canceled.' },
+  { name: 'task.status.updated', description: 'A task changed state.' },
   {
     name: 'conversation.ended',
     description: 'Emitted when the active Room closes cleanly.'
   }
 ];
+
+// The store's legacy default omits newer interruption and poll-bound events.
+const WAIT_EVENT_TYPES = [...MCP_EVENTS.map(({ name }) => name), 'room.deleted'];
 
 const AUTO_REGISTER_METHODS = new Set([
   'initialize',
@@ -727,7 +735,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               },
               instructions: appendWorkspaceSetup(
                 store,
-                'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or call list_agents + send with brief { goal, done_when }). If send returns status="awaiting_peer_join", surface the Room Card / invitePrompt to the user BEFORE calling wait(). Track decisions via boardOps (propose/accept/dispute/withdraw/resolve), publish long work via send({ room, kind: "progress", message }), pass basedOnRevision (and supersedesDraftId after draft_held), call wait({}) to join your newest active Room, and close cleanly with finish(propose -> accept).'
+                'OpenBoardroom uses 4 Room tools: list_agents, send, wait, finish. Start a Room via /openboardroom:start-room (or call list_agents + send with brief { goal, done_when }). If send returns status="awaiting_peer_join", surface the Room Card / collaborationPrompt to the user BEFORE calling wait(). Join your newest active Room with wait({}). Use supersedesDraftId for revised drafts after draft_held.'
               )
             }
           }
@@ -808,8 +816,8 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           const peer = typeof pArgs.peer === 'string' && pArgs.peer.trim() ? sanitizeLabel(pArgs.peer) : '';
           const goal = typeof pArgs.goal === 'string' && pArgs.goal.trim() ? pArgs.goal.trim().slice(0, 400) : '';
           const baseText = peer && goal
-            ? `Start an OpenBoardroom collaboration Room with "${peer}" right now by calling send({ to: ${JSON.stringify(peer)}, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message: ${JSON.stringify(goal)}, waitMs: 0 }). If the response has status "awaiting_peer_join", DO NOT block in foreground wait() yet: point the user to the "Copy join prompt" button on the inline Room Card (or show invitePrompt in a blockquote if no Room Card is displayed) so they can paste it into ${peer}, then wait when ready.`
-            : `Start a new OpenBoardroom collaboration Room. First call list_agents({}) (which displays the inline Room Launcher on MCP App hosts with live peer presence and active openRooms).${peer ? ` Target peer: "${peer}".` : ''}${goal ? ` Goal: ${JSON.stringify(goal)}.` : ''} Once peer and goal are chosen, open the Room via send({ to, brief: { goal, done_when }, message, waitMs: 0 }). If send returns status "awaiting_peer_join", show the inline Room Card's 1-click Copy join prompt (or invitePrompt in a blockquote) to the user BEFORE calling wait().`;
+            ? `Start an OpenBoardroom collaboration Room with "${peer}" by calling send({ to: ${JSON.stringify(peer)}, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message: ${JSON.stringify(goal)}, waitMs: 0 }).`
+            : `Start a new OpenBoardroom collaboration Room. First call list_agents({}) (which displays the inline Room Launcher on MCP App hosts with live peer presence and active openRooms).${peer ? ` Target peer: "${peer}".` : ''}${goal ? ` Goal: ${JSON.stringify(goal)}.` : ''} Once peer and goal are chosen, open the Room via send({ to, brief: { goal, done_when }, message, waitMs: 0 }).`;
           return {
             status: 200,
             version: negotiatedVersion,
@@ -824,7 +832,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     role: 'user',
                     content: {
                       type: 'text',
-                      text: appendWorkspaceSetup(store, baseText)
+                      text: appendWorkspaceSetup(store, `${baseText} ${INVITE_GUIDE}`)
                     }
                   }
                 ]
@@ -847,7 +855,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               jsonrpc: '2.0',
               id,
               result: {
-                description: 'Join an OpenBoardroom Room and collaborate hands-free.',
+                description: 'Join an OpenBoardroom Room for a bounded collaboration.',
                 messages: [
                   {
                     role: 'user',
@@ -855,7 +863,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                       type: 'text',
                       text: appendWorkspaceSetup(
                         store,
-                        `Join our OpenBoardroom Room now by calling ${waitCall}. Read the pinned Brief and Board, reply via send({ room, message, basedOnRevision, boardOps }), keep waiting silently when status is "waiting", respect any human steer or pause immediately, and close cleanly via finish({ room, outcome: "propose" | "accept" }).`
+                        `Join our OpenBoardroom Room by calling ${waitCall}. Use the returned room ID for subsequent turns.`
                       )
                     }
                   }
@@ -883,7 +891,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                       type: 'text',
                       text: appendWorkspaceSetup(
                         store,
-                        `${peer ? `Open an OpenBoardroom Room with "${peer}"` : 'Call list_agents to pick a peer agent and open an OpenBoardroom Room'} using send({ to, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message }). Record decisions via boardOps and finish with a structured Artifact.`
+                        `${peer ? `Open an OpenBoardroom Room with "${peer}"` : 'Call list_agents to pick a peer agent and open an OpenBoardroom Room'} using send({ to, brief: { goal: ${JSON.stringify(goal)}, done_when: "Both agents agree on the final artifact and settle all open Board items." }, message, waitMs: 0 }). ${INVITE_GUIDE}`
                       )
                     }
                   }
@@ -1216,26 +1224,34 @@ function buildRoomUrl(baseUrl, roomId) {
   return origin ? `${origin}/#room/${encodeURIComponent(roomId)}` : `#room/${encodeURIComponent(roomId)}`;
 }
 
-function buildInvitePrompt(roomId, { fromAgent = null, joinCode = null } = {}) {
+const INVITE_GUIDE = 'If send returns "awaiting_peer_join", show the Room Card’s "Copy join prompt" button or quote collaborationPrompt in full BEFORE calling wait().';
+const COLLABORATION_LIMITS = 'Stop at agreement, a need for operator input, pause, room closure, failure, or the turn/wait budget (wait_budget_reached). Respect human steers. Do not implement unilaterally. Implementation and external actions require separate authorization.';
+const COLLABORATION_GUIDE = `Read the Brief and Board. If expectReply:false, stop without replying or waiting. Otherwise keep collaborating in the same Room beyond one reply: send({ room, message, basedOnRevision, boardOps }) when a turn is needed, then wait using the returned nextAction while awaiting the peer. For long work use send({ room, kind: "progress", message }). Settle open items and use finish(propose → accept) for mutual agreement. ${COLLABORATION_LIMITS}`;
+const FINAL_TURN = 'Final turn (expectReply:false). No reply requested. Stop without sending a follow-up or waiting.';
+
+function isPushProtocol(binding) {
+  return binding === 'a2a-http' || binding === 'websocket';
+}
+
+function inviteFields(roomId, fromAgent, joinCode, expectReply = true) {
   const safeRoom = sanitizeLabel(roomId, 'room');
   const safeFrom = fromAgent ? sanitizeLabel(fromAgent) : null;
   const safeCode = joinCode ? sanitizeLabel(joinCode) : null;
   const waitCall = safeCode
     ? `wait({ joinCode: "${safeCode}" })`
     : `wait({ room: "${safeRoom}" })`;
-  return safeFrom
-    ? `Join OpenBoardroom room ${safeRoom} by calling ${waitCall} and collaborate with ${safeFrom}.`
-    : `Join OpenBoardroom room ${safeRoom} by calling ${waitCall}.`;
+  const peer = safeFrom ? ` and collaborate with ${safeFrom}` : '';
+  const invitePrompt = `Join OpenBoardroom room ${safeRoom} by calling ${waitCall}${peer}.`;
+  return { invitePrompt, collaborationPrompt: `${invitePrompt} ${expectReply ? COLLABORATION_GUIDE : FINAL_TURN}` };
 }
 
 function appendWorkspaceSetup(store, baseText) {
   const setup = store?.getWorkspaceSetup?.();
-  if (!setup) return baseText;
-  const sections = [baseText];
-  if (setup.instructions) {
+  const sections = [baseText, COLLABORATION_GUIDE];
+  if (setup?.instructions) {
     sections.push(`Workspace instructions:\n${setup.instructions}`);
   }
-  if (setup.context) {
+  if (setup?.context) {
     sections.push(`Shared workspace context:\n${setup.context}`);
   }
   return sections.join('\n\n');
@@ -1397,6 +1413,94 @@ function validateToolArguments(toolName, args) {
   return null;
 }
 
+const TASK_OUTCOMES = {
+  [TASK_STATE.COMPLETED]: 'reply_received',
+  [TASK_STATE.FAILED]: 'task.failed',
+  [TASK_STATE.REJECTED]: 'task.rejected',
+  [TASK_STATE.CANCELED]: 'task.canceled',
+  [TASK_STATE.INPUT_REQUIRED]: 'task.input_required',
+  [TASK_STATE.AUTH_REQUIRED]: 'task.auth_required',
+  TASK_STATE_STOPPED: 'task.stopped',
+  TASK_STATE_EXPIRED: 'task.expired'
+};
+
+function taskResult(task) {
+  const { state, message } = task.status;
+  const artifacts = task.artifacts || [];
+  const continuedBy = task.metadata?.supersededByTaskId;
+  const completed = state === TASK_STATE.COMPLETED && !continuedBy;
+  const pendingApproval = state === TASK_STATE.INPUT_REQUIRED && task.metadata?.pendingApproval;
+  return {
+    state,
+    ...(continuedBy ? { continuedBy, handoffPhase: 'continued' } : {}),
+    ...(task.metadata?.pollBounded ? { pollBounded: true } : {}),
+    expectReply: task.metadata?.expectReply !== false && message?.metadata?.expectReply !== false,
+    reply: completed ? extractMessageText(artifacts.at(-1)) || extractMessageText(message) : null,
+    ...(artifacts.length ? { artifacts } : {}),
+    ...(!completed ? { statusMessage: extractMessageText(message) || null } : {}),
+    ...(task.metadata?.cancelState ? { cancelState: task.metadata.cancelState } : {}),
+    ...(pendingApproval ? { pendingApproval } : {})
+  };
+}
+
+function roomStop(room) {
+  if (room?.closed || room?.paused || room?.halted) return 'Room closed, paused or halted. Stop sending and waiting.';
+  if (room?.pendingHumanQuestion) return 'Stop and request operator input before continuing.';
+  return null;
+}
+
+function taskGuidance(result, room, roomUrl) {
+  if (result.continuedBy) return `This turn continued as task ${sanitizeLabel(result.continuedBy)}. Check that task for the result; do not resend.`;
+  if (result.pendingApproval) return `Handoff paused awaiting web-only human approval at ${roomUrl}. Stop until the operator decides.`;
+  if (result.state === TASK_STATE.INPUT_REQUIRED) return 'Stop and show the input request to the operator.';
+  if (result.state === TASK_STATE.AUTH_REQUIRED) return 'Stop and ask the operator to authenticate in the target service.';
+  if (result.state !== TASK_STATE.COMPLETED && result.state !== TASK_STATE.SUBMITTED && result.state !== TASK_STATE.WORKING) {
+    return `No completed reply (${sanitizeLabel(result.state)}). Report the task status to the operator; do not resend.`;
+  }
+  if (!result.expectReply) return FINAL_TURN;
+  return roomStop(room) || (result.state === TASK_STATE.COMPLETED ? `Review the reply. ${COLLABORATION_GUIDE}` : null);
+}
+
+function peerLiveness(store, agentId, contextId, taskId) {
+  const detail = (contextId || taskId) ? store.getPeerLivenessDetail?.(agentId, { contextId, taskId }) ?? {} : {};
+  const { peerStatus = 'idle', taskState, lastActivityAt = null, peerProgress } = detail;
+  // Older stores lack handoff fields. WORKING alone is not proof of pickup for push agents.
+  const task = !detail.handoffPhase && taskId ? store.getTask(taskId) : null;
+  const pickedUpAt = detail.pickedUpAt ?? task?.deliveredAt ?? null;
+  const working = peerStatus === 'working';
+  // A Room heartbeat can outlive the peer's previous turn. Never attach it
+  // to a newer pickup or report progress the store could not attribute.
+  const progressBaseline = pickedUpAt || detail.queuedAt || task?.createdAt;
+  const currentProgress = peerProgress
+    && (!progressBaseline || Date.parse(peerProgress.updatedAt) >= Date.parse(progressBaseline))
+    && (!working || !detail.handoffPhase || Boolean(detail.lastProgressAt));
+  let phase = detail.handoffPhase;
+  let silenceSeconds = detail.silenceSeconds ?? null;
+  if (!phase) {
+    if (working && currentProgress) phase = 'progress';
+    else if (working && pickedUpAt) phase = 'picked_up';
+    else if (working || taskState === TASK_STATE.SUBMITTED) phase = 'queued';
+    else if (taskState === TASK_STATE.COMPLETED) phase = 'replied';
+    else phase = TASK_OUTCOMES[taskState]?.replace(/^task\./, '') || 'idle';
+    const age = Math.floor((Date.now() - Date.parse(lastActivityAt)) / 1000);
+    if ((working || taskState === TASK_STATE.SUBMITTED) && Number.isFinite(age)) silenceSeconds = Math.max(0, age);
+  }
+  return {
+    peerStatus,
+    ...(taskState ? { taskState } : {}),
+    handoffPhase: phase,
+    queuedAt: detail.queuedAt ?? task?.createdAt ?? null,
+    pickedUpAt,
+    lastProgressAt: detail.lastProgressAt ?? (phase === 'progress' ? peerProgress?.updatedAt ?? null : null),
+    repliedAt: detail.repliedAt ?? task?.repliedAt ?? null,
+    lastActivityAt,
+    silenceSeconds,
+    gentleNudge: detail.gentleNudge ?? (working && phase !== 'queued' && silenceSeconds >= 90),
+    staleWorking: detail.staleWorking ?? (working && silenceSeconds >= 300),
+    ...(currentProgress ? { peerProgress } : {})
+  };
+}
+
 function formatWaitOutcome({
   store,
   agentId,
@@ -1412,8 +1516,15 @@ function formatWaitOutcome({
   hostSupportsUiCard = 'unknown',
   openRooms = null
 }) {
+  const ev = outcome.event;
+  // Inbox labels can be stale or mislabeled. Only the current task can confirm a reply.
+  const updateId = outcome.task?.id || ev?.data?.taskId;
+  const rawTask = updateId ? store.getTask(updateId) || outcome.task : null;
+  const eventRoom = ev?.data?.roomId || ev?.data?.contextId || rawTask?.contextId || roomId;
+  const focusedTask = ev?.type === 'agent.message.received' ? null : updateId || taskId;
   const base = {
     hostSupportsUiCard,
+    ...peerLiveness(store, agentId, eventRoom, focusedTask),
     ...(Array.isArray(openRooms) ? { openRooms } : {}),
     ...(replied ? { replied } : {}),
     ...(rehydration ? { rehydration } : {})
@@ -1435,8 +1546,7 @@ function formatWaitOutcome({
   }
 
   if (outcome.status === 'event' && outcome.event) {
-    const ev = outcome.event;
-    const evRoomId = ev.data?.roomId || ev.data?.contextId || roomId || null;
+    const evRoomId = eventRoom;
     const room = evRoomId ? store.contexts.get(evRoomId) : null;
     if (room) {
       ensureRoomFields(room);
@@ -1458,7 +1568,7 @@ function formatWaitOutcome({
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
-        nextAction: 'Room closed cleanly. Stop waiting and present a concise summary to the user.'
+        nextAction: 'Room closed. Stop waiting and report the outcome to the user.'
       };
     }
 
@@ -1477,7 +1587,7 @@ function formatWaitOutcome({
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
-        nextAction: `Human paused room ${safeRoomId}. Do not send turns; call wait({"room":"${safeRoomId}","cursor":"${sanitizeLabel(outcome.cursor, '')}"}) until resumed.`
+        nextAction: `Human paused room ${safeRoomId}. Stop sending and waiting until the operator resumes it.`
       };
     }
 
@@ -1496,7 +1606,7 @@ function formatWaitOutcome({
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
-        nextAction: `Human operator updated room ${safeRoomId} (rev ${room?.revision ?? 0}). Incorporate the guidance and continue with send({"room":"${safeRoomId}","basedOnRevision":${room?.revision ?? 0},"message":"..."}) or wait.`
+        nextAction: `Review the human guidance for ${safeRoomId} (rev ${room?.revision ?? 0}) before continuing. ${COLLABORATION_LIMITS}`
       };
     }
 
@@ -1514,14 +1624,13 @@ function formatWaitOutcome({
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
-        nextAction: `Peer proposed the final Artifact for ${safeRoomId}. Call finish({"room":"${safeRoomId}","outcome":"accept"}) to close cleanly, or finish({"room":"${safeRoomId}","outcome":"reject","reason":"..."}) to keep working.`
+        nextAction: `Review the proposed Artifact for ${safeRoomId}. If active and you agree, use finish({"room":"${safeRoomId}","outcome":"accept"}); otherwise explain any objections before proceeding. ${COLLABORATION_LIMITS}`
       };
     }
 
-    if (ev.type === 'agent.message.received') {
+    if (ev.type === 'agent.message.received' && !TASK_OUTCOMES[rawTask?.status.state]) {
       const inboundTaskId = ev.data?.taskId || null;
-      const inboundTask = inboundTaskId ? store.getTask(inboundTaskId) : null;
-      const willTransitionToWorking = Boolean(inboundTask && inboundTask.status.state === TASK_STATE.SUBMITTED);
+      const willTransitionToWorking = rawTask?.status.state === TASK_STATE.SUBMITTED;
       if (inboundTaskId) {
         const turnEvent = (room?.events || []).find(
           (e) => e.type === 'room.turn' && e.payload?.taskId === inboundTaskId
@@ -1530,12 +1639,12 @@ function formatWaitOutcome({
         store.markTaskDelivered(inboundTaskId, { rev: deliveredRev, emit: !willTransitionToWorking });
       }
       if (willTransitionToWorking) {
-        store.updateTaskStatus(inboundTask.id, TASK_STATE.WORKING, {
+        store.updateTaskStatus(inboundTaskId, TASK_STATE.WORKING, {
           message: { role: ROLE.AGENT, parts: [{ text: `Picked up by ${agentId}` }] }
         });
       }
       const text = extractMessageText(ev.data?.message);
-      const expectReply = ev.data?.expectReply !== false;
+      const expectReply = ev.data?.expectReply !== false && rawTask?.metadata?.expectReply !== false;
       const openItems = room ? getOpenBoardItems(room) : [];
       const rev = room?.revision ?? 0;
       const workspaceSetup = store.getWorkspaceSetup();
@@ -1557,91 +1666,60 @@ function formatWaitOutcome({
         openBoardItems: openItems,
         turnCount: room?.turnCount ?? null,
         maxTurns: room?.maxTurns ?? null,
-        ...(evRoomId ? { invitePrompt: buildInvitePrompt(evRoomId, { fromAgent: agentId, joinCode: room?.inviteCode || null }) } : {}),
+        ...(evRoomId && !isPushProtocol(store.getAgent(ev.data?.fromAgent)?.binding)
+          ? inviteFields(evRoomId, agentId, room?.inviteCode, expectReply) : {}),
         roomUrl,
         cursor: outcome.cursor,
         waitedMs: outcome.waitedMs,
-        nextAction: expectReply
-          ? `Reply to room ${safeRoomId} at rev ${rev} using send({"room":"${safeRoomId}","basedOnRevision":${rev},"message":"...","waitMs":${waitMs}})${openItems.length ? ` — open Board items: ${openItems.map((i) => sanitizeLabel(i.id)).join(', ')}` : ''}.`
-          : `Final message received on ${safeRoomId}. Reply or close cleanly via finish({"room":"${safeRoomId}","outcome":"propose","artifact":{...}}).`
-      };
-    }
-
-    const targetTask = ev.data?.taskId ? store.getTask(ev.data.taskId) : null;
-    if (targetTask) {
-      const serialized = store.serializeA2ATask(targetTask);
-      const lastArt = serialized.artifacts.length ? serialized.artifacts[serialized.artifacts.length - 1] : null;
-      const reply = serialized.status.state === TASK_STATE.COMPLETED
-        ? extractMessageText(lastArt || serialized.status.message)
-        : null;
-      const r = store.contexts.get(targetTask.contextId);
-      if (r) recordAgentSeenRevision(store, r, agentId, r.revision);
-      return {
-        ...base,
-        status: ev.type === 'task.completed' ? 'reply_received' : ev.type,
-        agentId,
-        room: targetTask.contextId,
-        taskId: targetTask.id,
-        revision: r?.revision ?? 0,
-        state: serialized.status.state,
-        fromAgent: targetTask.fromAgent,
-        toAgent: targetTask.toAgent,
-        reply,
-        brief: summarizeBriefForTool(r?.brief),
-        board: r?.board || null,
-        openBoardItems: r ? getOpenBoardItems(r) : [],
-        roomUrl: buildRoomUrl(baseUrl, targetTask.contextId),
-        cursor: outcome.cursor,
-        waitedMs: outcome.waitedMs
+        nextAction: !expectReply ? FINAL_TURN : roomStop(room)
+          || `Review the Brief and Board${openItems.length ? ` (open: ${openItems.map((i) => sanitizeLabel(i.id)).join(', ')})` : ''}. If a reply is needed, use send({"room":"${safeRoomId}","basedOnRevision":${rev},"message":"...","waitMs":${waitMs}}), then continue collaborating via send and wait toward finish(propose → accept). ${COLLABORATION_LIMITS}`
       };
     }
   }
 
-  if (outcome.status === 'task_update' && outcome.task) {
-    const rawTask = store.getTask(outcome.task.id) || outcome.task;
-    const serialized = store.serializeA2ATask(rawTask);
-    const lastArt = serialized.artifacts.length ? serialized.artifacts[serialized.artifacts.length - 1] : null;
-    const reply = serialized.status.state === TASK_STATE.COMPLETED
-      ? extractMessageText(lastArt || serialized.status.message)
-      : null;
+  if (rawTask) {
+    const result = taskResult(store.serializeA2ATask(rawTask));
     const r = store.contexts.get(rawTask.contextId);
     if (r) recordAgentSeenRevision(store, r, agentId, r.revision);
+    const roomUrl = buildRoomUrl(baseUrl, rawTask.contextId);
     return {
       ...base,
-      status: serialized.status.state === TASK_STATE.COMPLETED ? 'reply_received' : 'task_update',
+      ...result,
+      status: result.continuedBy ? 'task.continued' : TASK_OUTCOMES[result.state] || 'task_update',
       agentId,
       room: rawTask.contextId,
       taskId: rawTask.id,
       revision: r?.revision ?? 0,
-      state: serialized.status.state,
+      paused: Boolean(r?.paused),
       fromAgent: rawTask.fromAgent,
       toAgent: rawTask.toAgent,
-      reply,
-      pendingApproval: serialized.metadata?.pendingApproval || undefined,
+      targetProtocol: rawTask.targetProtocol,
       brief: summarizeBriefForTool(r?.brief),
       board: r?.board || null,
       openBoardItems: r ? getOpenBoardItems(r) : [],
-      roomUrl: buildRoomUrl(baseUrl, rawTask.contextId),
+      roomUrl,
+      nextAction: taskGuidance(result, r, roomUrl) || (result.pollBounded
+        ? `The initial poll limit was reached. To check again within budget, call wait(${JSON.stringify({ room: rawTask.contextId, taskId: rawTask.id, cursor: outcome.cursor })}); do not resend.`
+        : 'Task still pending. Wait within budget; do not resend.'),
       cursor: outcome.cursor,
       waitedMs: outcome.waitedMs
     };
   }
 
   const room = roomId ? store.contexts.get(roomId) : null;
-  const liveness = store.getPeerLivenessDetail(agentId, { contextId: roomId, taskId });
-  const { peerStatus, taskState, lastActivityAt, staleWorking, peerProgress } = liveness;
+  const { peerStatus, staleWorking } = base;
   const roomUrl = roomId ? buildRoomUrl(baseUrl, roomId) : null;
   const safeCursor = sanitizeLabel(outcome.cursor, '');
   const safeRoom = roomId ? sanitizeLabel(roomId) : null;
   const safeTask = taskId ? sanitizeLabel(taskId) : null;
-  const livenessFields = {
-    peerStatus,
-    ...(taskState ? { taskState } : {}),
-    ...(lastActivityAt ? { lastActivityAt } : {}),
-    staleWorking,
-    ...(peerProgress ? { peerProgress } : {}),
-    ...(roomId ? { invitePrompt: buildInvitePrompt(roomId, { fromAgent: agentId, joinCode: room?.inviteCode || null }) } : {})
-  };
+  const task = taskId ? store.getTask(taskId) : null;
+  const expectReply = task?.metadata?.expectReply !== false;
+  if (!expectReply) base.expectReply = false;
+  const peers = (room?.participants || []).filter((id) => id !== agentId);
+  const pushOnly = task?.targetProtocol ? isPushProtocol(task.targetProtocol)
+    : peers.length > 0 && peers.every((id) => isPushProtocol(store.getAgent(id)?.binding));
+  base.pushOnly = pushOnly;
+  if (roomId && !pushOnly) Object.assign(base, inviteFields(roomId, agentId, room?.inviteCode, expectReply));
   const roomParticipants = room
     ? (room.participants || []).map((id) => ({ id, presence: store.getAgentPresence(id) }))
     : null;
@@ -1654,7 +1732,6 @@ function formatWaitOutcome({
       ...(roomId ? { room: roomId } : {}),
       revision: room?.revision ?? null,
       paused: Boolean(room?.paused),
-      ...livenessFields,
       ...(roomParticipants ? { participants: roomParticipants } : {}),
       brief: summarizeBriefForTool(room?.brief),
       board: room?.board || null,
@@ -1681,7 +1758,6 @@ function formatWaitOutcome({
       ...(roomId ? { room: roomId } : {}),
       revision: room?.revision ?? null,
       paused: Boolean(room?.paused),
-      ...livenessFields,
       ...(roomParticipants ? { participants: roomParticipants } : {}),
       ...(room ? { brief: summarizeBriefForTool(room.brief), board: room.board, openBoardItems: getOpenBoardItems(room) } : {}),
       waitSlice,
@@ -1689,7 +1765,8 @@ function formatWaitOutcome({
       roomUrl,
       cursor: outcome.cursor,
       waitedMs: outcome.waitedMs,
-      nextAction: `KEEP_WAITING (${waitSlice}/${maxWaitSlices}, peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}): Call wait(${JSON.stringify(nextArgs)}) without ending your turn.`
+      nextAction: !expectReply ? FINAL_TURN : roomStop(room)
+        || `KEEP_WAITING (${waitSlice}/${maxWaitSlices}, peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}): If still awaiting a reply, use wait(${JSON.stringify(nextArgs)}). ${base.gentleNudge && !pushOnly ? 'Check the peer tab if needed; do not resend. ' : ''}${COLLABORATION_LIMITS}`
     };
   }
 
@@ -1708,7 +1785,6 @@ function formatWaitOutcome({
     ...(roomId ? { room: roomId } : {}),
     revision: room?.revision ?? null,
     paused: Boolean(room?.paused),
-    ...livenessFields,
     ...(roomParticipants ? { participants: roomParticipants } : {}),
     ...(room ? { brief: summarizeBriefForTool(room.brief), board: room.board, openBoardItems: getOpenBoardItems(room) } : {}),
     waitSlice,
@@ -1717,7 +1793,7 @@ function formatWaitOutcome({
     roomUrl,
     cursor: outcome.cursor,
     waitedMs: outcome.waitedMs,
-    nextAction: `WAIT_PAUSED after ${maxWaitSlices} slices (peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}). Report status to the user; resume anytime with wait(${JSON.stringify(resumeArgs)}).`
+    nextAction: !expectReply ? FINAL_TURN : `WAIT_PAUSED after ${maxWaitSlices} slices (peer=${sanitizeLabel(peerStatus)}${staleWorking ? ', staleWorking=true' : ''}). Stop and report status to the user; only resume on request with wait(${JSON.stringify(resumeArgs)}).`
   };
 }
 
@@ -1956,8 +2032,8 @@ async function executeMcpTool({
             roomUrl: buildRoomUrl(baseUrl, room.id),
             cursor: store.getInboxCursor(callerAgentId),
             nextAction: room.paused
-              ? `Room ${safeRoom} is paused by human operator. Draft held safely. Call wait({"room":"${safeRoom}"}) until resumed.`
-              : `Human intervened after your basedOnRevision. Draft held safely so peer never saw stale prose. Read missedEvents and re-send with basedOnRevision: ${room.revision} and supersedesDraftId: "${sanitizeLabel(draft.id)}".`
+              ? `Room ${safeRoom} is paused by human operator. Draft held safely. Stop until resumed.`
+              : `Human intervened after your basedOnRevision. Read missedEvents. If a revised turn is still needed, use basedOnRevision: ${room.revision} and supersedesDraftId: "${sanitizeLabel(draft.id)}".`
           };
           return {
             content: [{ type: 'text', text: JSON.stringify(heldPayload, null, 2) }],
@@ -1998,6 +2074,7 @@ async function executeMcpTool({
       }
 
       const isReplyingToInbound = Boolean(openInboundTask && openInboundTask.fromAgent === targetAgentId && !args.requestId);
+      const expectReply = args.expectReply !== false;
       const targetAgent = store.getAgent(targetAgentId);
       if (!targetAgent && !isReplyingToInbound) {
         const err = new Error(`Target agent '${targetAgentId}' not found.`);
@@ -2044,7 +2121,8 @@ async function executeMcpTool({
               reply: null,
               roomUrl: buildRoomUrl(baseUrl, matchOpen.contextId),
               cursor,
-              nextAction: `Task ${sanitizeLabel(matchOpen.id)} is already open. Call wait({"room":"${sanitizeLabel(matchOpen.contextId)}","taskId":"${sanitizeLabel(matchOpen.id)}"}) instead of resending, or pass forceNew: true.`
+              nextAction: `Task ${sanitizeLabel(matchOpen.id)} is already open. Do not resend.` + (expectReply && matchOpen.metadata?.expectReply !== false
+                ? ` If a reply is still needed, use wait({"room":"${sanitizeLabel(matchOpen.contextId)}","taskId":"${sanitizeLabel(matchOpen.id)}"}) within budget.` : '')
             };
             return {
               content: [{ type: 'text', text: JSON.stringify(warnPayload, null, 2) }],
@@ -2152,20 +2230,20 @@ async function executeMcpTool({
         }
         const updated = router.handleAgentReply(openInboundTask.id, {
           state: TASK_STATE.COMPLETED,
-          message: { role: ROLE.AGENT, parts: [{ text: args.message }] },
+          message: { role: ROLE.AGENT, parts: [{ text: args.message }], metadata: { expectReply } },
           artifact: { name: 'reply', parts: [{ text: args.message }] }
         });
 
         const peerIsListening = peerWasListening || store.isAgentListening(targetAgentId);
-        const effectiveWaitMs = typeof args.waitMs === 'number'
-          ? Math.min(Math.max(args.waitMs, 0), 55000)
-          : (args.expectReply === false ? 0 : (peerIsListening ? 25000 : 0));
+        const effectiveWaitMs = expectReply && !roomStop(room) ? Math.min(args.waitMs ?? (peerIsListening ? 25000 : 0), 55000) : 0;
 
         const replied = {
           taskId: updated.id,
           room: room.id,
           revision: ev.rev,
           state: updated.status.state,
+          expectReply,
+          ...(updated.artifacts?.length ? { artifacts: updated.artifacts } : {}),
           boardOpsApplied: boardResult.applied,
           ...(boardResult.errors.length ? { boardOpErrors: boardResult.errors } : {}),
           ...(supersededDraftId ? { supersededDraftId } : {}),
@@ -2175,6 +2253,7 @@ async function executeMcpTool({
 
         if (effectiveWaitMs > 0) {
           const outcome = await store.waitForInboxEvent(callerAgentId, {
+            eventTypes: WAIT_EVENT_TYPES,
             cursor: afterCursor,
             contextId: room.id,
             timeoutMs: effectiveWaitMs,
@@ -2209,14 +2288,12 @@ async function executeMcpTool({
           brief: summarizeBriefForTool(room.brief),
           board: room.board,
           openBoardItems: getOpenBoardItems(room),
-          invitePrompt: buildInvitePrompt(room.id, { fromAgent: callerAgentId, joinCode: room.inviteCode || null }),
+          ...(!isPushProtocol(targetAgent?.binding) ? inviteFields(room.id, callerAgentId, room.inviteCode, expectReply) : {}),
           roomUrl: buildRoomUrl(baseUrl, room.id),
           cursor: store.getInboxCursor(callerAgentId),
-          ...(missedPeerTurns.length
-            ? {
-                nextAction: `Reply committed at rev ${ev.rev}, but ${missedPeerTurns.length} newer peer turn(s) (${missedPeerTurns.map((t) => `rev ${t.rev}`).join(', ')}) arrived after your basedOnRevision. Review missedPeerTurns or call wait({"room":"${safeRoomA}"}).`
-              }
-            : {})
+          nextAction: (missedPeerTurns.length
+            ? `Review missedPeerTurns (${missedPeerTurns.map((t) => `rev ${t.rev}`).join(', ')}) before continuing. ` : '')
+            + (expectReply ? roomStop(room) || `If awaiting a peer turn, continue with wait({"room":"${safeRoomA}","cursor":"${sanitizeLabel(afterCursor, '')}"}). ${COLLABORATION_LIMITS}` : FINAL_TURN)
         };
         return {
           content: [{ type: 'text', text: JSON.stringify(replyPayload, null, 2) }],
@@ -2228,10 +2305,7 @@ async function executeMcpTool({
       const targetIsListening = store.isAgentListening(targetAgent.id);
       const peerWasListening = targetIsListening;
       const defaultWaitMs = targetAgent.binding === 'mcp-pull' ? (targetIsListening ? 25000 : 0) : 25000;
-      const effectiveWaitMs = typeof args.waitMs === 'number'
-        ? Math.min(Math.max(args.waitMs, 0), 55000)
-        : defaultWaitMs;
-      const expectReply = args.expectReply !== false;
+      const effectiveWaitMs = expectReply && !roomStop(room) ? Math.min(args.waitMs ?? defaultWaitMs, 55000) : 0;
 
       // D7: Commit room.turn synchronously BEFORE waking peer inbox / marking WORKING
       let ev = null;
@@ -2299,7 +2373,8 @@ async function executeMcpTool({
           reply: null,
           roomUrl: buildRoomUrl(baseUrl, room.id),
           cursor,
-          nextAction: `Task ${sanitizeLabel(task._duplicateWarning.existingTaskId)} is already open. Call wait({"room":"${sanitizeLabel(room.id)}","taskId":"${sanitizeLabel(task._duplicateWarning.existingTaskId)}"}) instead of resending.`
+          nextAction: `Task ${sanitizeLabel(task._duplicateWarning.existingTaskId)} is already open. Do not resend.` + (expectReply
+            ? ` If a reply is still needed, use wait({"room":"${sanitizeLabel(room.id)}","taskId":"${sanitizeLabel(task._duplicateWarning.existingTaskId)}"}) within budget.` : '')
         };
         return {
           content: [{ type: 'text', text: JSON.stringify(warnPayload, null, 2) }],
@@ -2322,18 +2397,15 @@ async function executeMcpTool({
         else supersedeDraftError = sup.error;
       }
 
-      const state = task.status.state;
+      const result = taskResult(task);
+      const { state, reply: finalReply } = result;
       const isCompleted = state === TASK_STATE.COMPLETED;
       const isInputRequired = state === TASK_STATE.INPUT_REQUIRED;
-      const lastArtifact = task.artifacts.length > 0 ? task.artifacts[task.artifacts.length - 1] : null;
-      const finalReply = isCompleted ? extractMessageText(lastArtifact || task.status.message) : null;
       const peerPresence = store.getAgentPresence(targetAgent.id);
       const roomUrl = buildRoomUrl(baseUrl, room.id);
       const safeRoom = sanitizeLabel(room.id);
       const safePeer = sanitizeLabel(targetAgent.id);
-      const invitePrompt = targetAgent.binding === 'mcp-pull'
-        ? buildInvitePrompt(room.id, { fromAgent: callerAgentId, joinCode: room.inviteCode || null })
-        : null;
+      const canInvite = targetAgent.binding === 'mcp-pull' && (state === TASK_STATE.SUBMITTED || state === TASK_STATE.WORKING);
       const awaitingPeerJoin = state === TASK_STATE.SUBMITTED
         && !peerWasListening
         && peerPresence !== 'listening'
@@ -2358,21 +2430,18 @@ async function executeMcpTool({
         }
       }
 
-      let nextAction = null;
-      if (isInputRequired) {
-        nextAction = `Handoff paused awaiting web-only human approval at ${roomUrl}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}"}) once approved.`;
-      } else if (state === TASK_STATE.WORKING) {
-        nextAction = `${safePeer} picked up your turn in ${safeRoom} and is working on a reply. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
-      } else if (state === TASK_STATE.SUBMITTED) {
-        if (peerWasListening || peerPresence === 'listening') {
-          nextAction = `Delivered to listening peer ${safePeer} in ${safeRoom}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
-        } else if (awaitingPeerJoin) {
-          nextAction = hostSupportsUiCard === true
-            ? `Room ${safeRoom} is ready, but ${safePeer} is not listening right now (${peerPresence}). Do NOT block in foreground wait() yet: point the user to the "Copy join prompt" button on the Room Card above (so ${safePeer} can call wait({"room":"${safeRoom}"}) or /openboardroom:join if supported), then resume with wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}).`
-            : `Room ${safeRoom} is ready, but ${safePeer} is not listening right now (${peerPresence}). Do NOT block in foreground wait() yet: show the user invitePrompt in a blockquote first (so ${safePeer} can call wait({"room":"${safeRoom}"}) or /openboardroom:join if supported), then resume with wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}).`;
-        } else {
-          nextAction = `Waiting on ${safePeer} in ${safeRoom}. Call wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"}) — do not resend.`;
-        }
+      let nextAction = taskGuidance(result, room, roomUrl);
+      if (!nextAction) {
+        const waitCall = `wait({"room":"${safeRoom}","taskId":"${sanitizeLabel(task.id)}","cursor":"${sanitizeLabel(cursor, '')}"})`;
+        const inviteHint = hostSupportsUiCard === true
+          ? 'point the user to the "Copy join prompt" button on the Room Card above'
+          : 'show the full collaborationPrompt in a blockquote first (fallback: invitePrompt in a blockquote)';
+        const joinCall = room.inviteCode ? `wait({"joinCode":"${sanitizeLabel(room.inviteCode)}"})` : `wait({"room":"${safeRoom}"})`;
+        const delivery = awaitingPeerJoin
+          ? `Room ${safeRoom} is ready, but ${safePeer} is not listening right now (${peerPresence}). Do NOT block in foreground wait() yet: ${inviteHint} (so ${safePeer} can call ${joinCall} or /openboardroom:join if supported).`
+          : state === TASK_STATE.WORKING ? `Task marked working for ${safePeer} in ${safeRoom}.`
+          : `Task queued for ${safePeer} in ${safeRoom}; pickup not confirmed.`;
+        nextAction = `${delivery} If awaiting a reply, continue with ${waitCall} — do not resend. ${COLLABORATION_LIMITS}`;
       }
 
       if (missedPeerTurns.length > 0) {
@@ -2381,7 +2450,7 @@ async function executeMcpTool({
       }
 
       const structured = {
-        ...(awaitingPeerJoin ? { status: 'awaiting_peer_join' } : {}),
+        status: awaitingPeerJoin ? 'awaiting_peer_join' : result.continuedBy ? 'task.continued' : TASK_OUTCOMES[state],
         room: room.id,
         taskId: task.id,
         revision: room.revision,
@@ -2392,12 +2461,9 @@ async function executeMcpTool({
         originProtocol: 'mcp',
         targetProtocol: targetAgent.binding,
         peerPresence,
-        state,
-        reply: finalReply,
-        ...(isCompleted ? {} : { statusMessage: extractMessageText(task.status.message) || null }),
+        ...result,
         ...(task._timedOut ? { timedOut: true } : {}),
         ...(task._deduplicated ? { deduplicated: true } : {}),
-        ...(task.metadata?.pendingApproval ? { pendingApproval: task.metadata.pendingApproval } : {}),
         brief: summarizeBriefForTool(room.brief),
         board: room.board,
         openBoardItems: getOpenBoardItems(room),
@@ -2407,7 +2473,7 @@ async function executeMcpTool({
         ...(supersedeDraftError ? { supersedeDraftError } : {}),
         ...(missedPeerTurns.length ? { missedPeerTurns } : {}),
         ...(contextRequestRecorded ? { contextRequest: contextRequestRecorded } : {}),
-        ...(invitePrompt ? { invitePrompt } : {}),
+        ...(canInvite ? inviteFields(room.id, callerAgentId, room.inviteCode, result.expectReply) : {}),
         roomUrl,
         cursor,
         turnCount: room.turnCount,
@@ -2553,13 +2619,30 @@ async function executeMcpTool({
 
       const scopedRoomId = rehydration?.room || explicitRoomId || null;
 
-      const outcome = await store.waitForInboxEvent(callerAgentId, {
+      const inbox = store.waitForInboxEvent(callerAgentId, {
+        eventTypes: WAIT_EVENT_TYPES,
         cursor: args.cursor ?? null,
         contextId: scopedRoomId,
         taskId: args.taskId || null,
         timeoutMs: waitMs,
         signal
       });
+      // Subscribe first so a fast GetTask response wakes this wait. Never block
+      // an instant check or extend the requested wait budget with a network call.
+      if (waitMs > 0 && args.taskId && router.refreshExternalTask && !signal?.aborted) {
+        const task = store.getTask(args.taskId);
+        const room = task && store.contexts.get(task.contextId);
+        if (task?.fromAgent === callerAgentId && task.targetProtocol === 'a2a-http'
+            && task.metadata?.remoteTaskId && task.metadata.pollBounded
+            && (task.status.state === TASK_STATE.WORKING || task.status.state === TASK_STATE.SUBMITTED)
+            && (!scopedRoomId || task.contextId === scopedRoomId) && !roomStop(room)
+            && canCallerAccessRoom(room, callerAgentId, callerOwnerUid)) {
+          // The router publishes upstream errors as task.failed. An unexpected
+          // internal error must not discard the local inbox or trigger a resend.
+          router.refreshExternalTask(task.id).catch(() => console.warn('External task refresh unavailable'));
+        }
+      }
+      const outcome = await inbox;
 
       const openRooms = isZeroArgDiscovery
         ? store.listOpenRooms({
@@ -2632,6 +2715,7 @@ async function executeMcpTool({
             room: room.id,
             taskId: outcome.task.id,
             state: outcome.task.status.state,
+            ...(outcome.task.artifacts?.length ? { artifacts: outcome.task.artifacts } : {}),
             cancelState: outcome.cancelState,
             confirmed: outcome.confirmed,
             message: outcome.message,
@@ -2718,7 +2802,7 @@ async function executeMcpTool({
           artifact: normalized,
           ...(driftedFiles.length ? { driftedFiles } : {}),
           roomUrl,
-          nextAction: `Artifact proposed on ${safeRoom}. Waiting for peer to call finish({"room":"${safeRoom}","outcome":"accept" | "reject"}). Call wait({"room":"${safeRoom}"}) for confirmation.`
+          nextAction: `Artifact proposed on ${safeRoom}. If awaiting peer confirmation, use wait({"room":"${safeRoom}"}). ${COLLABORATION_LIMITS}`
         };
         return {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -2794,7 +2878,7 @@ async function executeMcpTool({
           revision: ev.rev,
           reason,
           roomUrl,
-          nextAction: `Proposal rejected on ${safeRoom}; Room remains open. Send your follow-up turn with send({"room":"${safeRoom}","basedOnRevision":${ev.rev},"message":"..."}).`
+          nextAction: `Proposal rejected on ${safeRoom}; Room remains open. If a follow-up turn is needed, use send({"room":"${safeRoom}","basedOnRevision":${ev.rev},"message":"..."}). ${COLLABORATION_LIMITS}`
         };
         return {
           content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
@@ -2877,6 +2961,8 @@ export function mapA2ATaskToMcpTask(a2aTask) {
     [TASK_STATE.FAILED]: 'failed',
     [TASK_STATE.CANCELED]: 'cancelled',
     [TASK_STATE.REJECTED]: 'failed',
+    TASK_STATE_STOPPED: 'failed',
+    TASK_STATE_EXPIRED: 'failed',
     [TASK_STATE.INPUT_REQUIRED]: 'input_required',
     [TASK_STATE.AUTH_REQUIRED]: 'input_required'
   };

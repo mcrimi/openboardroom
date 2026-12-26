@@ -22,6 +22,8 @@ const state = {
   currentUser: null,
   observerWs: null,
   reconnectTimer: null,
+  observerGeneration: 0,
+  reconnectAttempts: 0,
   route: { view: 'home', roomId: null },
   selectedHomeIndex: 0,
   overlay: null,
@@ -238,6 +240,7 @@ function showWorkspace(operatorEmail = null) {
 
 function showAuthGate({ error = null, allowSwitch = false, showExternalLink = false } = {}) {
   disconnectObserverSocket();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   clearToken();
   state.overlay = null;
   $('panelShade').hidden = true;
@@ -274,12 +277,13 @@ async function getOperatorIdToken(forceRefresh = false) {
 
 async function operatorFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
+  const user = state.currentUser;
   if (state.authRequired) {
     const token = await getOperatorIdToken(false);
     if (token) headers.set('authorization', `Bearer ${token}`);
   }
   const res = await fetch(url, { ...options, headers });
-  if (res.status === 401 && state.authRequired && state.currentUser) {
+  if (res.status === 401 && state.authRequired && user && user === state.currentUser) {
     const fresh = await getOperatorIdToken(true);
     if (fresh) {
       headers.set('authorization', `Bearer ${fresh}`);
@@ -305,40 +309,106 @@ async function apiJson(url, options = {}) {
 }
 
 /* --- WebSocket Observer --- */
+const MAX_RECONNECTS = 5;
+
+function observerStatus(text, retry = false) {
+  const live = text === 'Live';
+  els.liveIndicator.classList.toggle('disconnected', !live);
+  els.liveIndicator.title = `Studio updates: ${text}`;
+  els.liveText.textContent = text;
+  $('retryObserver').hidden = !retry;
+}
+
 function disconnectObserverSocket() {
+  state.observerGeneration++;
+  state.reconnectAttempts = 0;
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
   }
   if (state.observerWs) {
-    try { state.observerWs.close(); } catch {}
+    const ws = state.observerWs;
     state.observerWs = null;
+    ws.close();
   }
 }
 
-async function connectObserverSocket() {
-  disconnectObserverSocket();
-  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let url = `${wsProto}//${location.host}/ws/observer`;
-  if (state.authRequired) {
-    const tok = await getOperatorIdToken(false);
-    if (!tok) return;
-    url += `?idToken=${encodeURIComponent(tok)}`;
+function scheduleReconnect(generation) {
+  if (generation !== state.observerGeneration || state.reconnectTimer) return;
+  if (state.reconnectAttempts >= MAX_RECONNECTS) {
+    observerStatus('Offline', true);
+    return;
   }
+  observerStatus('Reconnecting…');
+  const delay = 1000 * 2 ** state.reconnectAttempts++ + Math.random() * 500;
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    connectObserverSocket(true);
+  }, delay);
+}
 
-  const ws = new WebSocket(url);
+// Browsers don't expose the HTTP status of a rejected WebSocket upgrade.
+// Probe the operator API on reconnect; operatorFetch refreshes once on 401.
+async function loadOperatorSnapshot(generation) {
+  const res = await operatorFetch('/api/snapshot', { cache: 'no-store', signal: AbortSignal.timeout(12000) });
+  if (generation !== state.observerGeneration) return false;
+  if (res.status === 401 || res.status === 403) {
+    showAuthGate({
+      error: res.status === 401 ? 'Session expired. Please sign in again.' : 'This Google account is not authorized.',
+      allowSwitch: true
+    });
+    return false;
+  }
+  if (!res.ok) throw new Error(`Snapshot unavailable (${res.status})`);
+  const snap = await res.json();
+  if (generation !== state.observerGeneration) return false;
+  applySnapshot(snap);
+  return snap;
+}
+
+async function connectObserverSocket(reconcile = false) {
+  const generation = ++state.observerGeneration;
+  observerStatus(reconcile ? 'Reconnecting…' : 'Connecting…');
+  let ws;
+  try {
+    if (reconcile && !await loadOperatorSnapshot(generation)) return;
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let url = `${wsProto}//${location.host}/ws/observer`;
+    const token = await getOperatorIdToken();
+    if (generation !== state.observerGeneration) return;
+    if (state.authRequired && !token) {
+      showAuthGate({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (token) url += `?idToken=${encodeURIComponent(token)}`;
+    ws = new WebSocket(url);
+  } catch (err) {
+    if (generation !== state.observerGeneration) return;
+    if (['auth/user-disabled', 'auth/user-token-expired', 'auth/invalid-user-token'].includes(err.code)) {
+      showAuthGate({ error: 'Session expired. Please sign in again.', allowSwitch: true });
+    } else {
+      scheduleReconnect(generation);
+    }
+    return;
+  }
   state.observerWs = ws;
-
-  ws.addEventListener('open', () => {
-    els.liveIndicator.classList.remove('disconnected');
-    els.liveText.textContent = 'Live';
-  });
+  let syncedAt = null;
+  const deadline = setTimeout(() => {
+    if (state.observerWs !== ws) return;
+    state.observerWs = null;
+    ws.close();
+    scheduleReconnect(generation);
+  }, 12000);
 
   ws.addEventListener('message', (ev) => {
+    if (state.observerWs !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.event === 'snapshot' && msg.data) {
       applySnapshot(msg.data);
+      clearTimeout(deadline);
+      syncedAt ??= Date.now();
+      observerStatus('Live');
     } else if (msg.event === 'room.updated' && msg.data) {
       upsertRoom(msg.data);
     } else if (msg.event === 'room.deleted' && msg.data?.id) {
@@ -348,11 +418,7 @@ async function connectObserverSocket() {
       }
       refreshHomeAndRender();
     } else if (msg.event === 'agent.updated' && msg.data) {
-      const idx = state.agents.findIndex((a) => a.id === msg.data.id);
-      if (idx >= 0) state.agents[idx] = msg.data;
-      else state.agents.push(msg.data);
-      renderNavBadges();
-      renderCurrentView();
+      upsertAgent(msg.data);
     } else if (msg.event === 'agent.removed' && msg.data?.id) {
       state.agents = state.agents.filter((a) => a.id !== msg.data.id);
       renderNavBadges();
@@ -365,12 +431,19 @@ async function connectObserverSocket() {
   });
 
   ws.addEventListener('close', () => {
+    clearTimeout(deadline);
     if (state.observerWs !== ws) return;
-    els.liveIndicator.classList.add('disconnected');
-    els.liveText.textContent = 'Reconnecting…';
-    state.reconnectTimer = setTimeout(() => connectObserverSocket(), 2500);
+    state.observerWs = null;
+    // A rapid open/snapshot/close loop must also exhaust the retry budget.
+    if (syncedAt && Date.now() - syncedAt >= 30000) state.reconnectAttempts = 0;
+    scheduleReconnect(generation);
   });
 }
+
+$('retryObserver').addEventListener('click', () => {
+  disconnectObserverSocket();
+  connectObserverSocket(true);
+});
 
 function applySnapshot(snap) {
   if (Array.isArray(snap.agents)) state.agents = snap.agents;
@@ -381,6 +454,14 @@ function applySnapshot(snap) {
   if (snap.endpoints) state.endpoints = snap.endpoints;
   if (snap.persistenceKind) state.persistenceKind = snap.persistenceKind;
   if (snap.currentServerVersion) state.currentServerVersion = snap.currentServerVersion;
+  renderNavBadges();
+  renderCurrentView();
+}
+
+function upsertAgent(agent) {
+  const idx = state.agents.findIndex((a) => a.id === agent.id);
+  if (idx >= 0) state.agents[idx] = agent;
+  else state.agents.push(agent);
   renderNavBadges();
   renderCurrentView();
 }
@@ -650,26 +731,47 @@ function renderProgress(room) {
   const tasks = room.tasks || [];
   $('taskDetails').hidden = !tasks.length;
   $('taskList').innerHTML = tasks.map((task) => {
-    const status = (task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
-    const delivery = task.deliveredRev == null ? '' : ` · picked up at rev ${escapeHtml(task.deliveredRev)}`;
+    const status = task.continuedBy ? 'continued' : (task.handoffPhase || task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
+    const delivery = task.deliveredRev == null ? '' : ` · ${task.push ? 'acknowledged' : 'picked up'} at rev ${escapeHtml(task.deliveredRev)}`;
+    const outcome = task.expired ? ' · expired' : task.pollBounded ? ' · polling stopped' : '';
+    const artifacts = task.artifacts?.length ? ` · ${task.artifacts.length} artifact${task.artifacts.length === 1 ? '' : 's'}` : '';
     return `<p>${escapeHtml(task.fromAgent)} → ${escapeHtml(task.toAgent)} · ${escapeHtml(status)}
-      <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}</span></p>`;
+      <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}${outcome}${artifacts}</span></p>`;
   }).join('');
   const notes = [];
   if (!room.closed && !room.paused) {
     for (const [id, progress] of Object.entries(room.agentProgress || {})) {
       const last = (room.events || []).findLast((ev) => ev.authorId === id && ev.type === 'room.turn');
       if (last && Date.parse(last.createdAt) >= Date.parse(progress.updatedAt)) continue;
+      const latest = tasks.findLast((task) => task.toAgent === id);
+      if (latest && Date.parse(latest.pickedUpAt || latest.queuedAt) > Date.parse(progress.updatedAt)) continue;
       notes.push(`<div><strong>${escapeHtml(id)}</strong> · ${escapeHtml(progress.text)} · ${relativeTime(progress.updatedAt)}</div>`);
     }
     for (const task of tasks) {
-      if (task.state !== 'TASK_STATE_WORKING' || !(Date.now() - Date.parse(task.lastActivityAt) > 300000)) continue;
-      notes.push(`<div class="stale">${escapeHtml(task.toAgent)} picked up the task but hasn’t reported progress in over 5 minutes. Check in before waiting longer.</div>`);
+      if (task.continuedBy) continue;
+      const peer = escapeHtml(task.toAgent);
+      if (['input_required', 'auth_required'].includes(task.handoffPhase) && task.id !== room.pendingApproval?.id) {
+        const reason = task.status?.message?.parts?.map((part) => part.text).filter(Boolean).join(' ');
+        notes.push(`<div>${peer} needs ${task.handoffPhase === 'auth_required' ? 'authorization' : 'input'}. ${escapeHtml(reason || '')}</div>`);
+        continue;
+      }
+      if (task.metadata?.expectReply === false || (task.state !== 'TASK_STATE_WORKING' && !['picked_up', 'progress'].includes(task.handoffPhase))) continue;
+      const silence = (Date.now() - Date.parse(task.lastActivityAt)) / 1000;
+      const stale = silence >= 300;
+      if (!stale && (!(silence >= 90) || task.handoffPhase === 'queued')) continue;
+      const action = task.push ? 'Check the remote endpoint before retrying.'
+        : '<button type="button" class="btn btn-sm btn-ghost" data-check-in>Copy check-in</button>';
+      notes.push(`<div class="${stale ? 'stale' : ''}">${peer} · no ${task.handoffPhase === 'queued' ? 'pickup' : 'progress'} reported in ${stale ? 'over 5 minutes' : '90 seconds'}. ${action}</div>`);
     }
   }
   const html = notes.join('');
   if (state.progressHtml !== html) {
     $('roomProgress').innerHTML = html;
+    for (const button of $('roomProgress').querySelectorAll('[data-check-in]')) {
+      button.addEventListener('click', () => copyText(
+        `Check in on OpenBoardroom Room ${room.id}. If still working, send a progress update. If blocked, explain what you need. Don't restart or resend the task.`,
+        'Copied check-in · no task resent'));
+    }
     state.progressHtml = html;
   }
 }
@@ -752,13 +854,15 @@ $('extendTurns').addEventListener('click', async () => {
   }
 });
 
+const discussionMandate = 'Read the brief and Board. If a reply is requested, reply directly to the peer via send with basedOnRevision. Continue the wait/reply discussion until agreement, a pause, a need for human input, no reply is requested, or the wait budget runs out. Implementation and external actions require separate authorization.';
+
 function copyJoinPrompt() {
-  copyText('Call wait() on your OpenBoardroom MCP to join the newest active Room.', 'Copied wait() prompt');
+  copyText(`Call wait() on your OpenBoardroom MCP to join the newest active Room. ${discussionMandate}`, 'Copied wait() prompt');
 }
 
 function copyRoomPrompt() {
   const room = getActiveRoom();
-  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room.`, 'Copied prompt for this room');
+  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
 }
 
 $('copyRoomJoin').addEventListener('click', copyRoomPrompt);
@@ -805,7 +909,7 @@ function renderRoomBanners(room) {
   if (room.paused) {
     const pausedMin = room.pausedAt ? Math.floor((Date.now() - new Date(room.pausedAt).getTime()) / 60000) : 0;
     const expiryHint = pausedMin >= 10
-      ? ' Agents may have timed out. After resuming, ask offline peers to call wait() on OpenBoardroom.'
+      ? ' Agents may have timed out. After resuming, ask offline MCP peers to call wait() on OpenBoardroom.'
       : '';
     parts.push(`
       <div class="banner-card paused" role="region" aria-label="Room paused">
@@ -1431,7 +1535,7 @@ els.roomInviteBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/invite`, { method: 'POST', body: '{}' });
-    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room.`, `Invite code ${res.inviteCode} copied (15m single-use)`);
+    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
   } catch (err) {
     toast(err.message);
   }
@@ -1674,8 +1778,9 @@ function buildAgentRulesSnippet() {
     '',
     '## Collaboration Workflow',
     '- Use the 4 OpenBoardroom tools: `list_agents`, `send`, `wait`, `finish`.',
+    `- On joining a Room via wait(): ${discussionMandate}`,
     '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message, waitMs: 0 })`.',
-    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `invitePrompt` BEFORE calling `wait()`.',
+    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `collaborationPrompt` (fallback: `invitePrompt`) BEFORE calling `wait()`.',
     '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',
     '- Close cleanly via `finish({ room, outcome: "propose" })` and peer `accept`.'
   ];
@@ -1736,7 +1841,8 @@ function renderAgents() {
 
   els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
     const presCls = a.presence === 'listening' ? 'pill-live' : '';
-    const readyLabel = a.ready ? 'Ready' : 'Connected · no calls yet';
+    const remote = a.binding === 'a2a-http';
+    const readyLabel = remote ? `Push A2A ${a.a2aVersion || ''}` : a.ready ? 'Ready' : 'Connected · no calls yet';
     return `
       <article class="surface agent-card">
         <div class="row-between">
@@ -1752,9 +1858,12 @@ function renderAgents() {
           ${a.tokenPrefix ? `<span class="pill pill-mono">${escapeHtml(a.tokenPrefix)}…</span>` : ''}
           ${a.revoked ? `<span class="pill pill-danger">Token revoked</span>` : ''}
           ${a.policy?.requireHumanApproval ? `<span class="pill pill-needs">Approval gated</span>` : ''}
+          ${remote && a.hasAuthHeader ? '<span class="pill">Auth configured</span>' : ''}
+          ${remote ? `<span class="pill">${sectionKeys.some((key) => a.contextPolicy?.[key]) ? 'Extra context on' : 'Extra context off'}</span>` : ''}
         </div>
         ${a.staleTools ? `<div class="alert alert-needs small">Stale tool version (${escapeHtml(a.toolVersion)} vs ${escapeHtml(state.currentServerVersion)}). Reload MCP in this client.</div>` : ''}
         <div class="cluster">
+          ${remote ? `<button type="button" class="btn btn-secondary btn-sm" data-context="${escapeHtml(a.id)}">Preview &amp; sharing</button>` : ''}
           ${!a.simulated ? `<button type="button" class="btn btn-secondary btn-sm" data-rotate-token="${escapeHtml(a.id)}">${a.hasBearerToken ? 'Rotate token' : 'Mint token'}</button>` : ''}
           ${!a.simulated && a.hasBearerToken ? `<button type="button" class="btn btn-ghost btn-sm" data-revoke-token="${escapeHtml(a.id)}">Revoke</button>` : ''}
           <button type="button" class="btn btn-ghost btn-sm" data-verify-card="${escapeHtml(a.id)}">Verify Card</button>
@@ -1762,6 +1871,10 @@ function renderAgents() {
         </div>
       </article>`;
   }).join('');
+
+  for (const btn of els.agentRosterGrid.querySelectorAll('[data-context]')) {
+    btn.addEventListener('click', () => openContext(state.agents.find((a) => a.id === btn.dataset.context)));
+  }
 
   for (const btn of els.agentRosterGrid.querySelectorAll('[data-rotate-token]')) {
     btn.addEventListener('click', async () => {
@@ -1821,6 +1934,204 @@ function renderAgents() {
     });
   }
 }
+
+/* --- A2A discovery and outbound policy --- */
+const sectionKeys = ['includeBrief', 'includeBoard', 'includeAttachments'];
+let discoveryRequest = 0;
+let discovered = null;
+
+function resetDiscovery() {
+  discoveryRequest++;
+  discovered = null;
+  $('connectCardForm').hidden = true;
+  $('cardAuth').value = '';
+  $('discoverStatus').textContent = '';
+  $('fetchCard').disabled = false;
+}
+
+$('discoverAgentBtn').addEventListener('click', () => {
+  resetDiscovery();
+  $('discoverDialog').showModal();
+});
+$('discoverDialog').addEventListener('close', resetDiscovery);
+$('cardUrl').addEventListener('input', resetDiscovery);
+$('discoverForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  resetDiscovery();
+  const request = discoveryRequest;
+  $('fetchCard').disabled = true;
+  $('discoverStatus').textContent = 'Looking up card…';
+  try {
+    const url = $('cardUrl').value.trim();
+    const result = await apiJson('/api/agents/discover-card', { method: 'POST', body: JSON.stringify({ url }) });
+    if (request !== discoveryRequest || !$('discoverDialog').open) return;
+    const { card, selectedInterface: endpoint, skills = [], warnings = [], authSchemes = [] } = result;
+    if (!endpoint?.url || !['1.0', '0.3'].includes(endpoint.protocolVersion) || endpoint.protocolBinding !== 'JSONRPC') {
+      $('discoverStatus').textContent = 'No supported A2A interface found.';
+      return;
+    }
+    const target = new URL(endpoint.url);
+    if (target.username || target.password || !['http:', 'https:'].includes(target.protocol)) throw new Error();
+    const name = card.name || target.hostname;
+    $('cardSummary').innerHTML = `
+      <strong>${escapeHtml(name)}</strong>
+      <p class="small">${escapeHtml(card.description || '')}</p>
+      <div class="cluster"><span class="pill">A2A ${escapeHtml(endpoint.protocolVersion)}</span>
+        <span class="pill">${escapeHtml(endpoint.protocolBinding)}</span></div>
+      <code>${escapeHtml(endpoint.url)}</code>
+      ${endpoint.tenant ? `<div class="muted small">Tenant: ${escapeHtml(endpoint.tenant)}</div>` : ''}
+      <div class="muted small">Skills: ${escapeHtml(skills.map((s) => s.name || s.id).join(', ') || 'None listed')}</div>
+      <div class="muted small">Auth: ${escapeHtml(authSchemes.join(', ') || 'None listed')}</div>
+      ${warnings.map((w) => `<div class="alert alert-needs small">${escapeHtml(w)}</div>`).join('')}`;
+    $('cardHandle').value = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    discovered = {
+      name, description: card.description, skills,
+      cardUrl: result.cardUrl, endpointUrl: endpoint.url,
+      a2aVersion: endpoint.protocolVersion, a2aBinding: endpoint.protocolBinding,
+      ...(endpoint.tenant ? { remoteTenant: endpoint.tenant } : {})
+    };
+    $('connectCardForm').hidden = false;
+    $('discoverStatus').textContent = '';
+  } catch {
+    if (request === discoveryRequest) $('discoverStatus').textContent = 'Could not discover this card. Check the public URL and try again.';
+  } finally {
+    if (request === discoveryRequest) $('fetchCard').disabled = false;
+  }
+});
+
+$('connectCardForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!discovered || $('connectCard').disabled) return;
+  const id = $('cardHandle').value.trim();
+  const authHeader = $('cardAuth').value.trim();
+  $('cardAuth').value = '';
+  if (state.agents.some((a) => a.id === id)) {
+    $('discoverStatus').textContent = 'That handle is already registered. Choose a new one.';
+    return;
+  }
+  if (authHeader && new URL(discovered.endpointUrl).protocol !== 'https:') {
+    $('discoverStatus').textContent = 'Use HTTPS for credentials.';
+    return;
+  }
+  const request = discoveryRequest;
+  const payload = {
+    ...discovered, id, createOnly: true, provider: 'custom', binding: 'a2a-http',
+    contextPolicy: Object.fromEntries(sectionKeys.map((key) => [key, false])),
+    ...(authHeader ? { authHeader } : {})
+  };
+  $('connectCard').disabled = true;
+  $('discoverForm').inert = $('connectCardForm').inert = true;
+  $('discoverStatus').textContent = 'Registering…';
+  try {
+    const res = await apiJson('/v1/agents/register', { method: 'POST', body: JSON.stringify(payload) });
+    if (request !== discoveryRequest || !$('discoverDialog').open) return;
+    $('discoverDialog').close();
+    upsertAgent(res.agent);
+    revealToken(res.agent.id, res.bearerToken);
+    toast(`Registered ${res.agent.id}. Extra context is off.`);
+  } catch {
+    // Never display an upstream error that might include a submitted credential.
+    if (request === discoveryRequest) $('discoverStatus').textContent = 'Registration failed. Check the endpoint and re-enter any credentials.';
+  } finally {
+    $('discoverForm').inert = $('connectCardForm').inert = false;
+    $('connectCard').disabled = false;
+  }
+});
+
+let contextPeer = null;
+let previewRequest = 0;
+
+function selectedPolicy() {
+  return Object.fromEntries(sectionKeys.map((key) => [key, $(key).checked]));
+}
+
+function canSavePolicy() {
+  return !Object.values(selectedPolicy()).some(Boolean) || (!$('previewResult').hidden && $('contextConsent').checked);
+}
+
+function resetPreview() {
+  previewRequest++;
+  $('previewResult').hidden = true;
+  $('previewText').textContent = '';
+  $('contextConsent').checked = false;
+  $('previewContext').disabled = !$('previewRoom').value;
+  $('saveContext').disabled = !canSavePolicy();
+  $('contextStatus').textContent = $('previewRoom').value ? '' : 'Create a Room to preview and enable sharing. You can still turn off all sharing.';
+}
+
+function openContext(agent) {
+  contextPeer = agent;
+  $('contextPeer').textContent = `${agent.id} → ${agent.endpointUrl}`;
+  for (const key of sectionKeys) $(key).checked = Boolean(agent.contextPolicy?.[key]);
+  $('previewRoom').innerHTML = state.rooms.map((room) =>
+    `<option value="${escapeHtml(room.id)}">${escapeHtml(room.brief?.goal || room.id)}</option>`).join('');
+  resetPreview();
+  $('contextDialog').showModal();
+}
+
+$('contextDialog').addEventListener('close', () => {
+  contextPeer = null;
+  $('contextForm').reset();
+  resetPreview();
+});
+$('previewInputs').addEventListener('input', resetPreview);
+$('contextConsent').addEventListener('change', () => { $('saveContext').disabled = !canSavePolicy(); });
+$('previewContext').addEventListener('click', async () => {
+  resetPreview();
+  const request = previewRequest;
+  const contextPolicy = selectedPolicy();
+  const roomId = $('previewRoom').value;
+  $('previewContext').disabled = true;
+  $('contextStatus').textContent = 'Building preview…';
+  try {
+    const result = await apiJson(`/api/agents/${encodeURIComponent(contextPeer.id)}/context-preview`, {
+      method: 'POST', body: JSON.stringify({ roomId, contextPolicy, sampleMessage: $('sampleMessage').value })
+    });
+    if (request !== previewRequest || !$('contextDialog').open) return;
+    if (result.roomId !== roomId || result.agentId !== contextPeer.id || typeof result.previewText !== 'string'
+        || sectionKeys.some((key) => result.contextPolicy?.[key] !== contextPolicy[key])) throw new Error();
+    $('previewSummary').textContent = `${result.bytes} bytes · ${result.includedSections.join(', ')}`;
+    $('previewText').textContent = result.previewText;
+    $('consentRow').hidden = !Object.values(contextPolicy).some(Boolean);
+    $('previewResult').hidden = false;
+    $('contextStatus').textContent = 'Preview only. Nothing sent.';
+  } catch {
+    if (request === previewRequest) $('contextStatus').textContent = 'Preview unavailable. Check the Room and try again.';
+  } finally {
+    if (request === previewRequest) $('previewContext').disabled = false;
+  }
+});
+
+$('contextForm').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (!contextPeer || !canSavePolicy() || $('saveContext').disabled) return;
+  const request = previewRequest;
+  const id = contextPeer.id;
+  const current = state.agents.find((a) => a.id === id);
+  if (!current || current.endpointUrl !== contextPeer.endpointUrl) {
+    $('contextStatus').textContent = 'The destination changed. Reopen the agent to review it.';
+    return;
+  }
+  $('saveContext').disabled = true;
+  $('contextForm').inert = true;
+  try {
+    const { agent } = await apiJson(`/api/agents/${encodeURIComponent(id)}/policy`, {
+      method: 'PATCH', body: JSON.stringify({ contextPolicy: selectedPolicy(), consentConfirmed: $('contextConsent').checked })
+    });
+    if (request !== previewRequest || !$('contextDialog').open) return;
+    if (agent?.id !== id) throw new Error();
+    upsertAgent(agent);
+    $('contextDialog').close();
+    toast(`Saved sharing settings for ${id}`);
+  } catch {
+    if (request === previewRequest) {
+      $('contextStatus').textContent = 'Could not save sharing settings. Try again.';
+      $('saveContext').disabled = !canSavePolicy();
+    }
+  } finally {
+    $('contextForm').inert = false;
+  }
+});
 
 els.openRegisterBtn.addEventListener('click', () => els.registerDialog.showModal());
 
@@ -2051,22 +2362,17 @@ document.addEventListener('keydown', (event) => {
 
 /* --- Bootstrap & Firebase Sign-In --- */
 async function bootstrapAuthorizedSession() {
-  const res = await operatorFetch('/api/snapshot');
-  if (res.status === 403) {
-    const err = await res.json().catch(() => ({ error: 'This Google account is not authorized.' }));
-    showAuthGate({ error: err.error, allowSwitch: true });
-    return;
+  disconnectObserverSocket();
+  const generation = state.observerGeneration;
+  try {
+    const snap = await loadOperatorSnapshot(generation);
+    if (!snap || generation !== state.observerGeneration) return;
+    showWorkspace(snap.operator?.email || state.currentUser?.email || null);
+    syncRoute();
+    connectObserverSocket();
+  } catch {
+    if (generation === state.observerGeneration) showAuthGate({ error: 'Could not load Studio. Reload to retry.' });
   }
-  if (res.status === 401) {
-    const err = await res.json().catch(() => ({ error: 'Session expired. Please sign in again.' }));
-    showAuthGate({ error: err.error });
-    return;
-  }
-  const snap = await res.json();
-  applySnapshot(snap);
-  showWorkspace(snap.operator?.email || state.currentUser?.email || null);
-  syncRoute();
-  connectObserverSocket();
 }
 
 async function init() {
