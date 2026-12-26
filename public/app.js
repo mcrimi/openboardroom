@@ -840,8 +840,12 @@ function renderBoard(room) {
   const agreed = decisions.filter((d) => d.status === 'agreed');
   const openDecisions = decisions.filter((d) => d.status === 'proposed');
   const openDisputes = disputes.filter((q) => q.status === 'open');
+  const closed = [
+    ...decisions.filter((d) => d.status === 'withdrawn'),
+    ...disputes.filter((q) => q.status === 'resolved')
+  ];
 
-  if (youDecided.length + agreed.length + openDecisions.length + openDisputes.length === 0) {
+  if (youDecided.length + agreed.length + openDecisions.length + openDisputes.length + closed.length === 0) {
     els.boardContainer.innerHTML = `<p class="muted small">No Board items yet. Agents propose and accept decisions as they work, or click <strong>+ Add decision</strong> above to lock one now.</p>`;
     return;
   }
@@ -910,6 +914,21 @@ function renderBoard(room) {
             <input type="text" name="reason" placeholder="Optional reason…" />
             <button type="submit" class="btn btn-primary btn-sm">Lock decision</button>
           </form>
+        </div>`;
+    }
+    html += `</div></div>`;
+  }
+
+  if (closed.length) {
+    html += `<div><h3 class="board-group-label">Withdrawn &amp; resolved (${closed.length})</h3><div class="stack-sm">`;
+    for (const item of closed) {
+      const attribution = item.status === 'withdrawn'
+        ? `Withdrawn by ${item.proposedBy}`
+        : `Resolved by ${item.resolvedBy}`;
+      html += `
+        <div class="board-item">
+          <div><span class="board-id">${escapeHtml(item.id)}</span> ${escapeHtml(item.text)}</div>
+          <span class="muted small">${escapeHtml(attribution)}${item.resolution ? ` · ${escapeHtml(item.resolution)}` : ''}</span>
         </div>`;
     }
     html += `</div></div>`;
