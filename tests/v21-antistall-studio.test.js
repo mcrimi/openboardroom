@@ -534,7 +534,11 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     const wait = (waitMs) => call('m1-alice', 'wait', { room, taskId, waitMs });
     await wait(100);
     task.metadata.pollBounded = true;
-    await wait(0);
+    const cursor = hub.store.getInboxCursor('m1-alice');
+    hub.store.publishInboxEvent('m1-alice', 'task.status.updated', { taskId, contextId: room, pollBounded: true });
+    const bounded = await call('m1-alice', 'wait', { room, taskId, cursor, waitMs: 0 });
+    assert.equal(bounded.pollBounded, true);
+    assert.match(bounded.nextAction, /call wait\(.*taskId.*do not resend/);
     assert.equal(refresh.mock.callCount(), 0);
     const result = await wait(500);
     assert.equal(result.status, 'reply_received');

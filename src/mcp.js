@@ -353,6 +353,9 @@ const MCP_EVENTS = [
   }
 ];
 
+// The store's legacy default omits newer interruption and poll-bound events.
+const WAIT_EVENT_TYPES = [...MCP_EVENTS.map(({ name }) => name), 'room.deleted'];
+
 const AUTO_REGISTER_METHODS = new Set([
   'initialize',
   'tools/list',
@@ -1695,7 +1698,9 @@ function formatWaitOutcome({
       board: r?.board || null,
       openBoardItems: r ? getOpenBoardItems(r) : [],
       roomUrl,
-      nextAction: taskGuidance(result, r, roomUrl) || 'Task still pending. Wait within budget; do not resend.',
+      nextAction: taskGuidance(result, r, roomUrl) || (result.pollBounded
+        ? `The initial poll limit was reached. To check again within budget, call wait(${JSON.stringify({ room: rawTask.contextId, taskId: rawTask.id, cursor: outcome.cursor })}); do not resend.`
+        : 'Task still pending. Wait within budget; do not resend.'),
       cursor: outcome.cursor,
       waitedMs: outcome.waitedMs
     };
@@ -2248,6 +2253,7 @@ async function executeMcpTool({
 
         if (effectiveWaitMs > 0) {
           const outcome = await store.waitForInboxEvent(callerAgentId, {
+            eventTypes: WAIT_EVENT_TYPES,
             cursor: afterCursor,
             contextId: room.id,
             timeoutMs: effectiveWaitMs,
@@ -2614,6 +2620,7 @@ async function executeMcpTool({
       const scopedRoomId = rehydration?.room || explicitRoomId || null;
 
       const inbox = store.waitForInboxEvent(callerAgentId, {
+        eventTypes: WAIT_EVENT_TYPES,
         cursor: args.cursor ?? null,
         contextId: scopedRoomId,
         taskId: args.taskId || null,
