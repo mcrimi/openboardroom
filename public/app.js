@@ -921,6 +921,10 @@ function renderBrief(room) {
   }
 }
 
+function decisionText(text) {
+  return escapeHtml(text).replace(/\b\d{4}-\d{2}-\d{2}\b/g, '<time>$&</time>');
+}
+
 function renderBoard(room) {
   const decisions = room.board?.decisions || [];
   const disputes = room.board?.disputes || [];
@@ -947,7 +951,7 @@ function renderBoard(room) {
       html += `
         <div class="board-item human-decided">
           <div class="board-item-head">
-            <div><span class="board-id">${escapeHtml(d.id)}</span> <strong>${escapeHtml(d.text)}</strong></div>
+            <div><span class="board-id">${escapeHtml(d.id)}</span> <strong>${decisionText(d.text)}</strong></div>
             <button type="button" class="btn btn-ghost btn-sm" data-undo-decide="${escapeHtml(d.id)}">Undo</button>
           </div>
           ${d.reason ? `<p class="muted small">${escapeHtml(d.reason)}</p>` : ''}
@@ -963,7 +967,7 @@ function renderBoard(room) {
       html += `
         <div class="board-item">
           <div class="board-item-head">
-            <div><span class="board-id">${escapeHtml(d.id)}</span> ${escapeHtml(d.text)}</div>
+            <div><span class="board-id">${escapeHtml(d.id)}</span> ${decisionText(d.text)}</div>
             <span class="pill">rev ${d.sourceRev || 0}</span>
           </div>
           <span class="muted small">Proposed by ${escapeHtml(d.proposedBy)} · Accepted by ${escapeHtml(d.acceptedBy)}</span>
@@ -978,7 +982,7 @@ function renderBoard(room) {
       html += `
         <div class="board-item" data-open-item="${escapeHtml(d.id)}">
           <div class="board-item-head">
-            <div><span class="board-id">${escapeHtml(d.id)}</span> ${escapeHtml(d.text)}</div>
+            <div><span class="board-id">${escapeHtml(d.id)}</span> ${decisionText(d.text)}</div>
             <button type="button" class="btn btn-secondary btn-sm" data-open-decide-form="${escapeHtml(d.id)}">Decide this</button>
           </div>
           <span class="muted small">Proposed by ${escapeHtml(d.proposedBy)}</span>
@@ -994,7 +998,7 @@ function renderBoard(room) {
       html += `
         <div class="board-item" data-open-item="${escapeHtml(q.id)}">
           <div class="board-item-head">
-            <div><span class="board-id">${escapeHtml(q.id)}</span> ${escapeHtml(q.text)}</div>
+            <div><span class="board-id">${escapeHtml(q.id)}</span> ${decisionText(q.text)}</div>
             <button type="button" class="btn btn-needs btn-sm" data-open-decide-form="${escapeHtml(q.id)}">Decide this</button>
           </div>
           ${posLines}
@@ -1016,7 +1020,7 @@ function renderBoard(room) {
         : `Resolved by ${item.resolvedBy}`;
       html += `
         <div class="board-item">
-          <div><span class="board-id">${escapeHtml(item.id)}</span> ${escapeHtml(item.text)}</div>
+          <div><span class="board-id">${escapeHtml(item.id)}</span> ${decisionText(item.text)}</div>
           <span class="muted small">${escapeHtml(attribution)}${item.resolution ? ` · ${escapeHtml(item.resolution)}` : ''}</span>
         </div>`;
     }
@@ -1235,7 +1239,7 @@ function renderEvidence(room) {
     const body = ev.type === 'human.extend_turns' ? `${ev.payload.previousMaxTurns} → ${ev.payload.maxTurns} turns` : ev.payload?.text
       || ev.payload?.answer
       || ev.payload?.question
-      || ev.payload?.reason
+      || (ev.payload?.reason !== 'Paused by operator' && ev.payload?.reason)
       || ev.payload?.goal
       || ev.payload?.preview
       || ev.payload?.itemId;
