@@ -58,9 +58,10 @@
         </button>
       </div>
       <div id="topbarRight" class="topbar-right">
-        <span id="liveIndicator" class="live-chip" hidden>
+        <span id="liveIndicator" class="live-chip" role="status" hidden>
           <span class="dot" aria-hidden="true"></span>
-          <span id="liveText">Live</span>
+          <span id="liveText">Connecting…</span>
+          <button id="retryObserver" class="btn btn-sm" aria-label="Retry Studio updates" hidden>Retry</button>
         </span>
         <button type="button" id="themeToggleBtn" class="icon-btn" title="Switch theme (Auto / Light / Dark)" aria-label="Switch color theme">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">

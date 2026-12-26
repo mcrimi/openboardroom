@@ -22,6 +22,8 @@ const state = {
   currentUser: null,
   observerWs: null,
   reconnectTimer: null,
+  observerGeneration: 0,
+  reconnectAttempts: 0,
   route: { view: 'home', roomId: null },
   selectedHomeIndex: 0,
   overlay: null,
@@ -238,6 +240,7 @@ function showWorkspace(operatorEmail = null) {
 
 function showAuthGate({ error = null, allowSwitch = false, showExternalLink = false } = {}) {
   disconnectObserverSocket();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   clearToken();
   state.overlay = null;
   $('panelShade').hidden = true;
@@ -274,12 +277,13 @@ async function getOperatorIdToken(forceRefresh = false) {
 
 async function operatorFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
+  const user = state.currentUser;
   if (state.authRequired) {
     const token = await getOperatorIdToken(false);
     if (token) headers.set('authorization', `Bearer ${token}`);
   }
   const res = await fetch(url, { ...options, headers });
-  if (res.status === 401 && state.authRequired && state.currentUser) {
+  if (res.status === 401 && state.authRequired && user && user === state.currentUser) {
     const fresh = await getOperatorIdToken(true);
     if (fresh) {
       headers.set('authorization', `Bearer ${fresh}`);
@@ -305,40 +309,106 @@ async function apiJson(url, options = {}) {
 }
 
 /* --- WebSocket Observer --- */
+const MAX_RECONNECTS = 5;
+
+function observerStatus(text, retry = false) {
+  const live = text === 'Live';
+  els.liveIndicator.classList.toggle('disconnected', !live);
+  els.liveIndicator.title = `Studio updates: ${text}`;
+  els.liveText.textContent = text;
+  $('retryObserver').hidden = !retry;
+}
+
 function disconnectObserverSocket() {
+  state.observerGeneration++;
+  state.reconnectAttempts = 0;
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
     state.reconnectTimer = null;
   }
   if (state.observerWs) {
-    try { state.observerWs.close(); } catch {}
+    const ws = state.observerWs;
     state.observerWs = null;
+    ws.close();
   }
 }
 
-async function connectObserverSocket() {
-  disconnectObserverSocket();
-  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let url = `${wsProto}//${location.host}/ws/observer`;
-  if (state.authRequired) {
-    const tok = await getOperatorIdToken(false);
-    if (!tok) return;
-    url += `?idToken=${encodeURIComponent(tok)}`;
+function scheduleReconnect(generation) {
+  if (generation !== state.observerGeneration || state.reconnectTimer) return;
+  if (state.reconnectAttempts >= MAX_RECONNECTS) {
+    observerStatus('Offline', true);
+    return;
   }
+  observerStatus('Reconnecting…');
+  const delay = 1000 * 2 ** state.reconnectAttempts++ + Math.random() * 500;
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    connectObserverSocket(true);
+  }, delay);
+}
 
-  const ws = new WebSocket(url);
+// Browsers don't expose the HTTP status of a rejected WebSocket upgrade.
+// Probe the operator API on reconnect; operatorFetch refreshes once on 401.
+async function loadOperatorSnapshot(generation) {
+  const res = await operatorFetch('/api/snapshot', { cache: 'no-store', signal: AbortSignal.timeout(12000) });
+  if (generation !== state.observerGeneration) return false;
+  if (res.status === 401 || res.status === 403) {
+    showAuthGate({
+      error: res.status === 401 ? 'Session expired. Please sign in again.' : 'This Google account is not authorized.',
+      allowSwitch: true
+    });
+    return false;
+  }
+  if (!res.ok) throw new Error(`Snapshot unavailable (${res.status})`);
+  const snap = await res.json();
+  if (generation !== state.observerGeneration) return false;
+  applySnapshot(snap);
+  return snap;
+}
+
+async function connectObserverSocket(reconcile = false) {
+  const generation = ++state.observerGeneration;
+  observerStatus(reconcile ? 'Reconnecting…' : 'Connecting…');
+  let ws;
+  try {
+    if (reconcile && !await loadOperatorSnapshot(generation)) return;
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let url = `${wsProto}//${location.host}/ws/observer`;
+    const token = await getOperatorIdToken();
+    if (generation !== state.observerGeneration) return;
+    if (state.authRequired && !token) {
+      showAuthGate({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+    if (token) url += `?idToken=${encodeURIComponent(token)}`;
+    ws = new WebSocket(url);
+  } catch (err) {
+    if (generation !== state.observerGeneration) return;
+    if (['auth/user-disabled', 'auth/user-token-expired', 'auth/invalid-user-token'].includes(err.code)) {
+      showAuthGate({ error: 'Session expired. Please sign in again.', allowSwitch: true });
+    } else {
+      scheduleReconnect(generation);
+    }
+    return;
+  }
   state.observerWs = ws;
-
-  ws.addEventListener('open', () => {
-    els.liveIndicator.classList.remove('disconnected');
-    els.liveText.textContent = 'Live';
-  });
+  let syncedAt = null;
+  const deadline = setTimeout(() => {
+    if (state.observerWs !== ws) return;
+    state.observerWs = null;
+    ws.close();
+    scheduleReconnect(generation);
+  }, 12000);
 
   ws.addEventListener('message', (ev) => {
+    if (state.observerWs !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.event === 'snapshot' && msg.data) {
       applySnapshot(msg.data);
+      clearTimeout(deadline);
+      syncedAt ??= Date.now();
+      observerStatus('Live');
     } else if (msg.event === 'room.updated' && msg.data) {
       upsertRoom(msg.data);
     } else if (msg.event === 'room.deleted' && msg.data?.id) {
@@ -365,12 +435,19 @@ async function connectObserverSocket() {
   });
 
   ws.addEventListener('close', () => {
+    clearTimeout(deadline);
     if (state.observerWs !== ws) return;
-    els.liveIndicator.classList.add('disconnected');
-    els.liveText.textContent = 'Reconnecting…';
-    state.reconnectTimer = setTimeout(() => connectObserverSocket(), 2500);
+    state.observerWs = null;
+    // A rapid open/snapshot/close loop must also exhaust the retry budget.
+    if (syncedAt && Date.now() - syncedAt >= 30000) state.reconnectAttempts = 0;
+    scheduleReconnect(generation);
   });
 }
+
+$('retryObserver').addEventListener('click', () => {
+  disconnectObserverSocket();
+  connectObserverSocket(true);
+});
 
 function applySnapshot(snap) {
   if (Array.isArray(snap.agents)) state.agents = snap.agents;
@@ -2051,22 +2128,17 @@ document.addEventListener('keydown', (event) => {
 
 /* --- Bootstrap & Firebase Sign-In --- */
 async function bootstrapAuthorizedSession() {
-  const res = await operatorFetch('/api/snapshot');
-  if (res.status === 403) {
-    const err = await res.json().catch(() => ({ error: 'This Google account is not authorized.' }));
-    showAuthGate({ error: err.error, allowSwitch: true });
-    return;
+  disconnectObserverSocket();
+  const generation = state.observerGeneration;
+  try {
+    const snap = await loadOperatorSnapshot(generation);
+    if (!snap || generation !== state.observerGeneration) return;
+    showWorkspace(snap.operator?.email || state.currentUser?.email || null);
+    syncRoute();
+    connectObserverSocket();
+  } catch {
+    if (generation === state.observerGeneration) showAuthGate({ error: 'Could not load Studio. Reload to retry.' });
   }
-  if (res.status === 401) {
-    const err = await res.json().catch(() => ({ error: 'Session expired. Please sign in again.' }));
-    showAuthGate({ error: err.error });
-    return;
-  }
-  const snap = await res.json();
-  applySnapshot(snap);
-  showWorkspace(snap.operator?.email || state.currentUser?.email || null);
-  syncRoute();
-  connectObserverSocket();
 }
 
 async function init() {
