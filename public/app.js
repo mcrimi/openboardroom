@@ -746,7 +746,7 @@ function renderProgress(room) {
         notes.push(`<div>${peer} needs ${task.handoffPhase === 'auth_required' ? 'authorization' : 'input'}. ${escapeHtml(reason || '')}</div>`);
         continue;
       }
-      if (task.state !== 'TASK_STATE_WORKING' && !['picked_up', 'progress'].includes(task.handoffPhase)) continue;
+      if (task.metadata?.expectReply === false || (task.state !== 'TASK_STATE_WORKING' && !['picked_up', 'progress'].includes(task.handoffPhase))) continue;
       const silence = (Date.now() - Date.parse(task.lastActivityAt)) / 1000;
       const stale = silence >= 300;
       if (!stale && (!(silence >= 90) || task.handoffPhase === 'queued')) continue;
@@ -900,7 +900,7 @@ function renderRoomBanners(room) {
   if (room.paused) {
     const pausedMin = room.pausedAt ? Math.floor((Date.now() - new Date(room.pausedAt).getTime()) / 60000) : 0;
     const expiryHint = pausedMin >= 10
-      ? ' Agents may have timed out. After resuming, ask offline peers to call wait() on OpenBoardroom.'
+      ? ' Agents may have timed out. After resuming, ask offline MCP peers to call wait() on OpenBoardroom.'
       : '';
     parts.push(`
       <div class="banner-card paused" role="region" aria-label="Room paused">

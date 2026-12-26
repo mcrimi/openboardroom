@@ -489,7 +489,7 @@ export function humanResumeRoom(store, roomId, { operator, steerNote = '' }) {
     room: serializeRoomForUi(store, room),
     event: ev,
     participantPresence,
-    needsNudge: participantPresence.filter((p) => !p.listening).map((p) => p.id)
+    needsNudge: participantPresence.filter((p) => !p.listening && !isPushBinding(store.getAgent(p.id)?.binding)).map((p) => p.id)
   };
 }
 
@@ -772,6 +772,10 @@ export function normalizeStructuredArtifact(raw = {}, room = null) {
   };
 }
 
+function isPushBinding(binding) {
+  return binding === 'a2a-http' || binding === 'websocket';
+}
+
 function serializeRoomTasks(store, tasks, agentProgress) {
   // A Room heartbeat alone cannot tell us which of two parallel tasks progressed.
   const workingCounts = new Map();
@@ -786,7 +790,7 @@ function serializeRoomTasks(store, tasks, agentProgress) {
       ? agentProgress[task.toAgent]?.updatedAt
       : null;
     const binding = task.targetProtocol || store.getAgent?.(task.toAgent)?.binding;
-    const push = binding === 'a2a-http' || binding === 'websocket';
+    const push = isPushBinding(binding);
     // Dispatch can set WORKING before a remote agent acknowledges anything.
     const pickedUpAt = task.pickedUpAt || task.deliveredAt || null;
     const progressMs = Math.max(...[task.lastProgressAt, heartbeat].map(Date.parse).filter(Number.isFinite));

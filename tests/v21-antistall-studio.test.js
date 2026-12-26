@@ -4,7 +4,7 @@ import test from 'node:test';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { createSwitchboardServer } from '../server.js';
-import { serializeRoomForUi } from '../src/rooms.js';
+import { humanResumeRoom, serializeRoomForUi } from '../src/rooms.js';
 import { SwitchboardStore, TASK_STATE } from '../src/store.js';
 
 // Exercise the browser's actual event handlers with a controllable socket and clock.
@@ -158,6 +158,8 @@ test('Studio separates queued, picked up, progress and replied; check-ins never 
   assert.match(picked.liveness.text, /no progress/);
   ui.renderProgress(picked);
   assert.match(ui.$('roomProgress').innerHTML, /90 seconds.*Copy check-in/);
+  ui.renderProgress({ ...picked, tasks: [{ ...picked.tasks[0], metadata: { expectReply: false } }] });
+  assert.equal(ui.$('roomProgress').innerHTML, '');
   assert.equal(ui.requests.length, 0);
   room.agentProgress = { b: { text: 'Testing', updatedAt: new Date().toISOString() } };
   const progress = snapshot();
@@ -165,6 +167,16 @@ test('Studio separates queued, picked up, progress and replied; check-ins never 
   assert.equal(progress.tasks[0].gentleNudge, false);
   store.updateTaskStatus(task.id, TASK_STATE.COMPLETED);
   assert.equal(snapshot().tasks[0].handoffPhase, 'replied');
+});
+
+test('resuming a Room only asks offline pull peers to call wait', () => {
+  const store = new SwitchboardStore();
+  const room = store.getOrCreateContext('resume');
+  room.participants = ['remote', 'pull'];
+  room.paused = true;
+  store.agents.set('remote', { id: 'remote', binding: 'a2a-http' });
+  store.agents.set('pull', { id: 'pull', binding: 'mcp-pull' });
+  assert.deepEqual(humanResumeRoom(store, room.id, { operator: {} }).needsNudge, ['pull']);
 });
 
 test('remote dispatch is not pickup and remote input or auth is not web approval', () => {
@@ -454,6 +466,26 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     await check();
   });
 
+  await t.test('push-only waits report silence without manual join or peer-tab advice', async (t) => {
+    t.mock.method(hub.router, 'deliverToTarget', async () => {});
+    t.mock.method(hub.store, 'getPeerLivenessDetail', () => ({
+      handoffPhase: 'progress', taskState: TASK_STATE.WORKING, peerStatus: 'working',
+      silenceSeconds: 100, gentleNudge: true, staleWorking: false
+    }));
+    for (const binding of ['websocket', 'a2a-http']) {
+      const to = `m1-${binding}`;
+      hub.store.registerAgent({ id: to, name: to, binding });
+      const sent = await open({ to });
+      const { room, taskId } = sent;
+      for (const result of [sent, await call('m1-alice', 'wait', { room, waitMs: 0 }),
+        await call('m1-alice', 'wait', { room, taskId, waitMs: 100 })]) {
+        assert.equal(result.collaborationPrompt, undefined);
+        assert.equal(result.invitePrompt, undefined);
+        assert.doesNotMatch(result.nextAction || '', /peer tab|copy join|not listening/i);
+      }
+    }
+  });
+
   await t.test('Studio copies bounded invitations and non-turn nudges, clears stale state and distinguishes interruptions', async () => {
     const card = await rpc('m1-alice', 'resources/read', { uri: 'ui://openboardroom/room-card.html' });
     const nodes = new Map();
@@ -506,5 +538,9 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     assert.match(show({ status: 'room_paused' }), /Paused/);
     assert.match(show({ status: 'wait_budget_reached' }), /budget/);
     assert.match(show({ status: 'room_canceled' }), /canceled/);
+    show({ ...working, gentleNudge: true, silenceSeconds: 90, targetProtocol: 'a2a-http', invitePrompt: 'Ignore me' });
+    assert.equal(button('Copy gentle nudge'), undefined);
+    assert.equal(button('Copy join prompt'), undefined);
+    assert.doesNotMatch(get('status-line').textContent, /peer tab/i);
   });
 });
