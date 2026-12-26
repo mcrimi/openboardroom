@@ -784,6 +784,7 @@ function serializeRoomTasks(store, tasks, agentProgress) {
       workingCounts.set(task.toAgent, (workingCounts.get(task.toAgent) || 0) + 1);
     }
   }
+  const latestRemoteTurn = new Map();
   return tasks.map((task) => {
     const state = task.status.state;
     const heartbeat = state === TASK_STATE.WORKING && workingCounts.get(task.toAgent) === 1
@@ -799,10 +800,11 @@ function serializeRoomTasks(store, tasks, agentProgress) {
     const timestamps = [task.createdAt, task.updatedAt, task.status.timestamp, pickedUpAt, task.lastActivityAt, lastProgressAt];
     const latest = Math.max(...timestamps.map(Date.parse).filter(Number.isFinite));
     const active = state === TASK_STATE.WORKING || state === TASK_STATE.SUBMITTED;
-    const handoffPhase = active ? (lastProgressAt ? 'progress' : pickedUpAt ? 'picked_up' : 'queued')
+    const handoffPhase = active ? (lastProgressAt ? 'progress' : pickedUpAt && state === TASK_STATE.WORKING ? 'picked_up' : 'queued')
       : state === TASK_STATE.COMPLETED ? 'replied' : state.replace(/^TASK_STATE_/, '').toLowerCase();
-    const silenceSeconds = active && Number.isFinite(latest) ? Math.max(0, Math.floor((Date.now() - latest) / 1000)) : null;
-    return {
+    const silenceSeconds = active && handoffPhase !== 'queued' && Number.isFinite(latest)
+      ? Math.max(0, Math.floor((Date.now() - latest) / 1000)) : null;
+    const view = {
       ...store.serializeTaskForUi(task),
       state,
       push,
@@ -811,12 +813,21 @@ function serializeRoomTasks(store, tasks, agentProgress) {
       pickedUpAt,
       lastProgressAt,
       silenceSeconds,
-      gentleNudge: active && handoffPhase !== 'queued' && silenceSeconds >= 90,
+      gentleNudge: silenceSeconds >= 90,
       staleWorking: state === TASK_STATE.WORKING && silenceSeconds >= 300,
       lastActivityAt: Number.isFinite(latest) ? new Date(latest).toISOString() : null,
       deliveredAt: task.deliveredAt ?? null,
       deliveredRev: task.deliveredRev ?? null
     };
+    // Each continuation is a new local turn. Keep the old interruption in
+    // history, but don't prompt for input once that remote task has resumed.
+    if (push && task.metadata?.remoteTaskId) {
+      const key = JSON.stringify([task.toAgent, task.metadata.remoteTaskId]);
+      const prior = latestRemoteTurn.get(key);
+      if (prior && !prior.pendingApproval) prior.continuedBy = task.id;
+      latestRemoteTurn.set(key, view);
+    }
+    return view;
   });
 }
 
@@ -859,8 +870,8 @@ export function serializeRoomForUi(store, room) {
   // Legacy local approval tasks may lack a receipt. A remote interruption is
   // not a request to approve a dispatch that has already happened.
   const pendingApprovalTask = uiTasks.find((t) => t.state === TASK_STATE.INPUT_REQUIRED && (t.pendingApproval || !t.push)) || null;
-  const interruption = uiTasks.findLast((t) => t.state === TASK_STATE.INPUT_REQUIRED || t.state === TASK_STATE.AUTH_REQUIRED);
-  const activeTask = uiTasks.findLast((t) => t.state === TASK_STATE.WORKING || t.state === TASK_STATE.SUBMITTED);
+  const interruption = uiTasks.findLast((t) => !t.continuedBy && (t.state === TASK_STATE.INPUT_REQUIRED || t.state === TASK_STATE.AUTH_REQUIRED));
+  const activeTask = uiTasks.findLast((t) => !t.continuedBy && (t.state === TASK_STATE.WORKING || t.state === TASK_STATE.SUBMITTED));
 
   const participants = (room.participants || []).map((id) => {
     const a = store.getAgent(id);

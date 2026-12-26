@@ -728,9 +728,11 @@ function renderProgress(room) {
   $('taskDetails').hidden = !tasks.length;
   $('taskList').innerHTML = tasks.map((task) => {
     const status = (task.handoffPhase || task.state || '').replace(/^TASK_STATE_/, '').replaceAll('_', ' ').toLowerCase();
-    const delivery = task.deliveredRev == null ? '' : ` · picked up at rev ${escapeHtml(task.deliveredRev)}`;
+    const delivery = task.deliveredRev == null ? '' : ` · ${task.push ? 'acknowledged' : 'picked up'} at rev ${escapeHtml(task.deliveredRev)}`;
+    const outcome = task.continuedBy ? ' · continued' : task.expired ? ' · expired' : task.pollBounded ? ' · polling stopped' : '';
+    const artifacts = task.artifacts?.length ? ` · ${task.artifacts.length} artifact${task.artifacts.length === 1 ? '' : 's'}` : '';
     return `<p>${escapeHtml(task.fromAgent)} → ${escapeHtml(task.toAgent)} · ${escapeHtml(status)}
-      <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}</span></p>`;
+      <br><span class="muted">${escapeHtml(task.id)} · ${relativeTime(task.lastActivityAt)}${delivery}${outcome}${artifacts}</span></p>`;
   }).join('');
   const notes = [];
   if (!room.closed && !room.paused) {
@@ -740,6 +742,7 @@ function renderProgress(room) {
       notes.push(`<div><strong>${escapeHtml(id)}</strong> · ${escapeHtml(progress.text)} · ${relativeTime(progress.updatedAt)}</div>`);
     }
     for (const task of tasks) {
+      if (task.continuedBy) continue;
       const peer = escapeHtml(task.toAgent);
       if (['input_required', 'auth_required'].includes(task.handoffPhase) && task.id !== room.pendingApproval?.id) {
         const reason = task.status?.message?.parts?.map((part) => part.text).filter(Boolean).join(' ');
@@ -1956,8 +1959,7 @@ $('discoverForm').addEventListener('submit', async (ev) => {
     const result = await apiJson('/api/agents/discover-card', { method: 'POST', body: JSON.stringify({ url }) });
     if (request !== discoveryRequest || !$('discoverDialog').open) return;
     const { card, selectedInterface: endpoint, skills = [], warnings = [], authSchemes = [] } = result;
-    if (!endpoint?.url || !['1.0', '0.3'].includes(endpoint.protocolVersion)
-        || !['JSONRPC', 'HTTP+JSON'].includes(endpoint.protocolBinding)) {
+    if (!endpoint?.url || !['1.0', '0.3'].includes(endpoint.protocolVersion) || endpoint.protocolBinding !== 'JSONRPC') {
       $('discoverStatus').textContent = 'No supported A2A interface found.';
       return;
     }
@@ -1970,11 +1972,16 @@ $('discoverForm').addEventListener('submit', async (ev) => {
       <div class="cluster"><span class="pill">A2A ${escapeHtml(endpoint.protocolVersion)}</span>
         <span class="pill">${escapeHtml(endpoint.protocolBinding)}</span></div>
       <code>${escapeHtml(endpoint.url)}</code>
+      ${endpoint.tenant ? `<div class="muted small">Tenant: ${escapeHtml(endpoint.tenant)}</div>` : ''}
       <div class="muted small">Skills: ${escapeHtml(skills.map((s) => s.name || s.id).join(', ') || 'None listed')}</div>
       <div class="muted small">Auth: ${escapeHtml(authSchemes.join(', ') || 'None listed')}</div>
       ${warnings.map((w) => `<div class="alert alert-needs small">${escapeHtml(w)}</div>`).join('')}`;
     $('cardHandle').value = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
-    discovered = { cardUrl: result.cardUrl, endpointUrl: endpoint.url, a2aVersion: endpoint.protocolVersion, a2aBinding: endpoint.protocolBinding };
+    discovered = {
+      cardUrl: result.cardUrl, endpointUrl: endpoint.url,
+      a2aVersion: endpoint.protocolVersion, a2aBinding: endpoint.protocolBinding,
+      ...(endpoint.tenant ? { remoteTenant: endpoint.tenant } : {})
+    };
     $('connectCardForm').hidden = false;
     $('discoverStatus').textContent = '';
   } catch {

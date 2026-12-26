@@ -197,6 +197,29 @@ test('remote dispatch is not pickup and remote input or auth is not web approval
   }
 });
 
+test('a resumed remote task clears only its own interruption and retains both local turns', () => {
+  const store = new SwitchboardStore();
+  const room = store.getOrCreateContext('continued');
+  function turn(remoteTaskId, state) {
+    const task = store.createTask({ contextId: room.id, targetProtocol: 'a2a-http', fromAgent: 'a', toAgent: 'b', message: 'Review' }).task;
+    task.metadata = { ...task.metadata, remoteTaskId };
+    store.updateTaskStatus(task.id, state);
+    return task;
+  }
+  turn('release', TASK_STATE.INPUT_REQUIRED);
+  const completion = turn('release', TASK_STATE.COMPLETED);
+  const view = serializeRoomForUi(store, room);
+  assert.equal(view.liveness.kind, 'replied');
+  assert.equal(view.tasks[0].continuedBy, completion.id);
+  assert.equal(view.tasks[0].handoffPhase, 'input_required');
+  const ui = studio();
+  ui.renderProgress(view);
+  assert.equal(ui.$('roomProgress').innerHTML, '');
+  turn('other', TASK_STATE.AUTH_REQUIRED);
+  turn('new', TASK_STATE.COMPLETED);
+  assert.equal(serializeRoomForUi(store, room).liveness.kind, 'auth_required');
+});
+
 const submit = { preventDefault() {} };
 const policyOff = { includeBrief: false, includeBoard: false, includeAttachments: false };
 
@@ -205,7 +228,7 @@ test('discovery ignores replaced cards, escapes remote data and never echoes an 
   const card = {
     card: { name: 'Example <agent>' },
     cardUrl: 'https://peer.example/card',
-    selectedInterface: { protocolVersion: '1.0', protocolBinding: 'JSONRPC', url: 'https://peer.example/rpc' },
+    selectedInterface: { protocolVersion: '1.0', protocolBinding: 'JSONRPC', url: 'https://peer.example/rpc', tenant: 'example' },
     skills: [{ name: '<img>' }], warnings: ['<script>']
   };
   const pending = Promise.withResolvers();
@@ -234,7 +257,7 @@ test('discovery ignores replaced cards, escapes remote data and never echoes an 
   await $('connectCardForm').submit(submit);
   assert.deepEqual(calls[1], ['/v1/agents/register', {
     id: 'new-peer', provider: 'custom', createOnly: true, binding: 'a2a-http', a2aVersion: '1.0', a2aBinding: 'JSONRPC',
-    cardUrl: card.cardUrl, endpointUrl: card.selectedInterface.url, contextPolicy: policyOff, authHeader: 'Bearer example-value'
+    cardUrl: card.cardUrl, endpointUrl: card.selectedInterface.url, remoteTenant: 'example', contextPolicy: policyOff, authHeader: 'Bearer example-value'
   }]);
   assert.equal($('cardAuth').value, '');
   assert.doesNotMatch($('discoverStatus').textContent, /example-value/);
