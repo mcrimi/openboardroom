@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { createSwitchboardServer } from '../server.js';
 import { findMissedHumanInterventions, holdStaleDraft, humanExtendRoomTurns, serializeRoomForUi } from '../src/rooms.js';
 import { SwitchboardStore, TASK_STATE } from '../src/store.js';
@@ -176,4 +178,132 @@ test('the Room retains held, released and superseded drafts without exposing pri
   const restored = serializeRoomForUi(hub.store, room);
   assert.doesNotMatch(JSON.stringify(restored), /@example\.invalid/);
   assert.equal(released.releasedBy, 'operator@example.invalid');
+});
+
+function studio() {
+  const elements = new Map();
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+      addEventListener(name, callback) { this[name] = callback; },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      setAttribute() {},
+      focus() {},
+      scrollIntoView() {},
+      close() {},
+      reset() {}
+    });
+    return elements.get(id);
+  }
+  const mint = element('mint');
+  mint.dataset = { mint: 'antigravity' };
+  const document = {
+    documentElement: { removeAttribute() {} },
+    getElementById: element,
+    querySelector: element,
+    querySelectorAll: (selector) => selector === '[data-mint]' ? [mint] : [],
+    addEventListener() {}
+  };
+  const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  return runInNewContext(`${source}
+    toast = () => {};
+    ({ $, state, renderHeldDrafts, renderProgress, renderRoom, renderShell, formatTranscript,
+       setApi(fn) { apiJson = fn }, setCopy(fn) { copyText = fn } })`, {
+    document, URL, crypto,
+    window: { location: {}, addEventListener() {}, matchMedia: () => ({ matches: false }) },
+    localStorage: { getItem() {}, removeItem() {} },
+    location: { origin: 'http://localhost' },
+    fetch: () => new Promise(() => {})
+  });
+}
+
+test('thread renders escaped text, compact lists, HTTPS links and literal inline code', () => {
+  const { formatTranscript } = studio();
+  const html = formatTranscript('Review <tag> & `https://example.org/<code>`\n- https://example.org/?a=1&b=2.\n* `a < b`\nhttp://example.org "quote"');
+  assert.match(html, /&lt;tag&gt; &amp; <code>https:\/\/example.org\/&lt;code&gt;<\/code>/);
+  assert.match(html, /<ul><li><a href="https:\/\/example.org\/\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">/);
+  assert.match(html, /<\/a>\.<\/li><li><code>a &lt; b<\/code><\/li><\/ul>/);
+  assert.match(html, /&quot;quote&quot;/);
+  assert.equal(html.match(/<a /g).length, 1);
+  assert.doesNotMatch(formatTranscript('https:// / `unclosed` <img> javascript:alert(1)'), /<a |<img>/);
+});
+
+test('same-revision progress preserves a decision form and composer, with a five-minute warning only for working tasks', () => {
+  const { $, state, renderRoom, renderProgress } = studio();
+  const task = { id: 't', state: TASK_STATE.WORKING, toAgent: 'peer', lastActivityAt: new Date(Date.now() - 301000).toISOString() };
+  const room = { id: 'room', revision: 2, tasks: [task], board: {}, events: [], participants: [] };
+  state.rooms = [room];
+  state.route = { roomId: room.id, view: 'room' };
+  renderRoom();
+  assert.match($('roomProgress').innerHTML, /peer .*over 5 minutes/);
+  $('boardContainer').innerHTML = 'editing a decision';
+  $('steerInput').value = 'draft';
+  const now = new Date().toISOString();
+  const update = { ...room, tasks: [{ ...task, lastActivityAt: now }], agentProgress: { peer: { text: '<check>', updatedAt: now } } };
+  state.rooms = [update];
+  renderRoom();
+  assert.match($('roomProgress').innerHTML, /&lt;check&gt;/);
+  assert.doesNotMatch($('roomProgress').innerHTML, /over 5 minutes/);
+  assert.equal($('boardContainer').innerHTML, 'editing a decision');
+  assert.equal($('steerInput').value, 'draft');
+  renderProgress({ ...room, paused: true });
+  assert.equal($('roomProgress').innerHTML, '');
+  renderProgress({ ...room, tasks: [{ ...task, state: TASK_STATE.COMPLETED }] });
+  assert.equal($('roomProgress').innerHTML, '');
+});
+
+test('draft history offers release only for held drafts in open rooms', () => {
+  const { $, renderHeldDrafts } = studio();
+  const heldDrafts = ['held', 'released', 'superseded'].map((status) => ({
+    status, id: status, message: '<note>', supersededByRev: status === 'superseded' ? 7 : null
+  }));
+  renderHeldDrafts({ heldDrafts });
+  const html = $('heldDraftsContainer').innerHTML;
+  assert.match(html, /released/);
+  assert.match(html, /superseded by rev 7/);
+  assert.match(html, /&lt;note&gt;/);
+  assert.deepEqual(html.match(/data-release-draft="[^"]+"/g), ['data-release-draft="held"']);
+  renderHeldDrafts({ heldDrafts, closed: true });
+  assert.doesNotMatch($('heldDraftsContainer').innerHTML, /data-release-draft/);
+});
+
+test('sidebar labels use the goal and the targeted join and extension use the selected room', async () => {
+  const ui = studio();
+  const room = { id: 'room_a', brief: { goal: 'Compare <options>' }, revision: 1, canExtendTurns: true };
+  ui.state.rooms = [room];
+  ui.state.route = { view: 'room', roomId: room.id };
+  ui.renderShell();
+  assert.match(ui.$('recentRooms').innerHTML, /href="#room\/room_a".*aria-current="page"/);
+  assert.match(ui.$('recentRooms').innerHTML, /<span>Compare &lt;options&gt;<\/span>/);
+  let prompt;
+  ui.setCopy((text) => { prompt = text; });
+  ui.$('copyRoomJoin').click();
+  assert.match(prompt, /wait\(\{ room: "room_a" \}\)/);
+  const calls = [];
+  ui.setApi(async (url, options) => {
+    calls.push([url, options.method, options.body]);
+    return { room };
+  });
+  await Promise.all([ui.$('extendTurns').click(), ui.$('extendTurns').click()]);
+  assert.deepEqual(calls, [['/api/rooms/room_a/extend-turns', 'POST', '{}']]);
+});
+
+test('one-click registration creates a fresh handle and clears the header, token and snippet on dismissal', async () => {
+  const ui = studio();
+  const calls = [];
+  ui.setApi(async (url, options) => {
+    const payload = JSON.parse(options.body);
+    calls.push({ url, ...payload });
+    return { agent: payload, bearerToken: 'sample' };
+  });
+  await ui.$('mint').click();
+  assert.equal(calls[0].url, '/v1/agents/register');
+  assert.equal(calls[0].provider, 'google');
+  assert.equal(calls[0].binding, 'mcp-pull');
+  assert.equal(ui.$('mintedHeader').textContent, 'Authorization: Bearer sample');
+  ui.$('closeTokenCardBtn').click();
+  for (const id of ['mintedHeader', 'mintedRawToken', 'mintedSnippetPre']) assert.equal(ui.$(id).textContent, '');
+  assert.equal(ui.state.mintedSecret, null);
+  await ui.$('mint').click();
+  assert.notEqual(calls[0].id, calls[1].id);
 });
