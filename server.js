@@ -658,7 +658,7 @@ export function createSwitchboardServer({
           const draft = room.heldDrafts.find((d) => d.id === body.draftId && d.status === 'held');
           if (!draft) return sendJson(res, 404, { error: 'Held draft not found.' });
           draft.status = 'released';
-          draft.releasedBy = auth.user.email || auth.user.uid;
+          draft.releasedBy = 'human-operator';
           draft.releasedAt = new Date().toISOString();
           appendRoomEvent(store, room, {
             type: 'draft.released',

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createSwitchboardServer } from '../server.js';
-import { findMissedHumanInterventions, humanExtendRoomTurns, serializeRoomForUi } from '../src/rooms.js';
-import { SwitchboardStore } from '../src/store.js';
+import { findMissedHumanInterventions, holdStaleDraft, humanExtendRoomTurns, serializeRoomForUi } from '../src/rooms.js';
+import { SwitchboardStore, TASK_STATE } from '../src/store.js';
 
 test('extend-turns requires the owning operator and an empty body', async (t) => {
   const hub = createSwitchboardServer({
@@ -93,4 +93,87 @@ test('extension cannot reopen closed Rooms or override other circuit breakers', 
     assert.throws(() => humanExtendRoomTurns(store, room.id, { operator }), { httpStatus: 409 });
     assert.deepEqual(room, before);
   }
+});
+
+test('Room activity reflects task-specific delivery and progress, not other agents, Rooms or operator revisions', () => {
+  const store = new SwitchboardStore();
+  const room = store.getOrCreateContext('activity');
+  const createTask = (toAgent, contextId = room.id) =>
+    store.createTask({ contextId, fromAgent: 'sender', toAgent, message: 'Check progress' }).task;
+  const working = createTask('worker');
+  const other = createTask('peer');
+  const waiting = createTask('approver');
+  createTask('worker', 'another-room');
+  store.updateTaskStatus(working.id, TASK_STATE.WORKING);
+  store.updateTaskStatus(other.id, TASK_STATE.WORKING);
+  store.updateTaskStatus(waiting.id, TASK_STATE.INPUT_REQUIRED);
+  const old = new Date(Date.now() - 6 * 60_000).toISOString();
+  const recent = new Date().toISOString();
+  for (const task of [working, other]) {
+    task.createdAt = task.updatedAt = task.status.timestamp = task.lastActivityAt = old;
+    task.deliveredAt = task.deliveredRev = null;
+  }
+  working.deliveredAt = old;
+  working.deliveredRev = 2;
+  room.agentProgress = { worker: { text: 'Checking results', updatedAt: recent, privateData: 'not-for-ui' } };
+  const view = serializeRoomForUi(store, room);
+  assert.deepEqual(view.agentProgress, { worker: { text: 'Checking results', updatedAt: recent } });
+  assert.equal(view.tasks.length, 3);
+  assert.equal(view.tasks[0].state, TASK_STATE.WORKING);
+  assert.equal(view.tasks[0].status.state, TASK_STATE.WORKING);
+  assert.equal(view.tasks[0].lastActivityAt, recent);
+  assert.equal(view.tasks[0].deliveredAt, old);
+  assert.equal(view.tasks[0].deliveredRev, 2);
+  assert.equal(view.tasks[0].history[0].parts[0].text, 'Check progress');
+  assert.equal(view.tasks[1].lastActivityAt, old);
+  assert.equal(view.tasks[1].deliveredAt, null);
+  assert.equal(view.tasks[1].deliveredRev, null);
+  assert.deepEqual(view.pendingApproval, view.tasks[2]);
+  assert.equal(view.pendingApproval.state, TASK_STATE.INPUT_REQUIRED);
+
+  const parallel = createTask('worker');
+  store.updateTaskStatus(parallel.id, TASK_STATE.WORKING);
+  parallel.createdAt = parallel.updatedAt = parallel.status.timestamp = parallel.deliveredAt = old;
+  parallel.lastActivityAt = recent;
+  const concurrent = serializeRoomForUi(store, room);
+  assert.equal(concurrent.tasks[0].lastActivityAt, old);
+  assert.equal(concurrent.tasks[3].lastActivityAt, recent);
+  delete room.agentProgress;
+  assert.deepEqual(serializeRoomForUi(store, room).agentProgress, {});
+});
+
+test('the Room retains held, released and superseded drafts without exposing private release metadata', async (t) => {
+  const hub = createSwitchboardServer({ authEnabled: false, useFirestore: false });
+  const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
+  t.after(() => hub.stop());
+  const room = hub.store.getOrCreateContext('drafts');
+  const draft = (message) => holdStaleDraft(hub.store, room, { authorId: 'worker', basedOnRevision: 0, message });
+  const held = draft('Held text');
+  const released = draft('Released text');
+  const replaced = draft('Replaced text');
+  replaced.status = 'superseded';
+  replaced.supersededAt = new Date().toISOString();
+  replaced.supersededByRev = 3;
+
+  const release = (draftId) => fetch(`http://127.0.0.1:${port}/api/rooms/drafts/release-draft`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ draftId })
+  });
+  const response = await release(released.id);
+  assert.equal(response.status, 200);
+  const { room: view } = await response.json();
+  assert.deepEqual(view.heldDrafts.map((d) => d.status), ['held', 'released', 'superseded']);
+  assert.equal(view.heldDrafts[0].id, held.id);
+  assert.equal(view.heldDrafts[1].releasedAt, released.releasedAt);
+  assert.equal(view.heldDrafts[2].supersededAt, replaced.supersededAt);
+  assert.equal(view.heldDrafts[2].supersededByRev, 3);
+  assert.equal(view.events.at(-1).type, 'draft.released');
+  assert.equal((await release(released.id)).status, 404);
+  assert.equal((await release(replaced.id)).status, 404);
+  assert.equal(room.revision, view.revision);
+
+  // Simulate pre-upgrade persisted release metadata.
+  released.releasedBy = room.events.at(-1).payload.releasedBy = 'operator@example.invalid';
+  const restored = serializeRoomForUi(hub.store, room);
+  assert.doesNotMatch(JSON.stringify(restored), /@example\.invalid/);
+  assert.equal(released.releasedBy, 'operator@example.invalid');
 });

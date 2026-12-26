@@ -38,6 +38,7 @@ export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = nul
   if (ctx.artifactProposal === undefined) ctx.artifactProposal = null;
   if (typeof ctx.contextRequestsUsed !== 'number') ctx.contextRequestsUsed = 0;
   if (!ctx.agentSeenRevision || typeof ctx.agentSeenRevision !== 'object') ctx.agentSeenRevision = {};
+  if (!ctx.agentProgress || typeof ctx.agentProgress !== 'object' || Array.isArray(ctx.agentProgress)) ctx.agentProgress = {};
   if (ctx.pendingHumanQuestion === undefined) ctx.pendingHumanQuestion = null;
   if (ctx.inviteCode === undefined) ctx.inviteCode = null;
   if (ctx.inviteExpiresAt === undefined) ctx.inviteExpiresAt = null;
@@ -771,12 +772,68 @@ export function normalizeStructuredArtifact(raw = {}, room = null) {
   };
 }
 
+function serializeRoomTasks(store, tasks, agentProgress) {
+  // A Room heartbeat alone cannot tell us which of two parallel tasks progressed.
+  const workingCounts = new Map();
+  for (const task of tasks) {
+    if (task.status.state === TASK_STATE.WORKING) {
+      workingCounts.set(task.toAgent, (workingCounts.get(task.toAgent) || 0) + 1);
+    }
+  }
+  return tasks.map((task) => {
+    const state = task.status.state;
+    const heartbeat = state === TASK_STATE.WORKING && workingCounts.get(task.toAgent) === 1
+      ? agentProgress[task.toAgent]?.updatedAt
+      : null;
+    const timestamps = [task.createdAt, task.updatedAt, task.status.timestamp, task.deliveredAt, task.lastActivityAt, heartbeat];
+    const latest = Math.max(...timestamps.map(Date.parse).filter(Number.isFinite));
+    return {
+      ...store.serializeTaskForUi(task),
+      state,
+      lastActivityAt: Number.isFinite(latest) ? new Date(latest).toISOString() : null,
+      deliveredAt: task.deliveredAt ?? null,
+      deliveredRev: task.deliveredRev ?? null
+    };
+  });
+}
+
+function serializeDraftForUi(draft) {
+  return {
+    id: draft.id,
+    taskId: draft.taskId,
+    authorId: draft.authorId,
+    basedOnRevision: draft.basedOnRevision,
+    currentRevisionAtHold: draft.currentRevisionAtHold,
+    message: draft.message,
+    boardOps: draft.boardOps,
+    reason: draft.reason,
+    status: draft.status,
+    createdAt: draft.createdAt,
+    releasedAt: draft.releasedAt ?? null,
+    supersededAt: draft.supersededAt ?? null,
+    supersededByRev: draft.supersededByRev ?? null
+  };
+}
+
+function serializeRoomEventForUi(event) {
+  // Older Rooms used the operator's email as the event author or draft releaser.
+  if (event.authorRole === 'human_operator') return { ...event, authorId: 'human-operator' };
+  if (event.type === 'draft.released') {
+    return { ...event, payload: { ...event.payload, releasedBy: 'human-operator' } };
+  }
+  return event;
+}
+
 export function serializeRoomForUi(store, room) {
   ensureRoomFields(room);
+  const agentProgress = Object.fromEntries(Object.entries(room.agentProgress)
+    .filter(([, progress]) => typeof progress?.text === 'string' && typeof progress.updatedAt === 'string')
+    .map(([id, { text, updatedAt }]) => [id, { text, updatedAt }]));
   const tasks = Array.from(store.tasks.values())
     .filter((t) => t.contextId === room.id)
     .sort((a, b) => a.createdAtMs - b.createdAtMs);
-  const pendingApprovalTask = tasks.find((t) => t.status.state === TASK_STATE.INPUT_REQUIRED) || null;
+  const uiTasks = serializeRoomTasks(store, tasks, agentProgress);
+  const pendingApprovalTask = uiTasks.find((t) => t.state === TASK_STATE.INPUT_REQUIRED) || null;
   const activeTask = tasks.slice().reverse().find((t) => t.status.state === TASK_STATE.WORKING || t.status.state === TASK_STATE.SUBMITTED) || null;
 
   const participants = (room.participants || []).map((id) => {
@@ -802,7 +859,7 @@ export function serializeRoomForUi(store, room) {
   if (room.closed) {
     liveness = { kind: 'closed', text: `Finished (${room.artifact?.status || 'done'})` };
   } else if (room.paused) {
-    liveness = { kind: 'paused', text: `Paused by ${room.pausedBy || 'you'}` };
+    liveness = { kind: 'paused', text: 'Paused by you' };
   } else if (pendingApprovalTask) {
     liveness = { kind: 'approval', text: `Approval needed for ${pendingApprovalTask.toAgent}` };
   } else if (room.pendingHumanQuestion) {
@@ -815,7 +872,7 @@ export function serializeRoomForUi(store, room) {
     } else if (targetP !== 'listening') {
       liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — ask it to call wait()` };
     } else {
-      liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
+      liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Queued for ${activeTask.toAgent}` };
     }
   } else {
     const listeningPeer = participants.find((p) => p.listening);
@@ -839,7 +896,7 @@ export function serializeRoomForUi(store, room) {
     halted: Boolean(room.halted),
     haltedReason: room.haltedReason || null,
     paused: room.paused,
-    pausedBy: room.pausedBy,
+    pausedBy: room.pausedBy ? 'you' : null,
     pausedAt: room.pausedAt,
     closed: Boolean(room.closed),
     closedBy: room.closedBy || null,
@@ -858,12 +915,13 @@ export function serializeRoomForUi(store, room) {
     openBoardItems: getOpenBoardItems(room),
     artifact: room.artifact,
     artifactProposal: room.artifactProposal,
-    heldDrafts: room.heldDrafts.filter((d) => d.status === 'held'),
-    pendingApproval: pendingApprovalTask ? store.serializeTaskForUi(pendingApprovalTask) : null,
+    heldDrafts: room.heldDrafts.map(serializeDraftForUi),
+    pendingApproval: pendingApprovalTask,
     pendingHumanQuestion: room.pendingHumanQuestion,
     agentSeenRevision: room.agentSeenRevision,
-    events: room.events.slice(-120),
-    tasks: tasks.map((t) => store.serializeTaskForUi(t)),
+    agentProgress,
+    events: room.events.slice(-120).map(serializeRoomEventForUi),
+    tasks: uiTasks,
     inviteCode: room.inviteCode,
     retentionDays: room.retentionDays,
     createdAt: room.createdAt,
