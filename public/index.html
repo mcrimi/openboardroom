@@ -145,11 +145,8 @@
           <!-- Decision Board -->
           <section class="surface" aria-labelledby="boardHeading">
             <div class="row-between section-head">
-              <div>
-                <h2 id="boardHeading">Decision Board</h2>
-                <p class="muted small">Settled decisions stay pinned above the conversation. Lock any open point in one click.</p>
-              </div>
-              <button type="button" id="addHumanDecisionBtn" class="btn btn-secondary btn-sm">+ Add decision</button>
+              <h1 id="boardHeading">Decision Board</h1>
+              <button type="button" id="addHumanDecisionBtn" class="btn btn-primary btn-sm">+ Add decision</button>
             </div>
             <div id="boardContainer" class="board-sections"></div>
           </section>
@@ -243,7 +240,8 @@
           <textarea
             id="steerInput"
             rows="1"
-            placeholder="Steer both agents… (Enter to send, Shift+Enter for newline · press S to focus)"
+            placeholder="Send guidance to both agents…"
+            title="Enter to send · Shift+Enter for a new line · S to focus"
           ></textarea>
           <div class="conductor-actions">
             <span id="steerStatus" class="muted small" aria-live="polite"></span>

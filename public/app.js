@@ -642,7 +642,7 @@ function renderRoom() {
     const cls = p.presence === 'listening' ? 'pill-live' : '';
     const seen = p.seenRevision ? ` · Seen rev ${p.seenRevision}` : '';
     const model = p.model ? ` (${p.model})` : '';
-    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(p.id)}${p.simulated ? ' · Demo' : ''}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span>`;
+    return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span><span><strong>${escapeHtml(p.id)}</strong>${p.simulated ? ' · Demo' : ''}${escapeHtml(model)} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span></span>`;
   }).join('') + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
 
   // Priority Banners
@@ -677,7 +677,7 @@ function renderRoom() {
   els.steerInput.disabled = Boolean(room.closed);
   els.steerInput.placeholder = room.closed
     ? 'This Room is finished. Use "New room from brief" above to continue.'
-    : 'Steer both agents… (Enter to send, Shift+Enter for newline · press S to focus)';
+    : 'Send guidance to both agents…';
 }
 
 function copyJoinPrompt() {
@@ -859,7 +859,7 @@ function renderBoard(room) {
   let html = '';
 
   if (youDecided.length > 0) {
-    html += `<div><h3 class="board-group-label">You decided (${youDecided.length})</h3><div class="stack-sm">`;
+    html += `<div><h2 class="board-group-label">You decided (${youDecided.length})</h2><div class="stack-sm">`;
     for (const d of youDecided) {
       html += `
         <div class="board-item human-decided">
@@ -875,7 +875,7 @@ function renderBoard(room) {
   }
 
   if (agreed.length > 0) {
-    html += `<div><h3 class="board-group-label">Agreed (${agreed.length})</h3><div class="stack-sm">`;
+    html += `<div><h2 class="board-group-label">Agreed (${agreed.length})</h2><div class="stack-sm">`;
     for (const d of agreed) {
       html += `
         <div class="board-item">
@@ -890,7 +890,7 @@ function renderBoard(room) {
   }
 
   if (openDecisions.length + openDisputes.length > 0) {
-    html += `<div><h3 class="board-group-label">Open &amp; Disputed (${openDecisions.length + openDisputes.length})</h3><div class="stack-sm">`;
+    html += `<div><h2 class="board-group-label">Open &amp; Disputed (${openDecisions.length + openDisputes.length})</h2><div class="stack-sm">`;
     for (const d of openDecisions) {
       html += `
         <div class="board-item" data-open-item="${escapeHtml(d.id)}">
@@ -926,7 +926,7 @@ function renderBoard(room) {
   }
 
   if (closed.length) {
-    html += `<div><h3 class="board-group-label">Withdrawn &amp; resolved (${closed.length})</h3><div class="stack-sm">`;
+    html += `<div class="board-history"><h2 class="board-group-label">Withdrawn &amp; resolved (${closed.length})</h2><div class="stack-sm">`;
     for (const item of closed) {
       const attribution = item.status === 'withdrawn'
         ? `Withdrawn by ${item.proposedBy}`
