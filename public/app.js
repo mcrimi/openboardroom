@@ -418,11 +418,7 @@ async function connectObserverSocket(reconcile = false) {
       }
       refreshHomeAndRender();
     } else if (msg.event === 'agent.updated' && msg.data) {
-      const idx = state.agents.findIndex((a) => a.id === msg.data.id);
-      if (idx >= 0) state.agents[idx] = msg.data;
-      else state.agents.push(msg.data);
-      renderNavBadges();
-      renderCurrentView();
+      upsertAgent(msg.data);
     } else if (msg.event === 'agent.removed' && msg.data?.id) {
       state.agents = state.agents.filter((a) => a.id !== msg.data.id);
       renderNavBadges();
@@ -458,6 +454,14 @@ function applySnapshot(snap) {
   if (snap.endpoints) state.endpoints = snap.endpoints;
   if (snap.persistenceKind) state.persistenceKind = snap.persistenceKind;
   if (snap.currentServerVersion) state.currentServerVersion = snap.currentServerVersion;
+  renderNavBadges();
+  renderCurrentView();
+}
+
+function upsertAgent(agent) {
+  const idx = state.agents.findIndex((a) => a.id === agent.id);
+  if (idx >= 0) state.agents[idx] = agent;
+  else state.agents.push(agent);
   renderNavBadges();
   renderCurrentView();
 }
@@ -1853,6 +1857,7 @@ function renderAgents() {
           ${a.revoked ? `<span class="pill pill-danger">Token revoked</span>` : ''}
           ${a.policy?.requireHumanApproval ? `<span class="pill pill-needs">Approval gated</span>` : ''}
           ${remote && a.hasAuthHeader ? '<span class="pill">Auth configured</span>' : ''}
+          ${remote ? `<span class="pill">${sectionKeys.some((key) => a.contextPolicy?.[key]) ? 'Extra context on' : 'Extra context off'}</span>` : ''}
         </div>
         ${a.staleTools ? `<div class="alert alert-needs small">Stale tool version (${escapeHtml(a.toolVersion)} vs ${escapeHtml(state.currentServerVersion)}). Reload MCP in this client.</div>` : ''}
         <div class="cluster">
@@ -1978,6 +1983,7 @@ $('discoverForm').addEventListener('submit', async (ev) => {
       ${warnings.map((w) => `<div class="alert alert-needs small">${escapeHtml(w)}</div>`).join('')}`;
     $('cardHandle').value = name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
     discovered = {
+      name, description: card.description, skills,
       cardUrl: result.cardUrl, endpointUrl: endpoint.url,
       a2aVersion: endpoint.protocolVersion, a2aBinding: endpoint.protocolBinding,
       ...(endpoint.tenant ? { remoteTenant: endpoint.tenant } : {})
@@ -2018,6 +2024,7 @@ $('connectCardForm').addEventListener('submit', async (ev) => {
     const res = await apiJson('/v1/agents/register', { method: 'POST', body: JSON.stringify(payload) });
     if (request !== discoveryRequest || !$('discoverDialog').open) return;
     $('discoverDialog').close();
+    upsertAgent(res.agent);
     revealToken(res.agent.id, res.bearerToken);
     toast(`Registered ${res.agent.id}. Extra context is off.`);
   } catch {
@@ -2111,7 +2118,7 @@ $('contextForm').addEventListener('submit', async (ev) => {
     });
     if (request !== previewRequest || !$('contextDialog').open) return;
     if (agent?.id !== id) throw new Error();
-    state.agents = state.agents.map((a) => a.id === id ? agent : a);
+    upsertAgent(agent);
     $('contextDialog').close();
     toast(`Saved sharing settings for ${id}`);
   } catch {

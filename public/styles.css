@@ -679,6 +679,7 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.45); }
 .modal-inner { padding: 20px 22px; display: flex; flex-direction: column; gap: 14px; }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; }
 #cardSummary, #contextPeer { overflow-wrap: anywhere; }
+#contextForm { gap: 12px; }
 #previewText { max-height: 30dvh; overflow: auto; }
 #previewRoom { min-width: 0; max-width: 100%; }
 #contextStatus:empty, #discoverStatus:empty { display: none; }

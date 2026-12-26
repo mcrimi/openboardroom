@@ -226,7 +226,7 @@ const policyOff = { includeBrief: false, includeBoard: false, includeAttachments
 test('discovery ignores replaced cards, escapes remote data and never echoes an Authorization value', async () => {
   const { $, state, setApi } = studio();
   const card = {
-    card: { name: 'Example <agent>' },
+    card: { name: 'Example <agent>', description: 'Review a handoff' },
     cardUrl: 'https://peer.example/card',
     selectedInterface: { protocolVersion: '1.0', protocolBinding: 'JSONRPC', url: 'https://peer.example/rpc', tenant: 'example' },
     skills: [{ name: '<img>' }], warnings: ['<script>']
@@ -256,11 +256,15 @@ test('discovery ignores replaced cards, escapes remote data and never echoes an 
   $('cardAuth').value = 'Bearer example-value';
   await $('connectCardForm').submit(submit);
   assert.deepEqual(calls[1], ['/v1/agents/register', {
+    name: card.card.name, description: card.card.description, skills: card.skills,
     id: 'new-peer', provider: 'custom', createOnly: true, binding: 'a2a-http', a2aVersion: '1.0', a2aBinding: 'JSONRPC',
     cardUrl: card.cardUrl, endpointUrl: card.selectedInterface.url, remoteTenant: 'example', contextPolicy: policyOff, authHeader: 'Bearer example-value'
   }]);
   assert.equal($('cardAuth').value, '');
   assert.doesNotMatch($('discoverStatus').textContent, /example-value/);
+  setApi(async () => ({ agent: { id: 'new-peer', binding: 'a2a-http', contextPolicy: policyOff } }));
+  await $('connectCardForm').submit(submit);
+  assert.equal(state.agents.at(-1).id, 'new-peer', 'roster updates even without an observer event');
 });
 
 test('sharing requires a matching preview and consent, invalidated by edits; opt-out needs no preview', async () => {
