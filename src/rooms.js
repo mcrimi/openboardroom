@@ -21,8 +21,8 @@ export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = nul
   }
   if (!ctx.board) {
     ctx.board = {
-      decisions: [], // { id: 'D1', text, proposedBy, acceptedBy, decidedBy, status: 'proposed'|'agreed'|'you_decided', sourceRev, evidenceFlagged }
-      disputes: [],  // { id: 'Q1', text, raisedBy, positions: { [agent]: text }, status: 'open'|'resolved'|'you_decided', sourceRev }
+      decisions: [], // D items: proposed, disputed, agreed, withdrawn or you_decided
+      disputes: [],  // Q items: open, resolved or you_decided; optionally linked by refDecisionId
       abandonedRanges: []
     };
   }
@@ -177,8 +177,14 @@ export function holdStaleDraft(store, room, { taskId = null, authorId, basedOnRe
   return draft;
 }
 
+function resolveDispute(dispute, authorId, resolution) {
+  dispute.status = 'resolved';
+  dispute.resolvedBy = authorId;
+  dispute.resolution = resolution;
+}
+
 /**
- * Applies optional atomic `boardOps` (`propose`, `accept`, `dispute`) from an agent turn.
+ * Applies optional `boardOps` from an agent turn.
  * Invalid ops never block message delivery — errors are returned separately so the
  * room degrades gracefully even on weaker models.
  */
@@ -190,10 +196,11 @@ export function applyBoardOps(room, authorId, ops) {
 
   for (const op of ops.slice(0, 12)) {
     if (!op || typeof op !== 'object') {
-      errors.push({ op, error: 'Each boardOp must be an object with { op: "propose" | "accept" | "dispute" }.' });
+      errors.push({ op, error: 'Each boardOp must be an object with an "op" field.' });
       continue;
     }
     const kind = String(op.op || '').toLowerCase();
+    const targetId = String(op.id || '').trim().toUpperCase();
     if (kind === 'propose') {
       const text = String(op.text || '').trim().slice(0, 400);
       if (!text) {
@@ -213,11 +220,32 @@ export function applyBoardOps(room, authorId, ops) {
       };
       room.board.decisions.push(item);
       applied.push({ op: 'propose', id, status: 'proposed' });
-    } else if (kind === 'accept') {
-      const targetId = String(op.id || '').trim().toUpperCase();
+    } else if (kind === 'withdraw' || kind === 'accept') {
       const item = room.board.decisions.find((d) => d.id === targetId);
       if (!item) {
         errors.push({ op, error: `Decision '${targetId}' not found.` });
+        continue;
+      }
+      if (item.status === 'withdrawn') {
+        errors.push({ op, error: `Decision '${item.id}' was withdrawn.` });
+        continue;
+      }
+      if (kind === 'withdraw') {
+        if (item.proposedBy !== authorId) {
+          errors.push({ op, error: `Only the proposer can withdraw '${item.id}'.` });
+          continue;
+        }
+        if (item.acceptedBy || (item.status !== 'proposed' && item.status !== 'disputed')) {
+          errors.push({ op, error: `Cannot withdraw ${item.status} decision '${item.id}'.` });
+          continue;
+        }
+        item.status = 'withdrawn';
+        for (const q of room.board.disputes) {
+          if (q.refDecisionId === item.id && q.status === 'open') {
+            resolveDispute(q, authorId, `Decision ${item.id} withdrawn.`);
+          }
+        }
+        applied.push({ op: kind, id: item.id, status: item.status });
         continue;
       }
       if (item.status === 'you_decided') {
@@ -231,8 +259,22 @@ export function applyBoardOps(room, authorId, ops) {
       item.status = 'agreed';
       item.acceptedBy = authorId;
       applied.push({ op: 'accept', id: item.id, status: 'agreed' });
+    } else if (kind === 'resolve') {
+      const dispute = room.board.disputes.find((q) => q.id === targetId);
+      if (!dispute || dispute.status !== 'open') {
+        errors.push({ op, error: `Open dispute '${targetId}' not found.` });
+        continue;
+      }
+      resolveDispute(dispute, authorId, String(op.text || '').trim().slice(0, 400));
+      applied.push({ op: kind, id: dispute.id, status: dispute.status });
+
+      // Closing the last objection is not itself an acceptance of the proposal.
+      const parent = room.board.decisions.find((d) => d.id === dispute.refDecisionId);
+      if (parent?.status === 'disputed' &&
+          !room.board.disputes.some((q) => q.refDecisionId === parent.id && q.status === 'open')) {
+        parent.status = parent.acceptedBy ? 'agreed' : 'proposed';
+      }
     } else if (kind === 'dispute') {
-      const targetId = op.id ? String(op.id).trim().toUpperCase() : null;
       const text = String(op.text || op.reason || '').trim().slice(0, 400);
       if (!text) {
         errors.push({ op, error: 'dispute requires non-empty "text".' });
@@ -241,6 +283,10 @@ export function applyBoardOps(room, authorId, ops) {
       if (targetId) {
         const dec = room.board.decisions.find((d) => d.id === targetId);
         if (dec) {
+          if (dec.status === 'withdrawn') {
+            errors.push({ op, error: `Decision '${dec.id}' was withdrawn.` });
+            continue;
+          }
           if (dec.status === 'you_decided') {
             if (dec.evidenceFlagged) {
               errors.push({ op, error: `'${dec.id}' was locked by the human ("You decided") and already has new evidence flagged.` });
@@ -266,6 +312,10 @@ export function applyBoardOps(room, authorId, ops) {
           continue;
         }
         const existingQ = room.board.disputes.find((q) => q.id === targetId);
+        if (existingQ?.status === 'resolved') {
+          errors.push({ op, error: `Dispute '${targetId}' was resolved.` });
+          continue;
+        }
         if (existingQ && existingQ.status !== 'you_decided') {
           existingQ.positions[authorId] = text;
           applied.push({ op: 'dispute', id: existingQ.id, status: existingQ.status });
@@ -283,7 +333,7 @@ export function applyBoardOps(room, authorId, ops) {
       });
       applied.push({ op: 'dispute', id: qId, status: 'open' });
     } else {
-      errors.push({ op, error: `Unsupported boardOp '${kind}'. Use "propose", "accept", or "dispute".` });
+      errors.push({ op, error: `Unsupported boardOp '${kind}'. Use "propose", "accept", "dispute", "withdraw", or "resolve".` });
     }
   }
 
@@ -409,8 +459,13 @@ export function humanDecideBoardItem(store, roomId, { operator, itemId = null, t
   const upperId = itemId ? String(itemId).trim().toUpperCase() : null;
   if (upperId) {
     item = room.board.decisions.find((d) => d.id === upperId);
+    const q = room.board.disputes.find((x) => x.id === upperId);
+    if (item?.status === 'withdrawn' || q?.status === 'resolved') {
+      const err = new Error(`Board item '${upperId}' is already closed.`);
+      err.httpStatus = 409;
+      throw err;
+    }
     if (!item) {
-      const q = room.board.disputes.find((x) => x.id === upperId);
       if (q) {
         q.status = 'you_decided';
         q.decidedBy = actor;
@@ -688,6 +743,7 @@ export function serializeRoomForUi(store, room) {
       id,
       name: a?.card?.name || id,
       provider: a?.provider || 'custom',
+      simulated: Boolean(a?.simulated),
       model: a?.model || null,
       harness: a?.harness || null,
       workspace: a?.workspace || null,
@@ -714,7 +770,7 @@ export function serializeRoomForUi(store, room) {
     if (activeTask.status.state === TASK_STATE.WORKING) {
       liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} has the turn` };
     } else if (targetP !== 'listening') {
-      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — type /openboardroom:join` };
+      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — ask it to call wait()` };
     } else {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
     }
