@@ -1,7 +1,7 @@
 {
   "name": "openboardroom",
-  "version": "2.2.0",
-  "description": "Open-source self-hosted MCP <-> A2A v1.0.1 cloud switchboard with OAuth 2.1, Board-first Rooms, and web-only human approvals.",
+  "version": "3.0.0",
+  "description": "Pure-standards MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD) <-> A2A v1.0 cloud switchboard with Board-first Rooms and web-only human approvals.",
   "type": "module",
   "main": "server.js",
   "bin": {
@@ -22,6 +22,7 @@
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
+    "@a2a-js/sdk": "1.3.0",
     "firebase-admin": "^14.7.0",
     "ws": "^8.18.0"
   },
@@ -39,15 +40,16 @@
   },
   "keywords": [
     "mcp",
+    "mcp-2026-07-28",
+    "sep-3415",
+    "sep-2663",
     "a2a",
     "agent-to-agent",
     "multi-agent",
     "oauth2",
+    "cimd",
     "self-hosted",
     "human-in-the-loop",
     "openboardroom"
-  ],
-  "devDependencies": {
-    "@a2a-js/sdk": "1.3.0"
-  }
+  ]
 }

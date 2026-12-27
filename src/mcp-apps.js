@@ -634,10 +634,10 @@ html, body {
     const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && phase === 'replied');
     const active = !isClosed && !issue && !paused && !completed;
     const working = phase === 'picked_up' || phase === 'progress' || (!phase && effectivePeerStatus === 'working');
-    const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http' || state.targetProtocol === 'websocket');
+    const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http');
     const awaitingPeer = !pushOnly && active && !working && !budgetReached && (
       state.status === 'awaiting_peer_join'
-      || (state.targetProtocol === 'mcp-pull' && effectivePeerStatus === 'queued')
+      || (state.targetProtocol === 'mcp' && effectivePeerStatus === 'queued')
     );
     const quiet = active && working && state.expectReply !== false && (state.staleWorking || state.gentleNudge);
     const silence = Number.isFinite(state.silenceSeconds) ? ' for ' + state.silenceSeconds + 's' : '';
@@ -906,7 +906,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '2.2.0' },
+    appInfo: { name: 'openboardroom-room-card', version: '3.0.0' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

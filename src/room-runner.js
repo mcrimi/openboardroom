@@ -16,9 +16,7 @@ import {
 
 export function isPushAgentReady(agent) {
   if (!agent) return false;
-  if (agent.binding === 'a2a-http') return Boolean(agent.endpointUrl);
-  if (agent.binding === 'websocket') return Boolean(agent.ws && agent.ws.readyState === 1);
-  return false;
+  return agent.binding === 'a2a-http' && Boolean(agent.endpointUrl);
 }
 
 export function extractStructuredDirective(task) {
@@ -101,10 +99,9 @@ export function parseMentionTarget(text, participants = []) {
 
 /**
  * Push-First Live Room Orchestrator.
- * Drives real-time, event-driven conversations between push-capable agents
- * (`websocket` over `/ws/a2a` and external `a2a-http` peers) and the human operator,
- * eliminating `wait()` polling loops while respecting pause, turn budgets, approvals,
- * Board decisions, and opt-in external A2A context policies.
+ * Drives real-time, event-driven conversations between standard A2A v1.0 peers
+ * (`a2a-http`) and MCP 2026-07-28 event-driven harnesses alongside the human operator,
+ * respecting pause, turn budgets, approvals, Board decisions, and opt-in context policies.
  */
 export class RoomRunner {
   constructor({ store, router, relayDelayMs = process.env.NODE_ENV === 'test' ? 15 : 180 } = {}) {
@@ -223,7 +220,7 @@ export class RoomRunner {
     const ready = this.listPushParticipants(room);
     if (ready.length === 0) {
       const err = new Error(
-        'No online push-capable agents in this Room. Connect a cloud LLM worker (`openboardroom connect`) or external A2A agent first.'
+        'No online A2A v1.0 agents in this Room. Start a standard A2A agent (`npx openboardroom agent`) or discover an external A2A Agent Card first.'
       );
       err.httpStatus = 409;
       throw err;
@@ -493,7 +490,7 @@ export class RoomRunner {
       boardOpsApplied = boardRes.applied;
     }
 
-    appendRoomEvent(this.store, room, {
+    const turnEv = appendRoomEvent(this.store, room, {
       type: 'room.turn',
       authorId: task.toAgent,
       authorRole: 'agent',
@@ -508,6 +505,22 @@ export class RoomRunner {
       }
     });
     room.liveLastSpeaker = task.toAgent;
+
+    // Wake any MCP 2026-07-28 SEP-3415 subscribers participating in this Room
+    for (const pId of room.participants || []) {
+      if (pId === task.toAgent) continue;
+      const peerAgent = this.store.getAgent(pId);
+      if (peerAgent && peerAgent.binding !== 'a2a-http') {
+        this.store.publishInboxEvent(pId, 'agent.message.received', {
+          contextId: room.id,
+          roomId: room.id,
+          rev: turnEv.rev,
+          taskId: task.id,
+          fromAgent: task.toAgent,
+          text: replyText
+        });
+      }
+    }
 
     // Handle consensus finish directives when all Board items are settled
     const openItems = getOpenBoardItems(room);

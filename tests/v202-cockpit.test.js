@@ -278,7 +278,7 @@ test('sidebar labels use the goal and the targeted join and extension use the se
   let prompt;
   ui.setCopy((text) => { prompt = text; });
   ui.$('copyRoomJoin').click();
-  assert.match(prompt, /wait\(\{ room: "room_a" \}\)/);
+  assert.match(prompt, /read_room\(\{ room: "room_a" \}\)/);
   const calls = [];
   ui.setApi(async (url, options) => {
     calls.push([url, options.method, options.body]);
@@ -299,8 +299,8 @@ test('one-click registration creates a fresh handle and clears the header, token
   });
   await ui.$('mint').click();
   assert.equal(calls[0].url, '/v1/agents/register');
-  assert.equal(calls[0].provider, 'google');
-  assert.equal(calls[0].binding, 'mcp-pull');
+  assert.equal(calls[0].provider, 'custom');
+  assert.equal(calls[0].binding, 'mcp');
   assert.equal(ui.$('mintedHeader').textContent, 'Authorization: Bearer sample');
   ui.$('closeTokenCardBtn').click();
   for (const id of ['mintedHeader', 'mintedRawToken', 'mintedSnippetPre']) assert.equal(ui.$(id).textContent, '');

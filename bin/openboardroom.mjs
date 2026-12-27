@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createSwitchboardServer } from '../server.js';
-import { OpenBoardroomConnector, PROVIDER_DEFAULTS } from '../src/connector.js';
+import { StandardA2AAgentServer, PROVIDER_DEFAULTS } from '../src/a2a-agent.js';
 
 export function parseCliArgs(argv) {
   const args = Array.isArray(argv) ? argv : [];
@@ -53,20 +53,21 @@ function tryOpenBrowser(url) {
 
 export function formatHelpText() {
   return [
-    'OpenBoardroom — Event-driven MCP 2026-07-28 <-> A2A v1.0/v0.3 live agent rooms',
+    'OpenBoardroom v3.0 — Pure Standards MCP 2026-07-28 <-> A2A v1.0 Switchboard',
     '',
     'Usage:',
     '  openboardroom --demo [--port 3456] [--no-open] [--goal "..."]',
-    '      Start local OpenBoardroom with live push bots and open an active Room immediately.',
+    '      Start local OpenBoardroom with two standard A2A v1.0 demo agents and open a live Room.',
     '',
-    '  openboardroom connect --url <https|wss://...> --token <ob_tok_...> --provider <provider>',
-    '      Connect an event-driven cloud LLM worker over /ws/a2a (zero wait() polling).',
+    '  openboardroom agent --provider <provider> [--port 4001] [--id <handle>]',
+    '      Run a standalone standard A2A v1.0 agent server (@a2a-js/sdk) with /.well-known/agent-card.json + POST /a2a.',
     `      Providers: ${Object.keys(PROVIDER_DEFAULTS).join(', ')}`,
-    '      Options: --id <handle> --model <name> --api-key <key> --base-url <url> --system <prompt> --health-port <port>',
-    '      Env vars: OPENBOARDROOM_URL, OPENBOARDROOM_TOKEN, OPENBOARDROOM_PROVIDER, OPENBOARDROOM_AGENT_ID, OPENBOARDROOM_MODEL',
+    '      Options: --id <handle> --name <label> --model <name> --api-key <key> --base-url <url>',
+    '               --system <prompt> --port <port> --host <host> --public-url <https://...> --auth-token <token>',
+    '      Env vars: OPENBOARDROOM_PROVIDER, OPENBOARDROOM_AGENT_ID, OPENBOARDROOM_MODEL, OPENBOARDROOM_API_KEY, OPENBOARDROOM_AUTH_TOKEN',
     '',
     '  openboardroom [--port 8080]',
-    '      Start the OpenBoardroom server.',
+    '      Start the OpenBoardroom switchboard server.',
     ''
   ].join('\n');
 }
@@ -75,9 +76,8 @@ export async function runDemoMode({
   port = 0,
   host = '127.0.0.1',
   openBrowser = true,
-  goal = 'Design a zero-downtime webhook & event architecture for cross-provider AI agents',
+  goal = 'Design a zero-downtime pure-standards MCP 2026-07-28 + A2A v1.0 architecture for cross-provider AI agents',
   doneWhen = 'Both agents agree on the core security and reliability decisions on the Board.',
-  turnDelayMs = 650,
   liveRelayDelayMs = 450,
   logger = console.log
 } = {}) {
@@ -104,7 +104,7 @@ export async function runDemoMode({
       brief: {
         goal,
         done_when: doneWhen,
-        known: 'Demo Room running live over /ws/a2a push connections. Pause, steer, or lock Board decisions at any moment.'
+        known: 'Demo Room running live over standard A2A v1.0 JSON-RPC servers (@a2a-js/sdk). Pause, steer, or lock Board decisions at any moment.'
       }
     })
   });
@@ -113,14 +113,14 @@ export async function runDemoMode({
 
   logger([
     '',
-    'OpenBoardroom Live Demo is running (event-driven push over /ws/a2a):',
+    'OpenBoardroom v3.0 Live Demo is running (Pure Standards: MCP 2026-07-28 + A2A v1.0):',
     `  Live Room:   ${roomUrl}`,
     `  Studio Home: ${baseUrl}`,
     `  MCP 2026:    ${baseUrl}/mcp`,
     `  A2A Card:    ${baseUrl}/.well-known/agent-card.json`,
-    `  A2A WS:      ws://127.0.0.1:${info.port}/ws/a2a`,
+    `  OAuth Meta:  ${baseUrl}/.well-known/oauth-authorization-server`,
     '',
-    'Watch gemini-architect and claude-reviewer converse live, or type in the Room to steer them.',
+    'Watch gemini-architect and claude-reviewer converse live over standard A2A v1.0, or steer them from the Room.',
     'Press Ctrl+C to stop.'
   ].join('\n'));
 
@@ -131,25 +131,20 @@ export async function runDemoMode({
   return { server: sw, info, room, roomUrl };
 }
 
-export async function runConnectMode(flags, env = process.env) {
-  const url = flags.url || env.OPENBOARDROOM_URL;
-  const token = flags.token || env.OPENBOARDROOM_TOKEN || '';
+export async function runAgentMode(flags, env = process.env, { logger = console.log } = {}) {
   const provider = String(flags.provider || env.OPENBOARDROOM_PROVIDER || 'demo').toLowerCase();
-  const id = flags.id || flags.agent || env.OPENBOARDROOM_AGENT_ID || `${provider}-worker`;
+  const id = flags.id || flags.agent || env.OPENBOARDROOM_AGENT_ID || `${provider}-a2a-agent`;
   const name = flags.name || env.OPENBOARDROOM_AGENT_NAME || '';
   const model = flags.model || env.OPENBOARDROOM_MODEL || '';
   const apiKey = flags['api-key'] || env.OPENBOARDROOM_API_KEY || '';
   const baseUrl = flags['base-url'] || env.OPENBOARDROOM_LLM_BASE_URL || '';
   const systemPrompt = flags.system || flags.role || env.OPENBOARDROOM_SYSTEM_PROMPT || '';
-  const healthPort = Number(flags['health-port'] || env.OPENBOARDROOM_HEALTH_PORT || 0) || 0;
+  const authToken = flags['auth-token'] || env.OPENBOARDROOM_AUTH_TOKEN || '';
+  const publicUrl = flags['public-url'] || env.OPENBOARDROOM_PUBLIC_URL || '';
+  const host = flags.host || env.HOST || '127.0.0.1';
+  const port = flags.port !== undefined ? Number(flags.port) : Number(env.PORT || 4001);
 
-  if (!url) {
-    throw new Error('Missing --url (or OPENBOARDROOM_URL). Example: --url https://your-host.run.app');
-  }
-
-  const connector = new OpenBoardroomConnector({
-    url,
-    token,
+  const agentServer = new StandardA2AAgentServer({
     id,
     name,
     provider,
@@ -157,17 +152,23 @@ export async function runConnectMode(flags, env = process.env) {
     apiKey,
     baseUrl,
     systemPrompt,
-    logger: console.log
+    authToken,
+    publicUrl
   });
 
-  if (healthPort > 0) {
-    const boundPort = await connector.startHealthServer(healthPort);
-    console.log(`[connector] Health endpoint listening on :${boundPort}`);
-  }
+  const info = await agentServer.start({ port: Number.isFinite(port) ? port : 4001, host });
+  logger([
+    '',
+    `OpenBoardroom Standard A2A v1.0 Agent '${agentServer.id}' (${provider} / ${agentServer.model}) listening:`,
+    `  Agent Card:  ${info.cardUrl}`,
+    `  JSON-RPC:    ${info.endpointUrl}`,
+    `  Health:      ${info.healthUrl}`,
+    '',
+    'Register in OpenBoardroom Studio via "Discover A2A agent" using the Agent Card URL above.',
+    'Press Ctrl+C to stop.'
+  ].join('\n'));
 
-  await connector.connect();
-  console.log(`[connector] Ready and listening for live push turns as '${connector.id}' (zero wait() polling). Press Ctrl+C to disconnect.`);
-  return connector;
+  return { agentServer, info };
 }
 
 async function main() {
@@ -194,15 +195,21 @@ async function main() {
     return;
   }
 
-  if (command === 'connect') {
-    const connector = await runConnectMode(flags);
+  if (command === 'agent') {
+    const { agentServer } = await runAgentMode(flags);
     const shutdown = async () => {
-      await connector.close();
+      await agentServer.stop();
       process.exit(0);
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     return;
+  }
+
+  if (command === 'connect') {
+    throw new Error(
+      'The legacy `/ws/a2a` `connect` command was removed in OpenBoardroom v3.0.0. Run a standard A2A v1.0 agent instead: `npx openboardroom agent --provider gemini --port 4001`'
+    );
   }
 
   // Default: start standard OpenBoardroom server
@@ -211,7 +218,7 @@ async function main() {
     connectDemoAgents: process.env.CONNECT_DEMO_AGENTS !== '0'
   });
   const info = await sw.start({ port });
-  console.log(`OpenBoardroom listening on ${info.url}`);
+  console.log(`OpenBoardroom v3.0 listening on ${info.url}`);
   const shutdown = async () => {
     await sw.stop();
     process.exit(0);

@@ -321,13 +321,14 @@ test('sharing requires a matching preview and consent, invalidated by edits; opt
   assert.deepEqual(calls.at(-1).body, { contextPolicy: policyOff, consentConfirmed: false });
 });
 
-test('M1 MCP handoffs: honest task results, bounded invitations and passive Studio card', async (t) => {
+test('v3.0 MCP 2026-07-28 handoffs: event-driven send, read_room pickup, tasks/get refresh, and passive Studio Room Card', async (t) => {
   const hub = createSwitchboardServer({ connectDemoAgents: false });
   const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
   t.after(() => hub.stop());
   const rpc = async (agent, method, params) => {
     const response = await fetch(`http://127.0.0.1:${port}/mcp?agent=${agent}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'mcp-protocol-version': '2026-07-28' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
     });
     const { result, error } = await response.json();
@@ -337,228 +338,71 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
   };
   const call = async (agent, name, args = {}) => (await rpc(agent, 'tools/call', { name, arguments: args })).structuredContent;
   const open = (args = {}) => call('m1-alice', 'send', {
-    to: 'm1-bob', brief: { goal: 'Compare recommendations', done_when: 'Both agree' },
-    message: 'Review the tradeoffs', forceNew: true, waitMs: 0, ...args
+    to: 'm1-bob',
+    brief: { goal: 'Compare recommendations', done_when: 'Both agree' },
+    message: 'Review the tradeoffs',
+    forceNew: true,
+    ...args
   });
   await call('m1-bob', 'list_agents');
   const invitation = await open();
 
-  await t.test('prompts/get and emitted invitations guide a bounded collaboration', async () => {
-    const check = (text) => {
-      for (const pattern of [/Brief/, /Board/, /basedOnRevision/, /expectReply:\s*false/, /progress/, /finish/, /agreement/i,
-        /operator input/i, /pause/i, /wait_budget_reached/, /not implement unilaterally/i]) assert.match(text, pattern);
-    };
-    for (const [name, args, join] of [
-      ['join', {}, /wait\(\{\}\)/], ['join', { code: 'K7F2' }, /joinCode.*K7F2/],
+  await t.test('prompts/get guides event-driven collaboration with read_room and SEP-3415 Events', async () => {
+    for (const [name, args, expected] of [
+      ['join', {}, /read_room\(\{\}\)/],
+      ['join', { code: 'K7F2' }, /joinCode.*K7F2/],
       ['join', { code: invitation.room }, new RegExp(invitation.room)],
-      ['start-room', {}, /collaborationPrompt/], ['start-room', { peer: 'm1-bob', goal: 'Compare' }, /collaborationPrompt/],
-      ['review', { goal: 'Compare' }, /collaborationPrompt/]
+      ['start-room', { peer: 'm1-bob', goal: 'Compare' }, /SEP-3415/],
+      ['review', { goal: 'Compare' }, /boardOps/]
     ]) {
       const prompt = await rpc('m1-alice', 'prompts/get', { name, arguments: args });
       const text = prompt.messages[0].content.text;
-      assert.match(text, join);
-      check(text);
+      assert.match(text, expected);
     }
-    assert.match(invitation.nextAction, /collaborationPrompt/);
-    assert.ok(invitation.collaborationPrompt.startsWith(invitation.invitePrompt));
-    check(invitation.collaborationPrompt);
     hub.store.contexts.get(invitation.room).inviteCode = 'K7F2';
-    const snapshot = await call('m1-alice', 'wait', { room: invitation.room, waitMs: 0 });
-    assert.match(snapshot.collaborationPrompt, /wait\(\{ joinCode: "K7F2" \}\)/);
-    check(snapshot.collaborationPrompt);
-    const inbound = await call('m1-bob', 'wait', { joinCode: 'K7F2', waitMs: 0 });
-    assert.match(inbound.nextAction, /basedOnRevision.*wait_budget_reached/);
-    assert.match(inbound.nextAction, /not implement unilaterally/i);
+    const joined = await call('m1-bob', 'read_room', { joinCode: 'K7F2' });
+    assert.equal(joined.status, 'joined');
+    assert.equal(joined.room, invitation.room);
   });
 
-  await t.test('expectReply:false stops both send paths, including after task completion', async () => {
-    const sendOnly = await open({ expectReply: false, waitMs: 100 });
-    assert.equal(sendOnly.timedOut, undefined);
-    const readOnly = await call('m1-bob', 'wait', { room: sendOnly.room, waitMs: 0 });
-    const final = await call('m1-bob', 'send', { room: invitation.room, message: 'My final answer', expectReply: false, waitMs: 100 });
-    assert.equal(final.status, 'reply_sent');
-    const answer = await call('m1-alice', 'wait', { room: invitation.room, taskId: invitation.taskId, waitMs: 0 });
-    assert.equal(answer.status, 'reply_received');
-    assert.equal(answer.reply, 'My final answer');
-    for (const result of [sendOnly, readOnly, final, answer]) {
-      assert.equal(result.expectReply, false);
-      assert.doesNotMatch(result.nextAction, /(?:wait|send|finish)\(/);
-      assert.match(result.nextAction, /no reply requested/i);
-    }
+  await t.test('expectReply:false sends a final turn without opening an outbound task', async () => {
+    const sendOnly = await open({ expectReply: false });
+    assert.equal(sendOnly.status, 'sent_final');
+    assert.equal(sendOnly.taskId, undefined);
+    const bobRead = await call('m1-bob', 'read_room', { room: sendOnly.room });
+    assert.equal(bobRead.status, 'open');
+    assert.ok(bobRead.events.some((e) => e.type === 'room.turn'));
   });
 
-  await t.test('send, wait(taskId) and mislabeled inbox events use actual task state and retain all artifacts', async (t) => {
-    let state;
-    t.mock.method(hub.router, 'deliverToTarget', async (task) => {
-      hub.store.updateTaskStatus(task.id, TASK_STATE.WORKING, { artifact: { name: 'notes', parts: [{ text: 'Notes' }] } });
-      hub.store.updateTaskStatus(task.id, state, {
-        message: { parts: [{ text: 'Status detail' }] },
-        artifact: { name: 'report', parts: [{ text: 'Report' }] }
-      });
-    });
-    for (state of [TASK_STATE.FAILED, TASK_STATE.REJECTED, TASK_STATE.CANCELED, TASK_STATE.INPUT_REQUIRED,
-      TASK_STATE.AUTH_REQUIRED, TASK_STATE.COMPLETED]) {
-      const sent = await open({ waitMs: 100 });
-      const { room, taskId, cursor } = sent;
-      hub.store.publishInboxEvent('m1-alice', 'task.completed', { contextId: room, taskId, state: TASK_STATE.COMPLETED });
-      const event = await call('m1-alice', 'wait', { room, cursor, waitMs: 0 });
-      const explicit = await call('m1-alice', 'wait', { room, taskId, waitMs: 0 });
-      for (const result of [sent, event, explicit]) {
-        assert.equal(result.state, state);
-        assert.deepEqual(result.artifacts.map((a) => a.name), ['notes', 'report']);
-        assert.equal(result.status === 'reply_received', state === TASK_STATE.COMPLETED);
-        assert.equal(result.reply, state === TASK_STATE.COMPLETED ? 'Report' : null);
-        if (state !== TASK_STATE.COMPLETED) {
-          assert.equal(result.statusMessage, 'Status detail');
-          assert.doesNotMatch(result.nextAction, /(?:wait|send|finish)\(/);
-        }
-      }
-    }
-  });
-
-  await t.test('reply-and-wait cannot mistake a failed handoff for a completed reply', async (t) => {
-    const { room, taskId } = await open();
-    await call('m1-bob', 'wait', { room, waitMs: 0 });
-    const other = await call('m1-bob', 'send', { room, basedOnRevision: 0, message: 'Separate turn', waitMs: 0 });
-    hub.store.updateTaskStatus(other.taskId, TASK_STATE.FAILED, { message: 'Expired' });
-    t.mock.method(hub.store, 'waitForInboxEvent', async () => ({
-      status: 'event', event: { type: 'task.completed', data: { contextId: room, taskId: other.taskId } }
-    }));
-    const result = await call('m1-bob', 'send', { room, replyToTaskId: taskId, message: 'My reply', waitMs: 100 });
-    assert.equal(result.replied.state, TASK_STATE.COMPLETED);
-    assert.equal(result.state, TASK_STATE.FAILED);
-    assert.notEqual(result.status, 'reply_received');
-    assert.equal(result.reply, null);
-  });
-
-  await t.test('late completion labels for working, stopped and expired tasks cannot trigger a reply', async () => {
-    const { room, taskId } = await open();
-    const task = hub.store.getTask(taskId);
-    for (const state of [TASK_STATE.WORKING, 'TASK_STATE_STOPPED', 'TASK_STATE_EXPIRED']) {
-      task.status.state = state;
-      const cursor = hub.store.getInboxCursor('m1-alice');
-      hub.store.publishInboxEvent('m1-alice', 'task.completed', { contextId: room, taskId });
-      const result = await call('m1-alice', 'wait', { room, cursor, waitMs: 0 });
-      assert.equal(result.state, state);
-      assert.notEqual(result.status, 'reply_received');
-      assert.equal(result.reply, null);
-    }
-  });
-
-  await t.test('instant, sliced and exhausted waits expose task-scoped liveness without consuming turns', async () => {
-    const { room, taskId } = await open();
-    const wait = (args) => call('m1-alice', 'wait', { room, taskId, waitMs: 0, ...args });
-    assert.equal((await wait()).handoffPhase, 'queued');
-    await call('m1-bob', 'wait', { room, waitMs: 0 });
-    const context = hub.store.contexts.get(room);
-    const turns = context.turnCount;
-    const task = hub.store.getTask(taskId);
-    const old = new Date(Date.now() - 100_000).toISOString();
-    task.createdAt = task.updatedAt = task.deliveredAt = task.seenAt = task.status.timestamp = old;
-    if (task.pickedUpAt) task.pickedUpAt = old;
-    if (task.lastActivityAt) task.lastActivityAt = old;
-    context.agentProgress = { 'm1-bob': { text: 'Earlier task', updatedAt: new Date(Date.now() - 200000).toISOString() } };
-    for (const [args, expected] of [[{}, 'no_new_events'], [{ waitMs: 100 }, 'waiting'], [{ waitMs: 100, maxWaitSlices: 1 }, 'wait_budget_reached']]) {
-      const result = await wait(args);
-      assert.equal(result.status, expected);
-      assert.equal(result.handoffPhase, 'picked_up');
-      assert.equal(result.pickedUpAt, old);
-      assert.equal(result.lastProgressAt, null);
-      assert.equal(result.peerProgress, undefined);
-      assert.ok(result.silenceSeconds >= 90);
-      assert.equal(result.gentleNudge, true);
-      assert.equal(result.staleWorking, false);
-    }
-    await call('m1-bob', 'send', { room, kind: 'progress', message: 'Validating' });
-    const fresh = await wait();
-    assert.equal(fresh.handoffPhase, 'progress');
-    assert.ok(fresh.lastProgressAt);
-    assert.equal(fresh.gentleNudge, false);
-    assert.equal(context.turnCount, turns);
-  });
-
-  await t.test('wait preserves explicit liveness timestamps and a null silence after pickup ends', async (t) => {
-    const { room, taskId } = await open();
-    const detail = {
-      handoffPhase: 'progress', taskState: TASK_STATE.WORKING, peerStatus: 'working',
-      queuedAt: '2026-01-01T00:00:00.000Z', pickedUpAt: '2026-01-01T00:01:00.000Z',
-      lastProgressAt: '2026-01-01T00:02:00.000Z', lastActivityAt: '2026-01-01T00:02:00.000Z',
-      repliedAt: null, silenceSeconds: 300, gentleNudge: true, staleWorking: true
-    };
-    t.mock.method(hub.store, 'getPeerLivenessDetail', () => detail);
-    const check = async () => {
-      const result = await call('m1-alice', 'wait', { room, taskId, waitMs: 0 });
-      for (const [field, value] of Object.entries(detail)) assert.equal(result[field], value, field);
-    };
-    await check();
-    hub.store.updateTaskStatus(taskId, TASK_STATE.COMPLETED, { message: 'Reviewed' });
-    Object.assign(detail, { handoffPhase: 'replied', peerStatus: 'idle', taskState: TASK_STATE.COMPLETED,
-      repliedAt: '2026-01-01T00:07:00.000Z', silenceSeconds: null, gentleNudge: false, staleWorking: false });
-    await check();
-  });
-
-  await t.test('push-only waits report silence without manual join or peer-tab advice', async (t) => {
-    t.mock.method(hub.router, 'deliverToTarget', async () => {});
-    t.mock.method(hub.store, 'getPeerLivenessDetail', () => ({
-      handoffPhase: 'progress', taskState: TASK_STATE.WORKING, peerStatus: 'working',
-      silenceSeconds: 100, gentleNudge: true, staleWorking: false
-    }));
-    for (const binding of ['websocket', 'a2a-http']) {
-      const to = `m1-${binding}`;
-      hub.store.registerAgent({ id: to, name: to, binding });
-      const sent = await open({ to });
-      const { room, taskId } = sent;
-      for (const result of [sent, await call('m1-alice', 'wait', { room, waitMs: 0 }),
-        await call('m1-alice', 'wait', { room, taskId, waitMs: 100 })]) {
-        assert.equal(result.collaborationPrompt, undefined);
-        assert.equal(result.invitePrompt, undefined);
-        assert.doesNotMatch(result.nextAction || '', /peer tab|copy join|not listening/i);
-      }
-    }
-  });
-
-  await t.test('only a scoped blocking wait refreshes a poll-bounded outbound task, without redelivery', async (t) => {
+  await t.test('tasks/get refreshes poll-bounded external A2A tasks once without redelivery', async (t) => {
     const deliver = t.mock.method(hub.router, 'deliverToTarget', async () => {});
-    hub.store.registerAgent({ id: 'slow-peer', binding: 'a2a-http' });
+    hub.store.registerAgent({ id: 'slow-peer', binding: 'a2a-http', endpointUrl: 'http://127.0.0.1:9999/a2a' });
     const { room, taskId } = await open({ to: 'slow-peer' });
     const task = hub.store.getTask(taskId);
     hub.store.updateTaskStatus(taskId, TASK_STATE.WORKING);
     task.metadata.remoteTaskId = 'remote-turn';
     const refresh = t.mock.fn(async (id) => {
-      hub.store.updateTaskStatus(id, TASK_STATE.COMPLETED, { message: 'Late result' });
+      hub.store.updateTaskStatus(id, TASK_STATE.COMPLETED, { message: { role: 'ROLE_AGENT', parts: [{ text: 'Late result' }] } });
     });
-    // The companion bridge supplies this method; standalone stores do not.
     const original = hub.router.refreshExternalTask;
     hub.router.refreshExternalTask = refresh;
     t.after(() => { hub.router.refreshExternalTask = original; });
-    const wait = (waitMs) => call('m1-alice', 'wait', { room, taskId, waitMs });
-    await wait(100);
-    task.metadata.pollBounded = true;
-    const cursor = hub.store.getInboxCursor('m1-alice');
-    hub.store.publishInboxEvent('m1-alice', 'task.status.updated', { taskId, contextId: room, pollBounded: true });
-    const bounded = await call('m1-alice', 'wait', { room, taskId, cursor, waitMs: 0 });
-    assert.equal(bounded.pollBounded, true);
-    assert.match(bounded.nextAction, /call wait\(.*taskId.*do not resend/);
-    assert.equal(refresh.mock.callCount(), 0);
-    const result = await wait(500);
-    assert.equal(result.status, 'reply_received');
-    assert.equal(result.reply, 'Late result');
+
+    const taskResult = await rpc('m1-alice', 'tasks/get', { taskId });
+    assert.equal(taskResult.status, 'completed');
     assert.equal(refresh.mock.callCount(), 1);
     assert.equal(deliver.mock.callCount(), 1);
-    task.metadata.supersededByTaskId = 'followup';
-    const historical = await wait(100);
-    assert.equal(historical.status, 'task.continued');
-    assert.equal(historical.continuedBy, 'followup');
-    assert.equal(historical.reply, null);
-    assert.equal(refresh.mock.callCount(), 1);
+    assert.equal(room, task.contextId);
   });
 
-  await t.test('Studio copies bounded invitations and non-turn nudges, clears stale state and distinguishes interruptions', async () => {
+  await t.test('Studio MCP App Room Card renders honest liveness and distinguishes interruptions passively', async () => {
     const card = await rpc('m1-alice', 'resources/read', { uri: 'ui://openboardroom/room-card.html' });
     const nodes = new Map();
     const element = () => ({
-      children: [], appendChild(child) { this.children.push(child); },
-      set innerHTML(value) { this.children = []; }, addEventListener(name, fn) { this[name] = fn; }
+      children: [],
+      appendChild(child) { this.children.push(child); },
+      set innerHTML(value) { this.children = []; },
+      addEventListener(name, fn) { this[name] = fn; }
     });
     const get = (id) => {
       if (!nodes.has(id)) nodes.set(id, element());
@@ -569,17 +413,15 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     runInNewContext(card.contents[0].text.match(/<script>([\s\S]*?)<\/script>/)[1], {
       document: { getElementById: get, createElement: element, createTextNode: String },
       window: { addEventListener(name, fn) { deliver = fn; }, parent: { postMessage(msg) { posted.push(msg); } } },
-      navigator: { clipboard: { async writeText(text) { copied.push(text); } } }, setTimeout() {}, clearTimeout() {}
+      navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
+      setTimeout() {},
+      clearTimeout() {}
     });
     const show = (data) => {
       deliver({ data: { method: 'ui/notifications/tool-result', params: { structuredContent: { room: invitation.room, ...data } } } });
       return get('room-state-pill').textContent;
     };
     const button = (name) => get('actions').children.find((b) => b.textContent === name);
-    show(invitation);
-    assert.equal(get('invite-text').textContent, invitation.collaborationPrompt);
-    get('copy-invite-inline-btn').onclick();
-    assert.equal(copied.at(-1), invitation.collaborationPrompt);
     const working = { status: 'waiting', taskState: TASK_STATE.WORKING, peerStatus: 'working', handoffPhase: 'picked_up' };
     assert.equal(show(working), 'Picked up');
     assert.equal(get('invite-box').hidden, true);
@@ -594,16 +436,21 @@ test('M1 MCP handoffs: honest task results, bounded invitations and passive Stud
     assert.equal(show({ status: 'task.completed', state: TASK_STATE.WORKING, handoffPhase: 'queued' }), 'Queued');
     assert.equal(show({ state: TASK_STATE.INPUT_REQUIRED, pendingApproval: { id: 'approval' } }), 'Needs approval');
     assert.ok(button('Review & Approve on Web'));
-    for (const [state, label] of [[TASK_STATE.INPUT_REQUIRED, /Input required/], [TASK_STATE.AUTH_REQUIRED, /Authentication/],
-      [TASK_STATE.FAILED, /failed/], [TASK_STATE.REJECTED, /rejected/], [TASK_STATE.CANCELED, /canceled/],
-      ['TASK_STATE_STOPPED', /stopped/], ['TASK_STATE_EXPIRED', /expired/]]) {
+    for (const [state, label] of [
+      [TASK_STATE.INPUT_REQUIRED, /Input required/],
+      [TASK_STATE.AUTH_REQUIRED, /Authentication/],
+      [TASK_STATE.FAILED, /failed/],
+      [TASK_STATE.REJECTED, /rejected/],
+      [TASK_STATE.CANCELED, /canceled/],
+      ['TASK_STATE_STOPPED', /stopped/],
+      ['TASK_STATE_EXPIRED', /expired/]
+    ]) {
       assert.match(show({ status: 'task_update', state, statusMessage: 'Details' }), label);
       assert.equal(get('status-line').textContent, 'Details');
       assert.equal(get('progress-box').hidden, true);
       assert.equal(button('Review & Approve on Web'), undefined);
     }
     assert.match(show({ status: 'room_paused' }), /Paused/);
-    assert.match(show({ status: 'wait_budget_reached' }), /budget/);
     assert.match(show({ status: 'room_canceled' }), /canceled/);
     assert.match(show({ status: 'task.continued', state: TASK_STATE.COMPLETED, handoffPhase: 'continued' }), /Continued/);
     show({ ...working, gentleNudge: true, silenceSeconds: 90, targetProtocol: 'a2a-http', invitePrompt: 'Ignore me' });

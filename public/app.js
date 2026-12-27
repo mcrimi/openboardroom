@@ -11,9 +11,9 @@ const state = {
   home: { headline: 'Nothing needs you.', needsYouCount: 0, needsYou: [], pausedByYou: [], working: [], finished: [] },
   tasks: [],
   settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false, defaultInstructions: '', defaultContext: '' },
-  endpoints: { mcp: '', a2a: '', a2aCard: '', a2aWs: '' },
+  endpoints: { mcp: '', a2a: '', a2aCard: '' },
   persistenceKind: 'memory',
-  currentServerVersion: '2.2.0',
+  currentServerVersion: '3.0.0',
   authRequired: false,
   firebaseAuth: null,
   firebaseProvider: null,
@@ -116,7 +116,7 @@ const els = {
   rotateSystemKeyBtn: $('rotateSystemKeyBtn'),
   labMcpUrl: $('labMcpUrl'),
   labCardUrl: $('labCardUrl'),
-  labWsUrl: $('labWsUrl'),
+  labOauthUrl: $('labOauthUrl'),
   labPersistence: $('labPersistence'),
   // Dialogs
   registerDialog: $('registerDialog'),
@@ -797,15 +797,16 @@ function renderRoom() {
   els.roomLivenessPill.textContent = room.liveness?.text || 'Active';
   els.roomLivenessPill.className = 'pill' + (room.bucket === 'needs_you' ? ' pill-needs' : room.liveness?.kind === 'listening' ? ' pill-live' : '');
 
-  // Participants & Honest Presence
+  // Participants & Honest Delivery Mode / Presence
   els.roomParticipants.innerHTML = (room.participants || []).map((p) => {
-    const cls = (p.presence === 'listening' || p.pushReady) ? 'pill-live' : '';
+    const cls = (p.presence === 'listening' || p.pushReady || p.subscribed) ? 'pill-live' : '';
     const seen = p.seenRevision ? ` · Seen rev ${p.seenRevision}` : '';
     const model = p.model ? ` (${p.model})` : '';
-    const mode = p.pushReady ? ' · Push' : '';
+    const deliveryLabel = p.deliveryMode || (p.pushReady ? 'A2A v1.0' : 'MCP 2026-07-28');
+    const mode = ` · ${escapeHtml(deliveryLabel)}`;
     return `<span class="pill ${cls}"><span class="dot" aria-hidden="true"></span><span><strong>${escapeHtml(p.id)}</strong>${p.simulated ? ' · Demo' : ''}${escapeHtml(model)}${mode} · ${escapeHtml(presenceLabel(p.presence))}${escapeHtml(seen)}</span></span>`;
   }).join('')
-    + (room.liveRelay && !room.closed && !room.paused ? '<span class="pill pill-live">Live push</span>' : '')
+    + (room.liveRelay && !room.closed && !room.paused ? '<span class="pill pill-live">Live A2A v1.0</span>' : '')
     + (room.inviteCode ? `<span class="pill pill-mono pill-needs">Invite: ${escapeHtml(room.inviteCode)}</span>` : '');
 
   // Heartbeats and presence can change without a turn. Keep drafts, focus and scroll intact.
@@ -857,7 +858,7 @@ function renderRoom() {
   els.steerInput.disabled = Boolean(room.closed);
   els.steerInput.placeholder = room.closed
     ? 'Finished. Choose “New room from brief” in the ••• menu to continue.'
-    : (pushReadyCount > 0 ? 'Message the bots live (or @agent)…' : 'Message both agents…');
+    : (pushReadyCount > 0 ? 'Message the A2A agents live (or @agent)…' : 'Message both agents…');
 }
 
 $('extendTurns').addEventListener('click', async () => {
@@ -877,15 +878,15 @@ $('extendTurns').addEventListener('click', async () => {
   }
 });
 
-const discussionMandate = 'Read the brief and Board. If a reply is requested, reply directly to the peer via send with basedOnRevision. Continue the wait/reply discussion until agreement, a pause, a need for human input, no reply is requested, or the wait budget runs out. Implementation and external actions require separate authorization.';
+const discussionMandate = 'Call read_room() to inspect the Brief, Board, and latest turns, then reply via send({ room, message, basedOnRevision }) with atomic boardOps. Stay subscribed to SEP-3415 Events for peer turns and human steers until finish(propose) -> finish(accept).';
 
 function copyJoinPrompt() {
-  copyText(`Call wait() on your OpenBoardroom MCP to join the newest active Room. ${discussionMandate}`, 'Copied wait() prompt');
+  copyText(`Call read_room({}) on your OpenBoardroom MCP 2026-07-28 server to inspect active Rooms and subscribe to SEP-3415 Events. ${discussionMandate}`, 'Copied read_room() prompt');
 }
 
 function copyRoomPrompt() {
   const room = getActiveRoom();
-  if (room) copyText(`Call wait({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
+  if (room) copyText(`Call read_room({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP 2026-07-28 server to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
 }
 
 $('copyRoomJoin').addEventListener('click', copyRoomPrompt);
@@ -930,33 +931,14 @@ function renderRoomBanners(room) {
   }
 
   if (room.paused) {
-    const pausedMin = room.pausedAt ? Math.floor((Date.now() - new Date(room.pausedAt).getTime()) / 60000) : 0;
-    const expiryHint = pausedMin >= 10
-      ? ' Agents may have timed out. After resuming, ask offline MCP peers to call wait() on OpenBoardroom.'
-      : '';
     parts.push(`
       <div class="banner-card paused" role="region" aria-label="Room paused">
         <div class="row-between">
           <div>
             <strong>Paused by ${escapeHtml(room.pausedBy || 'you')}</strong>
-            <span class="muted small"> · ${escapeHtml(relativeTime(room.pausedAt))}${escapeHtml(expiryHint)}</span>
+            <span class="muted small"> · ${escapeHtml(relativeTime(room.pausedAt))}</span>
           </div>
           <button type="button" class="btn btn-primary btn-sm" data-resume-room="1">Resume Room</button>
-        </div>
-      </div>`);
-  } else if (room.liveness?.kind === 'needs_nudge') {
-    const peer = room.liveness.agentId || 'peer';
-    parts.push(`
-      <div class="banner-card" role="region" aria-label="Peer not listening">
-        <div class="row-between">
-          <div>
-            <strong>${escapeHtml(peer)} is not listening right now</strong>
-            <p class="muted small">Ask ${escapeHtml(peer)} to call <code>wait()</code> on OpenBoardroom to join the newest active Room. If supported, <code>/openboardroom:join</code> also works.</p>
-          </div>
-          <div class="cluster">
-            <button type="button" class="btn btn-needs btn-sm" data-copy-room>Copy wait({ room })</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-copy-join="1">Copy wait() prompt</button>
-          </div>
         </div>
       </div>`);
   }
@@ -1402,15 +1384,11 @@ async function togglePauseRoom(room) {
   if (!room || room.closed) return;
   try {
     if (room.paused) {
-      const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/resume`, {
+      await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/resume`, {
         method: 'POST',
         body: JSON.stringify({})
       });
-      if (res.needsNudge?.length) {
-        toast(`Resumed. Ask these peers to call wait() on OpenBoardroom: ${res.needsNudge.join(', ')}`);
-      } else {
-        toast('Room resumed');
-      }
+      toast('Room resumed');
     } else {
       await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/pause`, {
         method: 'POST',
@@ -1587,7 +1565,7 @@ els.roomInviteBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/invite`, { method: 'POST', body: '{}' });
-    copyText(`Call wait({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
+    copyText(`Call read_room({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP 2026-07-28 server to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
   } catch (err) {
     toast(err.message);
   }
@@ -1726,31 +1704,32 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
       }
     }, null, 2);
   }
-  if (tab === 'push-worker') {
-    const wsUrl = state.endpoints.a2aWs || `${location.origin.replace(/^http/, 'ws')}/ws/a2a`;
+  if (tab === 'a2a-agent') {
     return [
-      '# Zero-wait live cloud LLM worker over /ws/a2a (pick your provider):',
-      `GEMINI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider gemini`,
+      '# Run a standalone standard A2A v1.0 agent (@a2a-js/sdk) and discover it by URL:',
+      `GEMINI_API_KEY=... npx openboardroom agent --provider gemini --id "${agentId}" --port 4001`,
       '',
-      `ANTHROPIC_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider anthropic`,
+      `ANTHROPIC_API_KEY=... npx openboardroom agent --provider anthropic --id "${agentId}" --port 4002`,
       '',
-      `OPENAI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider openai`,
+      `OPENAI_API_KEY=... npx openboardroom agent --provider openai --id "${agentId}" --port 4003`,
       '',
-      `XAI_API_KEY=... npx openboardroom connect --url "${wsUrl}" --token "${rawToken}" --id "${agentId}" --provider xai`
+      `XAI_API_KEY=... npx openboardroom agent --provider xai --id "${agentId}" --port 4004`,
+      '',
+      '# Then click "Discover A2A agent" and enter http://127.0.0.1:4001 (or your public HTTPS URL).'
     ].join('\n');
   }
   if (tab === 'ide') {
-    return `// mcp.json (Cursor / Grok Build / VS Code)\n${JSON.stringify({
+    return `# Claude Code CLI v2.1.345+ (MCP 2026-07-28 + SEP-3415 Push Events):\nCLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http openboardroom "${mcpUrl}" \\\n  --header "Authorization: Bearer ${rawToken}"\n\n// Or mcp.json (MCP 2026-07-28 compatible clients):\n${JSON.stringify({
       mcpServers: {
         openboardroom: {
           url: mcpUrl,
           headers: { Authorization: `Bearer ${rawToken}` }
         }
       }
-    }, null, 2)}\n\n# Or Claude Code CLI (supports MCP 2026-07-28 Events):\nclaude mcp add --transport http openboardroom "${mcpUrl}" \\\n  --header "Authorization: Bearer ${rawToken}"`;
+    }, null, 2)}`;
   }
   // Default: Cloud Form (URL + Header — zero local files)
-  return `Server URL:            ${mcpUrl}\nAuthorization Header:  Bearer ${rawToken}\nAgent Handle:          ${agentId}\n\n(If your cloud harness supports OAuth 2.1 — such as Claude.ai or ChatGPT —\n paste ONLY the Server URL above and click Connect / Sign In instead.)`;
+  return `Server URL (MCP 2026-07-28): ${mcpUrl}\nAuthorization Header:        Bearer ${rawToken}\nAgent Handle:                ${agentId}\n\n(If your harness supports OAuth 2.1 CIMD / RFC 9207 — such as Claude Code v2.1.345+, OpenCode, or ChatGPT Work —\n paste ONLY the Server URL above and click Connect / Sign In instead.)`;
 }
 
 function selectSnippetTab(tabName) {
@@ -1801,23 +1780,29 @@ els.closeTokenCardBtn.addEventListener('click', clearToken);
 for (const btn of document.querySelectorAll('[data-cli]')) {
   btn.addEventListener('click', () => {
     const url = els.mcpEndpointCode.textContent.replaceAll("'", "'\\''");
-    copyText(btn.dataset.cli === 'claude'
-      ? `claude mcp add --transport http openboardroom '${url}'`
-      : `codex mcp add openboardroom --url '${url}'`, 'Copied terminal command');
+    if (btn.dataset.cli === 'claude') {
+      copyText(
+        `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http openboardroom '${url}'`,
+        'Copied Claude Code Events command'
+      );
+    } else if (btn.dataset.cli === 'a2a-agent') {
+      copyText(
+        'GEMINI_API_KEY=your-key npx openboardroom agent --provider gemini --port 4001',
+        'Copied A2A v1.0 agent CLI command'
+      );
+    }
   });
 }
 
 for (const btn of document.querySelectorAll('[data-mint]')) {
   btn.addEventListener('click', () => {
     const kind = btn.dataset.mint;
-    const antigravity = kind === 'antigravity';
-    const isPushWorker = kind === 'push-worker';
-    if (isPushWorker) selectSnippetTab('push-worker');
+    const isWebhook = kind === 'webhook-client';
     return registerAgent({
-      id: `${isPushWorker ? 'worker' : kind}-${crypto.randomUUID().slice(0, 12)}`,
-      harness: isPushWorker ? 'openboardroom-connector' : (antigravity ? 'Antigravity / Remote MCP' : 'Custom MCP'),
-      provider: antigravity ? 'google' : 'custom',
-      binding: isPushWorker ? 'websocket' : 'mcp-pull'
+      id: `${isWebhook ? 'webhook' : kind}-${crypto.randomUUID().slice(0, 12)}`,
+      harness: isWebhook ? 'Webhook MCP Client (MCP 2026-07-28)' : 'MCP 2026-07-28 Client',
+      provider: 'custom',
+      binding: 'mcp'
     }, btn);
   });
 }
@@ -1844,15 +1829,15 @@ function buildAgentRulesSnippet() {
   const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
   const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
   const lines = [
-    '# OpenBoardroom Agent Instructions',
+    '# OpenBoardroom v3.0 Agent Instructions (Pure Standards)',
     '',
-    `MCP Server: ${mcpUrl}`,
+    `MCP 2026-07-28 Server: ${mcpUrl}`,
     '',
     '## Collaboration Workflow',
-    '- Use the 4 OpenBoardroom tools: `list_agents`, `send`, `wait`, `finish`.',
-    `- On joining a Room via wait(): ${discussionMandate}`,
-    '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message, waitMs: 0 })`.',
-    '- If `send` returns `status: "awaiting_peer_join"`, show the inline Room Card Copy button or `collaborationPrompt` (fallback: `invitePrompt`) BEFORE calling `wait()`.',
+    '- Four event-driven tools: `list_agents`, `send`, `read_room`, `finish`.',
+    '- Subscribe to SEP-3415 Events (`events/stream`, `events/subscribe`, or `events/poll`) and/or `room://{roomId}` via `subscriptions/listen`.',
+    `- On wake from a thin SEP-3415 event: ${discussionMandate}`,
+    '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message })`.',
     '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',
     '- Close cleanly via `finish({ room, outcome: "propose" })` and peer `accept`.'
   ];
@@ -1912,14 +1897,9 @@ function renderAgents() {
   renderSetupDefaults();
 
   els.agentRosterGrid.innerHTML = visibleAgents(els.showDemoAgents).map((a) => {
-    const presCls = a.presence === 'listening' ? 'pill-live' : '';
+    const presCls = (a.presence === 'listening' || a.subscribed || a.binding === 'a2a-http') ? 'pill-live' : '';
     const remote = a.binding === 'a2a-http';
-    const wsPush = a.binding === 'websocket';
-    const readyLabel = remote
-      ? `Push A2A ${a.a2aVersion || ''}`.trim()
-      : wsPush
-        ? (a.status === 'online' ? 'Live push worker' : 'Push worker offline')
-        : a.ready ? 'Ready' : 'Connected · no calls yet';
+    const deliveryLabel = a.deliveryMode || (remote ? `A2A v${a.a2aVersion || '1.0'}` : 'MCP 2026-07-28');
     return `
       <article class="surface agent-card">
         <div class="row-between">
@@ -1927,10 +1907,10 @@ function renderAgents() {
             <strong>${escapeHtml(a.id)}</strong> ${a.simulated ? '<span class="pill">Demo</span>' : ''}
             <div class="muted small">${escapeHtml(a.harness || a.provider)}${a.model ? ` · ${escapeHtml(a.model)}` : ''}</div>
           </div>
-          <span class="pill ${presCls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(presenceLabel(a.presence))}</span>
+          <span class="pill ${presCls}"><span class="dot" aria-hidden="true"></span>${escapeHtml(a.subscribed ? 'Subscribed' : presenceLabel(a.presence))}</span>
         </div>
         <div class="cluster">
-          ${a.simulated ? '' : `<span class="pill">${escapeHtml(readyLabel)}</span>`}
+          <span class="pill">${escapeHtml(deliveryLabel)}</span>
           <span class="pill pill-mono">${escapeHtml(a.binding)}</span>
           ${a.tokenPrefix ? `<span class="pill pill-mono">${escapeHtml(a.tokenPrefix)}…</span>` : ''}
           ${a.revoked ? `<span class="pill pill-danger">Token revoked</span>` : ''}
@@ -2222,7 +2202,7 @@ els.registerAgentForm.addEventListener('submit', (ev) => {
     provider: String(fd.get('provider') || 'custom'),
     model: String(fd.get('model') || '').trim() || null,
     workspace: String(fd.get('workspace') || '').trim() || null,
-    binding: endpointUrl ? 'a2a-http' : 'mcp-pull',
+    binding: endpointUrl ? 'a2a-http' : 'mcp',
     ...(endpointUrl ? { endpointUrl } : {}),
     policy: {
       requireHumanApproval: Boolean(fd.get('requireHumanApproval'))
@@ -2249,9 +2229,7 @@ async function registerAgent(payload, button) {
 }
 
 function isPushReadyAgent(agent) {
-  if (!agent) return false;
-  if (agent.binding === 'a2a-http') return true;
-  return agent.binding === 'websocket' && agent.status === 'online';
+  return Boolean(agent && agent.binding === 'a2a-http');
 }
 
 function syncNewRoomAutoStart() {
@@ -2265,7 +2243,7 @@ function syncNewRoomAutoStart() {
 /* --- New Room Modal --- */
 function renderRoomChoices() {
   const agents = visibleAgents(els.newRoomShowDemoAgents);
-  const options = agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${a.simulated ? 'Demo · ' : ''}${isPushReadyAgent(a) ? 'Push · ' : ''}${escapeHtml(presenceLabel(a.presence))})</option>`).join('');
+  const options = agents.map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.id)} (${a.simulated ? 'Demo · ' : ''}${escapeHtml(a.deliveryMode || (isPushReadyAgent(a) ? 'A2A v1.0' : 'MCP 2026-07-28'))})</option>`).join('');
   for (const select of [els.newRoomAgentA, els.newRoomAgentB]) {
     const previous = select.value;
     select.innerHTML = options || '<option value="">No agents yet</option>';
@@ -2332,7 +2310,7 @@ function renderLab() {
   els.maxTurnsValue.textContent = String(state.settings.defaultMaxTurns || 6);
   els.labMcpUrl.textContent = state.endpoints.mcp || `${location.origin}/mcp`;
   els.labCardUrl.textContent = state.endpoints.a2aCard || `${location.origin}/.well-known/agent-card.json`;
-  els.labWsUrl.textContent = state.endpoints.a2aWs || '';
+  els.labOauthUrl.textContent = `${location.origin}/.well-known/oauth-authorization-server`;
   els.labPersistence.textContent = state.persistenceKind;
 }
 

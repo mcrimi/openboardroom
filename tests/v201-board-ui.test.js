@@ -168,34 +168,26 @@ test('existing Rooms retain demo participants with their simulated marker', () =
   assert.deepEqual(room.participants.map((p) => p.simulated), [true, false]);
 });
 
-test('nudges and shortcuts default to wait(); cross-owner invites retain the join code', async () => {
+test('queued liveness, C shortcut, and cross-owner invites use read_room() in v3.0', async () => {
   const ui = cockpit();
-  const task = { contextId: 'room', toAgent: 'peer', status: { state: TASK_STATE.SUBMITTED } };
+  const task = { contextId: 'room', toAgent: 'peer', status: { state: TASK_STATE.SUBMITTED }, createdAt: new Date().toISOString() };
   const room = serializeRoomForUi({
     tasks: new Map([['task', task]]),
     serializeTaskForUi: (t) => t,
+    getAgent: () => null,
     getAgentPresence: () => 'offline'
   }, { id: 'room' });
-  assert.match(room.liveness.text, /call wait\(\)/);
+  assert.match(room.liveness.text, /Queued for peer/);
   const copies = [];
   ui.mockCopy((text) => copies.push(text));
-  const button = {};
-  ui.els.roomBanners.querySelector = (selector) => selector === '[data-copy-join]'
-    ? { addEventListener: (name, fn) => { button[name] = fn; } }
-    : null;
-  ui.renderRoomBanners(room);
-  assert.match(ui.els.roomBanners.innerHTML, /Copy wait\(\) prompt/);
-  assert.match(ui.els.roomBanners.innerHTML, /If supported, <code>\/openboardroom:join/);
-  button.click();
   ui.state.rooms = [room];
   ui.state.route = { view: 'room', roomId: room.id };
   ui.document.keydown({ key: 'c', preventDefault() {} });
-  assert.match(copies[0], /^Call wait\(\) on your OpenBoardroom MCP/);
-  assert.equal(copies[1], copies[0]);
+  assert.match(copies[0], /^Call read_room\(\{\}\) on your OpenBoardroom MCP 2026-07-28/);
 
   ui.mockApi(async () => ({ inviteCode: 'ABCD' }));
   await ui.els.roomInviteBtn.click();
-  assert.match(copies[2], /wait\(\{ joinCode: "ABCD" \}\)/);
+  assert.match(copies[1], /read_room\(\{ joinCode: "ABCD" \}\)/);
   ui.renderRoomBanners({ paused: true, pausedAt: new Date(0).toISOString() });
-  assert.match(ui.els.roomBanners.innerHTML, /call wait\(\)/);
+  assert.match(ui.els.roomBanners.innerHTML, /Resume Room/);
 });

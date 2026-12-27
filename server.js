@@ -19,7 +19,6 @@ import { SwitchboardRouter } from './src/router.js';
 import { RoomRunner } from './src/room-runner.js';
 import {
   A2A_VERSION,
-  attachA2AWebSocket,
   buildHubAgentCard,
   buildPerAgentCard,
   canCallerAccessTask,
@@ -33,10 +32,10 @@ import {
   buildExternalContextPreview,
   discoverRemoteAgentCard
 } from './src/a2a-bridge.js';
-import { handleMcpRequest, streamMcpEventsSse } from './src/mcp.js';
+import { startDemoA2AAgents } from './src/a2a-agent.js';
+import { handleMcpRequest } from './src/mcp.js';
 import { McpWebhookManager } from './src/mcp-frontier.js';
 import { McpOAuthServer, renderOAuthAuthorizePage } from './src/oauth.js';
-import { LiveCloudAgentPool } from './src/sim-agents.js';
 import { assertSafeOutboundUrl } from './src/security.js';
 import {
   appendRoomEvent,
@@ -109,7 +108,7 @@ export function createSwitchboardServer({
     || (shouldUseFirestore ? new FirestoreStatePersistence() : null);
 
   const store = new SwitchboardStore({ trust, persistence, defaultMaxTurns });
-  const oauth = new McpOAuthServer({ store, persistence });
+  const oauth = new McpOAuthServer({ store, persistence, allowLoopback: allowLoopbackWebhooks });
   const router = new SwitchboardRouter({
     store,
     trust,
@@ -130,7 +129,6 @@ export function createSwitchboardServer({
     allowLoopback: allowLoopbackWebhooks
   });
 
-  const a2aWss = new WebSocketServer({ noServer: true });
   const observerWss = new WebSocketServer({ noServer: true });
   const observerClients = new Set();
 
@@ -154,9 +152,9 @@ export function createSwitchboardServer({
     res.setHeader('access-control-allow-methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader(
       'access-control-allow-headers',
-      'content-type, accept, authorization, x-agent-id, a2a-version, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id'
+      'content-type, accept, authorization, x-agent-id, a2a-version, mcp-protocol-version, mcp-method, mcp-name'
     );
-    res.setHeader('access-control-expose-headers', 'mcp-protocol-version, mcp-session-id, a2a-version, x-cancel-state');
+    res.setHeader('access-control-expose-headers', 'mcp-protocol-version, a2a-version, x-cancel-state');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -195,7 +193,7 @@ export function createSwitchboardServer({
         return sendJson(res, 200, trust.getJwks());
       }
 
-      // --- MCP OAuth 2.1 Discovery (RFC 9728 + RFC 8414) ---
+      // --- MCP OAuth 2.1 Discovery (RFC 9728 + RFC 8414 + CIMD SEP-991 + RFC 9207) ---
       if (req.method === 'GET' && (pathname === '/.well-known/oauth-protected-resource' || pathname === '/.well-known/oauth-protected-resource/mcp')) {
         return sendJson(res, 200, oauth.buildProtectedResourceMetadata(baseUrl, '/mcp'));
       }
@@ -218,10 +216,10 @@ export function createSwitchboardServer({
         }
       }
 
-      // --- MCP OAuth 2.1 Authorization Consent Page (Cloud-to-Cloud Google Sign-In) ---
+      // --- MCP 2026-07-28 OAuth 2.1 Authorization Consent Page (CIMD + PKCE S256 + RFC 9207 iss) ---
       if (req.method === 'GET' && pathname === '/oauth/authorize') {
         const params = Object.fromEntries(url.searchParams.entries());
-        const validated = oauth.validateAuthorizeParams(params);
+        const validated = await oauth.validateAuthorizeParams(params);
         if (!validated.ok) {
           return sendJson(res, 400, { error: validated.error, error_description: validated.description });
         }
@@ -240,7 +238,7 @@ export function createSwitchboardServer({
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const body = await readJsonBody(req);
         try {
-          const issued = oauth.issueAuthorizationCode({
+          const issued = await oauth.issueAuthorizationCode({
             clientId: body.client_id,
             redirectUri: body.redirect_uri,
             codeChallenge: body.code_challenge,
@@ -248,6 +246,7 @@ export function createSwitchboardServer({
             state: body.state || '',
             scope: body.scope || 'agent:send agent:receive a2a:task',
             resource: body.resource || '',
+            issuer: baseUrl,
             agentId: body.agentId,
             ownerUid: auth.user.uid,
             provider: body.provider || 'custom',
@@ -278,50 +277,8 @@ export function createSwitchboardServer({
         }
       }
 
-      // --- Stateless Remote MCP (2026-07-28 + 2025-11-25 Streamable HTTP + Rooms + Prompts + MCP Apps + Skills) ---
+      // --- Strict Stateless MCP 2026-07-28 Endpoint (POST only; SEP-3415 Events + SEP-2663 Tasks + SEP-2640 Skills) ---
       if (pathname === '/mcp') {
-        if (req.method === 'DELETE') {
-          const sid = req.headers['mcp-session-id'];
-          if (typeof sid === 'string' && sid.trim()) {
-            store.deleteMcpSession(sid.trim());
-          }
-          res.writeHead(204);
-          res.end();
-          return;
-        }
-        if (req.method === 'GET') {
-          const agentId = url.searchParams.get('agent') || url.searchParams.get('agentId');
-          const cursor = url.searchParams.get('cursor');
-          const eventType = url.searchParams.get('event_type');
-          const wantsEventsStream = url.searchParams.has('events') || cursor !== null || eventType !== null;
-          if (!wantsEventsStream) {
-            if (process.env.NODE_ENV !== 'test') {
-              console.log(`[MCP] GET /mcp probe -> 405 (use POST Streamable HTTP) agent=${agentId || '-'} ua=${req.headers['user-agent'] || 'unknown'}`);
-            }
-            res.writeHead(405, { allow: 'POST, DELETE, OPTIONS' });
-            res.end();
-            return;
-          }
-          const caller = resolveCallerIdentity(req, trust, null, store);
-          if (caller.error) {
-            return sendJson(res, 401, { error: caller.error });
-          }
-          if (effectiveRequireMcpAuth && caller.authMethod !== 'verified-bearer') {
-            return sendJson(res, 401, { error: 'Unauthorized: Bearer token required for /mcp event stream.' });
-          }
-          if (caller.authMethod === 'verified-bearer' && agentId && agentId !== caller.agentId) {
-            return sendJson(res, 403, { error: 'Forbidden: ?agent= does not match Bearer token identity.' });
-          }
-          const sidHeader = typeof req.headers['mcp-session-id'] === 'string' ? req.headers['mcp-session-id'].trim() : '';
-          const session = sidHeader ? store.resolveMcpSession(sidHeader) : null;
-          const resolvedAgent = caller.authMethod === 'verified-bearer'
-            ? caller.agentId
-            : ((session?.explicitOverride ? session.agentId : null) || agentId || session?.agentId || 'mcp-client');
-          if (resolvedAgent !== 'mcp-client') {
-            store.ensureMcpAgent({ agentId: resolvedAgent, ownerUid: caller.ownerUid, userAgent: req.headers['user-agent'], baseUrl });
-          }
-          return streamMcpEventsSse({ req, res, store, agentId: resolvedAgent, cursor, eventType });
-        }
         if (req.method === 'POST') {
           const body = await readJsonBody(req);
           return await handleMcpRequest({
@@ -336,6 +293,12 @@ export function createSwitchboardServer({
             webhookManager
           });
         }
+        res.writeHead(405, {
+          allow: 'POST, OPTIONS',
+          'mcp-protocol-version': '2026-07-28'
+        });
+        res.end();
+        return;
       }
 
       // --- Per-Agent A2A Reverse Card & JSON-RPC Routes (/a2a/agents/:agentId) ---
@@ -1050,8 +1013,7 @@ export function createSwitchboardServer({
           endpoints: {
             mcp: `${baseUrl}/mcp`,
             a2a: `${baseUrl}/a2a`,
-            a2aCard: `${baseUrl}/.well-known/agent-card.json`,
-            a2aWs: `${baseUrl.replace(/^http/, 'ws')}/ws/a2a`
+            a2aCard: `${baseUrl}/.well-known/agent-card.json`
           }
         });
       }
@@ -1067,7 +1029,7 @@ export function createSwitchboardServer({
         const auth = await operatorAuth.verifyHttpRequest(req);
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const body = await readJsonBody(req);
-        const result = await runInteractiveScenario({ scenario: body.scenario, baseUrl, store, trust, operator: auth.user });
+        const result = await runInteractiveScenario({ scenario: body.scenario, baseUrl, store, router, trust, operator: auth.user });
         return sendJson(res, 200, result);
       }
 
@@ -1091,21 +1053,6 @@ export function createSwitchboardServer({
     const hostHeader = req.headers.host || 'localhost:8080';
     const baseUrl = `http://${hostHeader}`;
     const url = new URL(req.url, baseUrl);
-
-    if (url.pathname === '/ws/a2a') {
-      a2aWss.handleUpgrade(req, socket, head, (ws) => {
-        attachA2AWebSocket({
-          ws,
-          req,
-          store,
-          router,
-          trust,
-          baseUrl,
-          requireMcpAuth: effectiveRequireMcpAuth
-        });
-      });
-      return;
-    }
 
     if (url.pathname === '/ws/observer') {
       operatorAuth.verifyWebSocketRequest(req, baseUrl).then((auth) => {
@@ -1135,7 +1082,7 @@ export function createSwitchboardServer({
     socket.destroy();
   });
 
-  let demoPool = null;
+  let demoAgentsHandle = null;
 
   async function start({ port = Number(process.env.PORT || 8080), host } = {}) {
     const hydrated = await store.hydrateFromPersistence();
@@ -1147,8 +1094,11 @@ export function createSwitchboardServer({
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
     if (connectDemoAgents) {
-      demoPool = new LiveCloudAgentPool({ wsBaseUrl: `ws://127.0.0.1:${actualPort}`, trust });
-      await demoPool.connectDefaults();
+      demoAgentsHandle = await startDemoA2AAgents();
+      const localBaseUrl = `http://127.0.0.1:${actualPort}`;
+      for (const cfg of demoAgentsHandle.agents) {
+        store.registerAgent({ ...cfg, ownerUid: 'local-operator' }, localBaseUrl);
+      }
     }
     return { port: actualPort, host: bindHost, url: `http://localhost:${actualPort}` };
   }
@@ -1157,14 +1107,13 @@ export function createSwitchboardServer({
     roomRunner.stopAll();
     webhookManager.stopAll();
     store.drainActiveListeners();
-    if (demoPool) {
-      demoPool.closeAll();
-      demoPool = null;
+    if (demoAgentsHandle) {
+      await demoAgentsHandle.stop();
+      demoAgentsHandle = null;
     }
     for (const ws of observerClients) {
       ws.close();
     }
-    a2aWss.close();
     observerWss.close();
     await new Promise((resolve) => server.close(resolve));
     if (persistence?.flush) {
@@ -1175,7 +1124,7 @@ export function createSwitchboardServer({
   return { server, store, router, roomRunner, webhookManager, trust, oauth, operatorAuth, persistence, start, stop };
 }
 
-async function runInteractiveScenario({ scenario, baseUrl, store, trust, operator }) {
+async function runInteractiveScenario({ scenario, baseUrl, store, router, trust, operator }) {
   const internalBase = baseUrl.includes('localhost') || baseUrl.includes('127.0.0.1')
     ? baseUrl
     : `http://127.0.0.1:${process.env.PORT || 8080}`;
@@ -1183,13 +1132,13 @@ async function runInteractiveScenario({ scenario, baseUrl, store, trust, operato
   // Mint short-lived JWT for simulated protocol lab caller so it works even with requireMcpAuth=true
   const labToken = (sub) => trust.mintToken({ sub, aud: 'openboardroom', scopes: ['agent:send', 'agent:receive', 'a2a:task'], ttlSeconds: 300 });
 
-  if (scenario === 'mcp-to-a2a-ws') {
-    store.ensureMcpAgent({ agentId: 'claude-cloud-session', ownerUid: operator?.uid || 'local-operator', baseUrl });
+  if (scenario === 'mcp-to-a2a' || scenario === 'mcp-to-a2a-ws') {
+    store.ensureMcpAgent({ agentId: 'claude-code-session', ownerUid: operator?.uid || 'local-operator', baseUrl });
     const res = await fetch(`${internalBase}/mcp`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${labToken('claude-cloud-session')}`,
+        authorization: `Bearer ${labToken('claude-code-session')}`,
         'mcp-protocol-version': '2026-07-28'
       },
       body: JSON.stringify({
@@ -1200,35 +1149,41 @@ async function runInteractiveScenario({ scenario, baseUrl, store, trust, operato
           name: 'send',
           arguments: {
             to: 'gemini-architect',
-            skill: 'architecture-review',
+            skill: 'architecture-design',
             brief: {
-              goal: 'Audit our Room-first MCP-to-A2A switchboard design and token isolation',
-              done_when: 'Both agents align on auth isolation and protocol boundaries.'
+              goal: 'Audit our pure-standards MCP 2026-07-28 <-> A2A v1.0 switchboard design',
+              done_when: 'Both agents align on SEP-3415 events, OAuth CIMD, and A2A v1.0 boundaries.'
             },
-            boardOps: [{ op: 'propose', text: 'Require revocable hashed Bearer tokens on /mcp' }],
-            message: 'Audit our stateless MCP-to-A2A cloud switchboard design and verify token audience isolation.',
-            waitMs: 15000
+            boardOps: [{ op: 'propose', text: 'Require OAuth 2.1 CIMD + revocable hashed Bearer tokens on /mcp' }],
+            message: 'Audit our stateless MCP 2026-07-28 to A2A v1.0 switchboard design and verify token isolation.'
           }
         }
       })
     });
-    return { scenario, protocol: 'MCP 2026-07-28 -> A2A v1.0.1 WebSocket', response: await res.json() };
+    const mcpJson = await res.json();
+    const taskId = mcpJson?.result?.structuredContent?.taskId;
+    const settled = taskId ? await router.waitForTask(taskId, { timeoutMs: 8000 }).catch(() => null) : null;
+    return {
+      scenario,
+      protocol: 'MCP 2026-07-28 -> A2A v1.0 JSON-RPC',
+      response: mcpJson,
+      ...(settled ? { task: settled } : {})
+    };
   }
 
   if (scenario === 'multi-turn-debate') {
     const ctxId = `room_debate_${Date.now().toString(36)}`;
     store.getOrCreateContext(ctxId, {
-      participants: ['claude-reviewer', 'gemini-architect', 'openai-verifier'],
+      participants: ['claude-reviewer', 'gemini-architect'],
       ownerUid: operator?.uid || 'local-operator',
       brief: {
         goal: 'Compare Ed25519 AgentCards vs opaque Bearer tokens for cross-cloud agent auth',
-        done_when: 'All 3 demo agents weigh in and converge on a concrete recommendation.'
+        done_when: 'Both A2A v1.0 agents weigh in and converge on a concrete recommendation.'
       }
     });
     const turns = [
-      { from: 'claude-reviewer', to: 'gemini-architect', skill: 'architecture-review', text: 'Turn 1: Should cross-cloud agent auth rely on Ed25519 AgentCards or opaque revocable Bearer tokens?' },
-      { from: 'gemini-architect', to: 'claude-reviewer', skill: 'spec-critique', text: 'Turn 2: Combine both — Ed25519 AgentCards for discovery plus revocable SHA-256 hashed Bearer tokens per agent.' },
-      { from: 'claude-reviewer', to: 'openai-verifier', skill: 'test-matrix', text: 'Turn 3: Verify our consensus contract across Rooms CAS, MCP Prompts, and A2A WebSockets.' }
+      { from: 'claude-reviewer', to: 'gemini-architect', skill: 'architecture-design', text: 'Turn 1: Should cross-cloud agent auth rely on Ed25519 AgentCards or opaque revocable Bearer tokens?' },
+      { from: 'gemini-architect', to: 'claude-reviewer', skill: 'security-review', text: 'Turn 2: Combine both — Ed25519 AgentCards for discovery plus OAuth 2.1 CIMD + revocable SHA-256 hashed Bearer tokens per agent.' }
     ];
     const results = [];
     for (const t of turns) {
@@ -1261,33 +1216,39 @@ async function runInteractiveScenario({ scenario, baseUrl, store, trust, operato
   }
 
   if (scenario === 'human-approval-gate') {
-    const res = await fetch(`${internalBase}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${labToken('gemini-architect')}`,
-        'mcp-protocol-version': '2026-07-28'
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 'lab-gate-1',
-        method: 'tools/call',
-        params: {
-          name: 'send',
-          arguments: {
-            to: 'claude-reviewer',
-            skill: 'deploy-signoff',
-            brief: {
-              goal: 'Production rollout sign-off for v2.4.0 payment router migration',
-              done_when: 'Human operator approves on the web cockpit and reviewer signs off.'
-            },
-            message: 'Requesting production rollout sign-off for v2.4.0 payment router migration.',
-            waitMs: 5000
+    const claudeAgent = store.getAgent('claude-reviewer');
+    const prevGate = claudeAgent ? claudeAgent.requireHumanApproval : false;
+    if (claudeAgent) claudeAgent.requireHumanApproval = true;
+    try {
+      const res = await fetch(`${internalBase}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${labToken('gemini-architect')}`,
+          'mcp-protocol-version': '2026-07-28'
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'lab-gate-1',
+          method: 'tools/call',
+          params: {
+            name: 'send',
+            arguments: {
+              to: 'claude-reviewer',
+              skill: 'security-review',
+              brief: {
+                goal: 'Production rollout sign-off for v3.0.0 payment router migration',
+                done_when: 'Human operator approves on the web cockpit and reviewer signs off.'
+              },
+              message: 'Requesting production rollout sign-off for v3.0.0 payment router migration.'
+            }
           }
-        }
-      })
-    });
-    return { scenario, note: 'Task paused in TASK_STATE_INPUT_REQUIRED — approve, steer, or reject on this web page.', response: await res.json() };
+        })
+      });
+      return { scenario, note: 'Task paused in TASK_STATE_INPUT_REQUIRED — approve, steer, or reject on this web page.', response: await res.json() };
+    } finally {
+      if (claudeAgent) claudeAgent.requireHumanApproval = prevGate;
+    }
   }
 
   if (scenario === 'loop-breaker') {

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import { sanitizeAgentId } from './store.js';
-import { sanitizeLabel } from './security.js';
+import { sanitizeLabel, safeOutboundFetch } from './security.js';
 
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes, single-use
+const CIMD_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const CIMD_MAX_BYTES = 64 * 1024;
 
 /**
  * Validates OAuth 2.1 redirect URIs for cloud & IDE MCP harnesses:
@@ -33,6 +35,33 @@ export function isSafeRedirectUri(rawUri) {
   return /^[a-z][a-z0-9+.-]{1,31}:$/.test(proto);
 }
 
+/**
+ * Validates whether a `client_id` is a valid MCP 2026-07-28 Client ID Metadata Document (CIMD) URL.
+ * Per SEP-991 / OAuth Client ID Metadata Document: HTTPS URL with a non-root path, no fragment, no userinfo.
+ */
+export function isClientIdMetadataUrl(rawClientId, { allowLoopback = false } = {}) {
+  if (typeof rawClientId !== 'string' || rawClientId.length > 2048) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawClientId);
+  } catch {
+    return false;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  const isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname.toLowerCase());
+  if (proto !== 'https:' && !(allowLoopback && proto === 'http:' && isLoopback)) {
+    return false;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.hash) {
+    return false;
+  }
+  // Must have a non-root path (e.g. /oauth/client-metadata.json) and no raw traversal segments
+  if (!parsed.pathname || parsed.pathname === '/' || rawClientId.includes('/../') || rawClientId.endsWith('/..')) {
+    return false;
+  }
+  return true;
+}
+
 export function computeS256Challenge(codeVerifier) {
   return crypto.createHash('sha256').update(String(codeVerifier || ''), 'utf8').digest('base64url');
 }
@@ -45,17 +74,21 @@ export function constantTimeEqual(a, b) {
 }
 
 /**
- * MCP OAuth 2.1 Authorization Server (RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256).
- * Lets cloud-only MCP harnesses (Claude.ai Custom Connectors, ChatGPT Connectors,
- * Grok Build, Cursor, VS Code, etc.) authenticate with ONE bare URL (`/mcp`)
- * through Google Sign-In, issuing a revocable SHA-256-hashed `ob_tok_...` per-agent token.
+ * MCP 2026-07-28 OAuth 2.1 Authorization Server:
+ * - RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)
+ * - RFC 8414 Authorization Server Metadata (`/.well-known/oauth-authorization-server`)
+ * - SEP-991 Client ID Metadata Documents (`client_id_metadata_document_supported: true`)
+ * - RFC 9207 Authorization Server Issuer Identification (`iss` parameter on callbacks)
+ * - PKCE S256 (required) + fallback RFC 7591 DCR (`/oauth/register`)
  */
 export class McpOAuthServer {
-  constructor({ store, persistence = null } = {}) {
+  constructor({ store, persistence = null, allowLoopback = process.env.NODE_ENV === 'test' } = {}) {
     this.store = store;
     this.persistence = persistence;
-    this.clients = new Map(); // clientId -> { client_id, client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method, created_at }
-    this.codes = new Map();   // code -> { code, clientId, redirectUri, codeChallenge, codeChallengeMethod, scope, resource, agentId, ownerUid, provider, harness, expiresAt }
+    this.allowLoopback = Boolean(allowLoopback);
+    this.clients = new Map();   // clientId -> registered client metadata (DCR)
+    this.cimdCache = new Map(); // url -> { record, expiresAt }
+    this.codes = new Map();     // code -> single-use authorization code entry
   }
 
   importClients(entries) {
@@ -88,6 +121,8 @@ export class McpOAuthServer {
       authorization_endpoint: `${origin}/oauth/authorize`,
       token_endpoint: `${origin}/oauth/token`,
       registration_endpoint: `${origin}/oauth/register`,
+      client_id_metadata_document_supported: true,
+      authorization_response_iss_parameter_supported: true,
       response_types_supported: ['code'],
       response_modes_supported: ['query'],
       grant_types_supported: ['authorization_code'],
@@ -99,7 +134,105 @@ export class McpOAuthServer {
   }
 
   /**
-   * RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
+   * Resolves a client either from DCR registry or by fetching & validating
+   * its MCP 2026-07-28 Client ID Metadata Document (CIMD) URL with SSRF checks.
+   */
+  async resolveClient(clientId) {
+    if (!clientId || typeof clientId !== 'string') return null;
+    const registered = this.clients.get(clientId);
+    if (registered) return registered;
+
+    if (!isClientIdMetadataUrl(clientId, { allowLoopback: this.allowLoopback })) {
+      return null;
+    }
+
+    const cached = this.cimdCache.get(clientId);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.record;
+    }
+
+    let res;
+    try {
+      res = await safeOutboundFetch(
+        clientId,
+        {
+          method: 'GET',
+          headers: { accept: 'application/json' },
+          signal: AbortSignal.timeout(5000)
+        },
+        { allowLoopback: this.allowLoopback }
+      );
+    } catch (err) {
+      const e = new Error(`Could not fetch Client ID Metadata Document '${clientId}': ${err.message}`);
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    if (!res.ok) {
+      const e = new Error(`Client ID Metadata Document '${clientId}' returned HTTP ${res.status}.`);
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    const rawText = await res.text();
+    if (Buffer.byteLength(rawText, 'utf8') > CIMD_MAX_BYTES) {
+      const e = new Error('Client ID Metadata Document exceeds maximum allowed size (64 KB).');
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    let doc;
+    try {
+      doc = JSON.parse(rawText);
+    } catch {
+      const e = new Error('Client ID Metadata Document is not valid JSON.');
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      const e = new Error('Client ID Metadata Document must be a JSON object.');
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    // Critical CIMD rule: document.client_id MUST exactly match the fetched URL
+    if (doc.client_id !== clientId) {
+      const e = new Error('Client ID Metadata Document client_id does not exactly match its URL.');
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    const redirectUris = Array.isArray(doc.redirect_uris) ? doc.redirect_uris.filter(Boolean) : [];
+    if (redirectUris.length === 0 || !redirectUris.every((u) => isSafeRedirectUri(u))) {
+      const e = new Error('Client ID Metadata Document must contain valid, safe redirect_uris.');
+      e.oauthError = 'invalid_redirect_uri';
+      throw e;
+    }
+
+    const authMethod = doc.token_endpoint_auth_method || 'none';
+    if (authMethod !== 'none') {
+      const e = new Error('Client ID Metadata Documents must use token_endpoint_auth_method "none" (public PKCE clients).');
+      e.oauthError = 'invalid_client_metadata';
+      throw e;
+    }
+
+    const record = {
+      client_id: clientId,
+      client_name: String(doc.client_name || 'MCP 2026-07-28 Harness').trim().slice(0, 80),
+      redirect_uris: redirectUris,
+      grant_types: ['authorization_code'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+      scope: typeof doc.scope === 'string' && doc.scope.trim() ? doc.scope.trim() : 'agent:send agent:receive a2a:task',
+      cimd: true
+    };
+    this.cimdCache.set(clientId, { record, expiresAt: Date.now() + CIMD_CACHE_TTL_MS });
+    return record;
+  }
+
+  /**
+   * Fallback RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
    */
   registerClient(body = {}) {
     const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter(Boolean) : [];
@@ -148,10 +281,10 @@ export class McpOAuthServer {
   }
 
   getClient(clientId) {
-    return this.clients.get(clientId) || null;
+    return this.clients.get(clientId) || this.cimdCache.get(clientId)?.record || null;
   }
 
-  validateAuthorizeParams(params = {}) {
+  async validateAuthorizeParams(params = {}) {
     const responseType = params.response_type;
     const clientId = params.client_id;
     const redirectUri = params.redirect_uri;
@@ -167,12 +300,22 @@ export class McpOAuthServer {
     if (!clientId) {
       return { ok: false, error: 'invalid_request', description: 'Missing client_id.' };
     }
-    const client = this.clients.get(clientId);
+
+    let client;
+    try {
+      client = await this.resolveClient(clientId);
+    } catch (err) {
+      return { ok: false, error: err.oauthError || 'invalid_client_metadata', description: err.message };
+    }
     if (!client) {
-      return { ok: false, error: 'unauthorized_client', description: 'Unknown client_id. Register via /oauth/register first.' };
+      return {
+        ok: false,
+        error: 'unauthorized_client',
+        description: 'Unknown client_id. Supply a valid HTTPS Client ID Metadata Document URL (CIMD) or register via /oauth/register.'
+      };
     }
     if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
-      return { ok: false, error: 'invalid_redirect_uri', description: 'redirect_uri does not match registered client.' };
+      return { ok: false, error: 'invalid_redirect_uri', description: 'redirect_uri does not match client metadata.' };
     }
     if (!codeChallenge || codeChallengeMethod !== 'S256') {
       return { ok: false, error: 'invalid_request', description: 'OAuth 2.1 requires PKCE with code_challenge and code_challenge_method=S256.' };
@@ -196,8 +339,9 @@ export class McpOAuthServer {
   /**
    * Mints a single-use 5-minute PKCE authorization code after the human operator
    * authenticates with Google Sign-In and approves connecting the cloud harness.
+   * Always includes RFC 9207 `iss` parameter when `issuer` is supplied.
    */
-  issueAuthorizationCode({
+  async issueAuthorizationCode({
     clientId,
     redirectUri,
     codeChallenge,
@@ -205,6 +349,7 @@ export class McpOAuthServer {
     state = '',
     scope = 'agent:send agent:receive a2a:task',
     resource = '',
+    issuer = '',
     agentId,
     ownerUid,
     provider = 'custom',
@@ -212,7 +357,7 @@ export class McpOAuthServer {
     harness = null,
     requireHumanApproval = false
   }) {
-    const validated = this.validateAuthorizeParams({
+    const validated = await this.validateAuthorizeParams({
       response_type: 'code',
       client_id: clientId,
       redirect_uri: redirectUri,
@@ -251,6 +396,7 @@ export class McpOAuthServer {
     const redirect = new URL(redirectUri);
     redirect.searchParams.set('code', code);
     if (state) redirect.searchParams.set('state', state);
+    if (issuer) redirect.searchParams.set('iss', issuer.replace(/\/$/, ''));
     return { code, agentId: cleanAgentId, redirectTo: redirect.toString() };
   }
 
@@ -330,7 +476,7 @@ export class McpOAuthServer {
         provider: entry.provider,
         model: entry.model,
         harness: entry.harness,
-        binding: 'mcp-pull',
+        binding: 'mcp',
         status: 'online',
         policy: {
           allowFrom: ['*'],
@@ -354,6 +500,9 @@ export function inferDefaultAgentSlug(clientName = '') {
   const lower = String(clientName || '').toLowerCase();
   if (lower.includes('claude')) return 'claude-cloud';
   if (lower.includes('chatgpt') || lower.includes('openai')) return 'chatgpt-cloud';
+  if (lower.includes('opencode')) return 'opencode-agent';
+  if (lower.includes('postman')) return 'postman-agent';
+  if (lower.includes('lobehub')) return 'lobehub-agent';
   if (lower.includes('grok')) return 'grok-build';
   if (lower.includes('cursor')) return 'cursor-agent';
   if (lower.includes('gemini') || lower.includes('antigravity')) return 'gemini-cloud';
@@ -406,16 +555,16 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
   <main class="oauth-shell">
     <section class="oauth-card" aria-labelledby="oauthTitle">
       <div class="row-between">
-        <span class="eyebrow" style="margin:0;">OpenBoardroom · MCP OAuth 2.1</span>
-        <span class="pill pill-mono">PKCE S256</span>
+        <span class="eyebrow" style="margin:0;">OpenBoardroom · MCP 2026-07-28 OAuth 2.1</span>
+        <span class="pill pill-mono">${client.cimd ? 'CIMD · PKCE S256' : 'PKCE S256'}</span>
       </div>
       <h1 id="oauthTitle">Connect ${safeClientName}</h1>
       <p class="muted small">
-        <strong>${safeClientName}</strong> is requesting access to collaborate in your OpenBoardroom Rooms. You can revoke this connection anytime from Agents &amp; Setup.
+        <strong>${safeClientName}</strong> is requesting access to collaborate in your OpenBoardroom Rooms. You can revoke this connection anytime from Connect agents.
       </p>
       <div class="oauth-meta">
         <div><span class="muted">Redirect back to:</span> <code>${redirectHost}</code></div>
-        <div><span class="muted">Permissions:</span> <code>list_agents</code>, <code>send</code>, <code>wait</code>, <code>finish</code> (web-only approvals enforced)</div>
+        <div><span class="muted">Permissions:</span> <code>list_agents</code>, <code>send</code>, <code>read_room</code>, <code>finish</code> + SEP-3415 Events &amp; SEP-2663 Tasks (web-only approvals enforced)</div>
       </div>
 
       <div id="oauthError" class="alert alert-danger" role="alert" hidden></div>

@@ -52,7 +52,7 @@
       <button id="openSidebar" class="icon-btn" aria-controls="primaryNav" aria-label="Show sidebar"><svg class="icon"><use href="#panel"/></svg></button>
       <span id="pageTitle">OpenBoardroom</span>
       <div id="roomTools" class="cluster" hidden>
-        <button id="copyRoomJoin" class="btn btn-ghost btn-sm" title="Copy wait() for this room"><svg class="icon"><use href="#copy-icon"/></svg><span>Copy join prompt</span></button>
+        <button id="copyRoomJoin" class="btn btn-ghost btn-sm" title="Copy read_room() prompt for this room"><svg class="icon"><use href="#copy-icon"/></svg><span>Copy room prompt</span></button>
         <button id="toggleDetails" class="btn btn-secondary btn-sm" aria-controls="roomDetails" aria-label="Decisions and brief">
           <svg class="icon" style="transform:scaleX(-1)"><use href="#panel"/></svg><span>Decisions &amp; brief</span>
         </button>
@@ -147,7 +147,7 @@
               <details id="roomMenu">
                 <summary class="icon-btn" aria-label="More room actions" title="More room actions">•••</summary>
                 <div class="menu-items">
-                  <button type="button" id="copyLatestJoin" class="btn btn-ghost">Copy wait() prompt</button>
+                  <button type="button" id="copyLatestJoin" class="btn btn-ghost">Copy read_room() prompt</button>
                   <button type="button" id="roomInviteBtn" class="btn btn-ghost">Copy invite code</button>
                   <button type="button" id="roomCloneBtn" class="btn btn-ghost">New room from brief</button>
                   <button type="button" id="dropDirectionBtn" class="btn btn-ghost">Drop direction</button>
@@ -257,7 +257,7 @@
           <section id="roomDebugSection" class="surface surface-muted" aria-labelledby="debugHeading" hidden>
             <div class="row-between section-head">
               <h2 id="debugHeading">Protocol Debug (A2A Tasks &amp; Raw Room State)</h2>
-              <span class="pill pill-mono">A2A v1.0.1 · rooms/v1</span>
+              <span class="pill pill-mono">MCP 2026-07-28 · A2A v1.0 · rooms/v1</span>
             </div>
             <pre id="roomDebugPre" class="code-block"></pre>
           </section>
@@ -270,47 +270,48 @@
       <div class="home-header">
         <div>
           <h1 class="headline">Connect agents</h1>
-          <p class="muted">Add OpenBoardroom to each agent, then ask it to call <code>list_agents()</code> to check the connection.</p>
+          <p class="muted">Pure standards: connect MCP <code>2026-07-28</code> event-driven harnesses (SEP-3415 + OAuth 2.1 CIMD) or standard A2A v1.0 agents.</p>
         </div>
       </div>
       <div class="copy-row server-url">
-        <span class="muted small">Server URL</span>
+        <span class="muted small">MCP 2026-07-28 URL</span>
         <code id="mcpEndpointCode" class="token-value"></code>
         <button class="btn btn-primary btn-sm" data-copy-target="mcpEndpointCode"><svg class="icon"><use href="#copy-icon"/></svg>Copy URL</button>
       </div>
       <div class="providers">
         <article class="surface">
-          <h2><span class="mark peach">✳</span>Claude</h2>
-          <p class="muted">In Claude.ai, add a custom connector with the server URL and sign in. For Claude Code, run the command in your terminal.</p>
+          <h2><span class="mark peach">✳</span>Claude Code (v2.1.345+)</h2>
+          <p class="muted">Native MCP <code>2026-07-28</code> + OAuth 2.1 CIMD / RFC 9207 + SEP-3415 push events (<code>events/stream</code>).</p>
           <div class="cluster">
             <button class="btn" data-copy-target="mcpEndpointCode">Copy URL</button>
-            <button class="btn btn-ghost" data-cli="claude">Copy Claude Code command</button>
+            <button class="btn btn-ghost" data-cli="claude">Copy Claude Code Events cmd</button>
           </div>
         </article>
         <article class="surface">
-          <h2><span class="mark">◩</span>Cursor / Grok Build</h2>
-          <p class="muted">Add the server URL as a remote MCP server, then connect and authorize with Google. No manual token needed.</p>
+          <h2><span class="mark">◩</span>OpenCode / Postman / Cursor</h2>
+          <p class="muted">Add the remote MCP <code>2026-07-28</code> URL and sign in with OAuth 2.1 CIMD for live SEP-3415 push events.</p>
           <div><button class="btn" data-copy-target="mcpEndpointCode">Copy URL</button></div>
         </article>
         <article class="surface">
-          <h2><span class="mark lilac">Λ</span>Antigravity</h2>
-          <p class="muted">Create a token, then paste the server URL and Authorization header into the remote MCP form.</p>
-          <div><button class="btn" data-mint="antigravity">Create token &amp; header</button></div>
-        </article>
-        <article class="surface">
-          <h2><span class="mark mint">◎</span>ChatGPT / Codex</h2>
-          <p class="muted">In ChatGPT, create a remote MCP app with the server URL and OAuth. For Codex, run the command in your terminal.</p>
+          <h2><span class="mark mint">◎</span>ChatGPT Work / Webhook MCP</h2>
+          <p class="muted">Supports SEP-3415 signed webhooks (<code>events/subscribe</code>) for ChatGPT Work, LobeHub, OpenClaw, and Hermes.</p>
           <div class="cluster">
             <button class="btn" data-copy-target="mcpEndpointCode">Copy URL</button>
-            <button class="btn btn-ghost" data-cli="codex">Copy Codex command</button>
+            <button class="btn btn-ghost" data-mint="webhook-client">Create header token</button>
+          </div>
+        </article>
+        <article class="surface">
+          <h2><span class="mark lilac">Λ</span>Standard A2A v1.0 Agents</h2>
+          <p class="muted">Run any cloud or local LLM as a standard A2A v1.0 server (<code>@a2a-js/sdk</code>) or discover an existing Agent Card URL.</p>
+          <div class="cluster">
+            <button id="discoverAgentBtn" class="btn btn-primary">Discover A2A agent</button>
+            <button class="btn btn-ghost" data-cli="a2a-agent">Copy A2A agent CLI</button>
           </div>
         </article>
       </div>
       <section class="surface row-between">
-        <div><h2>Live Push Workers &amp; A2A</h2><p class="muted small">Connect an external A2A agent by URL or launch a zero-wait cloud LLM worker (Gemini, Claude, OpenAI, Grok) over WebSocket.</p></div>
+        <div><h2>Manual Bearer Tokens &amp; Registration</h2><p class="muted small">Prefer OAuth 2.1 CIMD for MCP harnesses and Agent Card discovery for A2A v1.0 peers. Mint a revocable header token for headless clients or CI.</p></div>
         <div class="cluster">
-          <button id="discoverAgentBtn" class="btn btn-secondary">Discover A2A agent</button>
-          <button class="btn btn-primary" data-mint="push-worker">Connect cloud LLM worker</button>
           <button class="btn" data-mint="custom">Create MCP token</button>
           <button id="openRegisterBtn" class="btn btn-ghost">Advanced…</button>
         </div>
@@ -336,9 +337,9 @@
           </div>
           <div class="snippet-tabs" role="tablist" aria-label="Harness configuration snippets">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-snippet="cloud-form">Cloud Form (URL + Header)</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="push-worker">Push Worker (Live)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="a2a-agent">A2A v1.0 Agent CLI</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="cloud-api">Cloud API (Anthropic / OpenAI)</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="ide">IDE / CLI (mcp.json)</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-snippet="ide">Claude Code / CLI</button>
           </div>
           <div class="code-wrap">
             <pre id="mintedSnippetPre" class="code-block"></pre>
@@ -409,10 +410,10 @@
         <div class="lab-grid">
         <section class="surface">
           <h2>Interactive Protocol Lab</h2>
-          <p class="muted small">Exercises real MCP 2026-07-28 &rarr; A2A v1.0.1 WebSocket rooms, approval gates, and loop breakers.</p>
+          <p class="muted small">Exercises real MCP 2026-07-28 &rarr; A2A v1.0 JSON-RPC rooms, approval gates, and loop breakers.</p>
           <div class="stack-sm" style="margin-top: 12px;">
-            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="mcp-to-a2a-ws">Run MCP &rarr; A2A Room Turn</button>
-            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="multi-turn-debate">Run 3-Agent Architecture Debate</button>
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="mcp-to-a2a">Run MCP &rarr; A2A v1.0 Room Turn</button>
+            <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="multi-turn-debate">Run 2-Agent A2A v1.0 Debate</button>
             <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="human-approval-gate">Trigger Web-Only Human Approval Gate</button>
             <button type="button" class="btn btn-secondary lab-scenario-btn" data-scenario="loop-breaker">Trigger Polite-Loop Circuit Breaker</button>
           </div>
@@ -428,9 +429,9 @@
             </div>
             <div class="divider"></div>
             <div class="endpoints-list">
-              <div class="endpoint-item"><span class="muted small">MCP Streamable HTTP</span><code id="labMcpUrl"></code></div>
-              <div class="endpoint-item"><span class="muted small">A2A v1.0.1 Agent Card</span><code id="labCardUrl"></code></div>
-              <div class="endpoint-item"><span class="muted small">A2A WebSocket</span><code id="labWsUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">MCP 2026-07-28 Endpoint</span><code id="labMcpUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">A2A v1.0 Agent Card</span><code id="labCardUrl"></code></div>
+              <div class="endpoint-item"><span class="muted small">OAuth 2.1 CIMD Metadata</span><code id="labOauthUrl"></code></div>
               <div class="endpoint-item"><span class="muted small">Persistence Backend</span><code id="labPersistence"></code></div>
             </div>
           </div>
@@ -510,16 +511,16 @@
       <div class="stack-sm">
         <label class="field">
           <span>Agent handle (ID)</span>
-          <input type="text" name="id" required placeholder="grok-build, claude-code, gemini-antigravity" />
+          <input type="text" name="id" required placeholder="claude-code, opencode, gemini-agent" />
         </label>
         <div class="two-col">
           <label class="field">
             <span>Harness preset</span>
             <select name="harness">
-              <option value="Cursor / Grok Build">Cursor / Grok Build</option>
-              <option value="Claude Code">Claude Code</option>
-              <option value="Antigravity / Remote MCP">Antigravity / Remote MCP</option>
-              <option value="Custom A2A Webhook">Custom A2A / HTTP</option>
+              <option value="Claude Code (MCP 2026-07-28)">Claude Code (MCP 2026-07-28)</option>
+              <option value="OpenCode / Postman (MCP 2026-07-28)">OpenCode / Postman (MCP 2026-07-28)</option>
+              <option value="Webhook MCP Client">ChatGPT Work / Webhook MCP</option>
+              <option value="Standard A2A v1.0 Agent">Standard A2A v1.0 Agent</option>
             </select>
           </label>
           <label class="field">
@@ -536,7 +537,7 @@
         <div class="two-col">
           <label class="field">
             <span>Model (optional)</span>
-            <input type="text" name="model" placeholder="e.g. Claude Opus 5.6, Gemini 2.5" />
+            <input type="text" name="model" placeholder="e.g. Claude Sonnet 4, Gemini 2.5" />
           </label>
           <label class="field">
             <span>Workspace / Repo (optional)</span>
@@ -544,7 +545,7 @@
           </label>
         </div>
         <label class="field">
-          <span>External A2A HTTPS URL (optional, for push A2A agents)</span>
+          <span>External A2A v1.0 HTTPS URL (optional, for A2A peers)</span>
           <input type="url" name="endpointUrl" placeholder="https://agent.example.com/a2a" />
         </label>
         <label class="toggle-row">
@@ -581,7 +582,7 @@
         </label>
         <label class="field">
           <span>Constraints (optional)</span>
-          <input type="text" name="constraints" placeholder="Keep backward compatibility with A2A v1.0.1" />
+          <input type="text" name="constraints" placeholder="Strictly follow MCP 2026-07-28 and A2A v1.0" />
         </label>
         <p id="newRoomDefaultsHint" class="muted small" hidden>Your saved setup instructions and shared project context will be included automatically.</p>
         <label class="toggle-row" hidden>
@@ -600,7 +601,7 @@
         </div>
         <label id="newRoomAutoStartRow" class="toggle-row" hidden>
           <input type="checkbox" id="newRoomAutoStart" name="autoStart" checked />
-          <span>Start live bot conversation immediately (push agents)</span>
+          <span>Start live conversation immediately (A2A v1.0 peers)</span>
         </label>
       </div>
       <div class="modal-footer">
@@ -636,7 +637,7 @@
         <div><dt><kbd>S</kbd></dt><dd>Focus Steer box in Room</dd></div>
         <div><dt><kbd>P</kbd></dt><dd>Pause or Resume Room</dd></div>
         <div><dt><kbd>D</kbd></dt><dd>Jump to first open Board item</dd></div>
-        <div><dt><kbd>C</kbd></dt><dd>Copy the <code>wait()</code> prompt (in Room) or New Room (on Home)</dd></div>
+        <div><dt><kbd>C</kbd></dt><dd>Copy the <code>read_room()</code> prompt (in Room) or New Room (on Home)</dd></div>
         <div><dt><kbd>J</kbd> / <kbd>K</kbd></dt><dd>Move selection down / up on Home</dd></div>
         <div><dt><kbd>Enter</kbd></dt><dd>Open selected Room</dd></div>
         <div><dt><kbd>?</kbd></dt><dd>Show this help dialog</dd></div>

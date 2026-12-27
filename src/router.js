@@ -79,7 +79,6 @@ export class SwitchboardRouter {
     this.a2aMaxPollAttempts = a2aMaxPollAttempts;
     this.a2aPollDeadlineMs = a2aPollDeadlineMs;
     this.pendingDispatches = new Map();
-    this.pendingCancelAcks = new Map(); // taskId -> resolve(ack)
     this.inFlightExternalSends = new Set(); // taskIds whose initial external HTTP POST is in flight
     this.activeExternalPolls = new Set(); // taskIds currently executing an external GetTask poll
   }
@@ -443,40 +442,6 @@ export class SwitchboardRouter {
   }
 
   async deliverToTarget(task, toAgent, message) {
-    if (toAgent.binding === 'websocket') {
-      if (toAgent.ws && toAgent.ws.readyState === 1) {
-        const room = this.store.contexts.get(task.contextId);
-        this.store.markTaskDelivered(task.id, { rev: room?.revision ?? null, emit: false });
-        this.store.updateTaskStatus(task.id, TASK_STATE.WORKING);
-        const rpcFrame = {
-          jsonrpc: '2.0',
-          id: task.id,
-          method: 'SendMessage',
-          params: {
-            tenant: toAgent.id,
-            taskId: task.id,
-            contextId: task.contextId,
-            fromAgent: task.fromAgent,
-            callerAuth: task.callerAuth,
-            skill: task.skill,
-            message,
-            approvalReceipt: task.approvalReceipt || undefined,
-            metadata: task.metadata
-          }
-        };
-        toAgent.ws.send(JSON.stringify(rpcFrame));
-        return;
-      }
-      this.store.publishInboxEvent(toAgent.id, 'agent.message.received', {
-        taskId: task.id,
-        contextId: task.contextId,
-        fromAgent: task.fromAgent,
-        skill: task.skill,
-        message
-      });
-      return;
-    }
-
     if (toAgent.binding === 'a2a-http' && toAgent.endpointUrl) {
       // Stay SUBMITTED (deliveredAt: null) until the remote A2A server actually acknowledges receipt
       this.inFlightExternalSends.add(task.id);
@@ -506,35 +471,6 @@ export class SwitchboardRouter {
         this.deliverPushNotifications(task.id);
       }).finally(() => {
         this.inFlightExternalSends.delete(task.id);
-      });
-      return;
-    }
-
-    if (toAgent.binding === 'webhook-wake' && toAgent.webhookUrl) {
-      this.store.publishInboxEvent(toAgent.id, 'agent.message.received', {
-        taskId: task.id,
-        contextId: task.contextId,
-        fromAgent: task.fromAgent,
-        skill: task.skill,
-        message
-      });
-      this.fireSignedWebhook(toAgent.webhookUrl, {
-        event: 'agent.message.received',
-        taskId: task.id,
-        contextId: task.contextId,
-        fromAgent: task.fromAgent,
-        toAgent: toAgent.id,
-        message
-      }).catch((err) => {
-        this.store.recordTrace({
-          kind: 'webhook.error',
-          taskId: task.id,
-          contextId: task.contextId,
-          fromAgent: task.fromAgent,
-          toAgent: toAgent.id,
-          state: TASK_STATE.WORKING,
-          preview: `Webhook wake failed: ${err.message}`
-        });
       });
       return;
     }
@@ -574,7 +510,7 @@ export class SwitchboardRouter {
         body: encodedReq.body,
         signal: AbortSignal.timeout(timeoutMs)
       },
-      { allowLoopback: this.allowLoopbackWebhooks }
+      { allowLoopback: this.allowLoopbackWebhooks || Boolean(toAgent.simulated) }
     );
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -588,7 +524,7 @@ export class SwitchboardRouter {
   /**
    * Executes one bounded `GetTask`/`tasks/get` refresh for a still-open external A2A task
    * (e.g. after hitting initial poll bounds) without EVER resending `SendMessage`.
-   * Safe for MCP `wait()`, `GetTask`, and `GET /v1/tasks/:id` to invoke.
+   * Safe for MCP `tasks/get`, `read_room`, A2A `GetTask`, and `GET /v1/tasks/:id` to invoke.
    */
   async refreshExternalTask(taskId) {
     const task = this.store.getTask(taskId);
@@ -1103,14 +1039,6 @@ export class SwitchboardRouter {
     return this.store.serializeA2ATask(updated);
   }
 
-  handleCancelAck(taskId, { confirmed = true, message = null } = {}) {
-    const resolver = this.pendingCancelAcks.get(taskId);
-    if (resolver) {
-      this.pendingCancelAcks.delete(taskId);
-      resolver({ confirmed, message });
-    }
-  }
-
   /**
    * Honest cancellation semantics:
    * - `already_terminal`: task already completed/failed/rejected — do NOT overwrite state or claim clean cancel.
@@ -1231,25 +1159,6 @@ export class SwitchboardRouter {
       if (!this.isTaskTerminated(taskId)) {
         clearLinkIfOwned(TASK_STATE.CANCELED);
       }
-    } else if (toAgent?.binding === 'websocket' && toAgent.ws?.readyState === 1) {
-      // Task is actively working on WebSocket target agent -> propagate CancelTask and wait briefly for explicit WS ack
-      const ackPromise = new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          this.pendingCancelAcks.delete(taskId);
-          resolve(null);
-        }, 400);
-        this.pendingCancelAcks.set(taskId, (ack) => {
-          clearTimeout(timer);
-          resolve(ack);
-        });
-      });
-
-      toAgent.ws.send(JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'CancelTask',
-        params: { tenant: toAgent.id, id: taskId, taskId, reason }
-      }));
-      agentAck = await ackPromise;
     }
 
     // Re-check in case task completed while waiting for cancel ack

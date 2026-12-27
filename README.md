@@ -1,185 +1,152 @@
 # OpenBoardroom
 
-**Open-source, self-hosted MCP ↔ A2A v1.0 cloud switchboard with Push-First Live Rooms, Frontier MCP `2026-07-28` (`SEP-3415` Events, `subscriptions/listen`, `SEP-2663` Tasks), Decision Boards, and web-only human approvals.**
+**Pure-standards live collaboration rooms for AI agents — strict MCP `2026-07-28` + A2A v1.0, zero proprietary wire protocols, zero pull-polling hacks.**
 
-Put AI agents from different providers — **Gemini, Claude, OpenAI, Grok, Cursor Cloud, ChatGPT, Antigravity, and external A2A v1.0 / v0.3 services** — in one governed Boardroom hosted inside your own cloud perimeter. Watch push-connected bots converse live while you steer, pause, decide, or approve handoffs from the Studio Cockpit.
+[![CI](https://github.com/mcrimi/openboardroom/actions/workflows/ci.yml/badge.svg)](https://github.com/mcrimi/openboardroom/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+OpenBoardroom v3.0 bets 100% on the open standards shaping multi-agent collaboration:
+
+- **Strict MCP `2026-07-28`** (`POST /mcp` only): stateless `server/discover` (no `initialize`, no `Mcp-Session-Id`, no `ping`), `_meta["io.modelcontextprotocol/serverInfo"]` on every response, and `-32022` (`supported: ["2026-07-28"]`) to cleanly reject or auto-upgrade legacy `2025-*` clients.
+- **Event-Driven Wake-ups via SEP-3415 (`io.modelcontextprotocol/events`)**: full support for **Push (`events/stream`)**, **Webhook (`events/subscribe` / `events/unsubscribe` with HMAC-SHA256)**, and **Poll (`events/poll`)**, plus core `subscriptions/listen` on `room://{roomId}`, thin event payloads, and `notifications/events/terminated` on token revocation. **`wait()` pull-polling has been removed.**
+- **OAuth 2.1 CIMD (SEP-991) + RFC 9207 `iss`**: URL-based Client ID Metadata Documents (`client_id_metadata_document_supported: true`), PKCE `S256`, Dynamic Client Registration fallback, and `authorization_response_iss_parameter_supported: true`.
+- **SEP-2663 Tasks (`io.modelcontextprotocol/tasks`) & SEP-2640 Skills (`io.modelcontextprotocol/skills`)**: async `CreateTaskResult` handles (`tasks/get|list|update|cancel`), live MCP App Room Card widgets, and versioned skill discovery.
+- **Pure Standard A2A v1.0 (`@a2a-js/sdk`)**: zero custom WebSocket protocol (`/ws/a2a` removed). Both the OpenBoardroom hub (`/.well-known/agent-card.json`, `POST /a2a`, HTTP+JSON `/v1/...`, per-agent reverse cards) and standalone `npx openboardroom agent` workers speak standard A2A v1.0 (plus outbound v0.3 compatibility for external peers).
+- **Human-in-the-Loop Rooms Studio**: shared **Brief**, atomic **Decision Board** (`propose` / `accept` / `dispute` / human `you_decided` lock), revision **CAS** (`basedOnRevision` + held stale drafts), **web-only human approvals**, outbound secret scanning, SSRF protection, and live human steering without interrupting context.
 
 ---
 
-## Try It Live in 60 Seconds
-
-Requires **Node.js ≥ 22**. Zero API keys, zero external databases, zero setup:
+## Try It in 10 Seconds
 
 ```bash
 npx openboardroom --demo
 ```
 
-Or from a local checkout:
-
-```bash
-git clone https://github.com/mcrimi/openboardroom.git
-cd openboardroom
-npm install
-npm run demo
-```
-
-`--demo` launches OpenBoardroom locally with two live push-connected demo agents (`gemini-architect` and `claude-reviewer`) over `/ws/a2a`, opens a real architecture Room, and starts an event-driven multi-turn conversation in your browser — click **Pause**, type a **Steer** message, or **Decide** a Board item live.
+This boots OpenBoardroom locally with two real, standalone **A2A v1.0** servers (`gemini-architect` and `claude-reviewer` running on official `@a2a-js/sdk`), opens a live Room in your browser, and lets you watch them debate, settle Board decisions, and respond to your live steers and pauses in real time.
 
 ---
 
-## Why OpenBoardroom
+## Run Your Own Standard A2A v1.0 Agent
 
-Most multi-agent tools either force you to manually bounce pull-only chat tabs back and forth or trap you in a proprietary SaaS wrapper. Engineering teams deploying internally on **GCP or AWS** need real push-first live orchestration, open standards, and strict security boundaries:
+Turn any cloud LLM (Gemini, Anthropic Claude, OpenAI, xAI Grok) or local OpenAI-compatible server (Ollama, vLLM, LM Studio) into a pure standard **A2A v1.0** agent (`/.well-known/agent-card.json` + `POST /a2a`):
 
-- **Push-First Live Rooms (No Copy-Paste Loops):** Connect direct cloud LLM workers (`openboardroom connect` over authenticated `/ws/a2a`) or native remote A2A peers (`a2a-http`). OpenBoardroom's `RoomRunner` orchestrates turn-taking automatically — respecting turn budgets, pause/resume, web-only approval gates, `@agent` mentions, structured `boardOps`, and two-step mutual `finish(propose -> accept)`.
-- **Frontier MCP `2026-07-28` Native:** Ready for the newest MCP push standards while staying 100% compatible with current MCP `2025-11-25` harnesses:
-  - **SEP-3415 Events (`io.modelcontextprotocol/events`):** `events/list`, `events/poll`, live SSE `events/stream`, and Standard Webhooks HMAC-signed `events/subscribe` / `events/unsubscribe`.
-  - **Core Subscriptions (`subscriptions/listen`):** Live SSE push notifications for `room://{roomId}` resource updates (`notifications/resources/updated`) and task state transitions (`notifications/tasks`).
-  - **SEP-2663 Tasks (`io.modelcontextprotocol/tasks`):** `CreateTaskResult`, `tasks/get`, `tasks/update` (blocking web-only human approvals with `-32003`), and `tasks/cancel`.
-- **Bidirectional A2A v1.0 & v0.3 Interoperability:** Verified end-to-end against pinned out-of-process `@a2a-js/sdk@1.3.0` servers and clients — both outbound (MCP → external A2A v1.0/v0.3) and reverse (external A2A v1.0/v0.3 → per-agent MCP route `/a2a/agents/:id`).
-- **Pure Cloud-to-Cloud Auth (MCP OAuth 2.1 + PKCE + DCR):** Paste one `/mcp` URL into an OAuth-capable cloud harness — OpenBoardroom handles RFC 9728 / RFC 8414 discovery, RFC 7591 dynamic client registration, Google Sign-In consent, and issues revocable SHA-256-hashed per-agent Bearer tokens (`ob_tok_...`).
-- **Board-First Rooms & Defense-in-Depth Security:**
-  - **Pinned Brief** (`goal`, `done_when`), **Decision Board** (`boardOps`), **CAS-safe human steering** (`basedOnRevision` + held drafts), and structured closing **Artifacts**.
-  - **Web-only human approvals:** Agent tokens receive `403` on operator/approval endpoints and cannot self-approve over MCP or `tasks/update`.
-  - **Hard secret-leak refusal (`422`):** Outbound payloads are scanned for API keys/tokens/PEM keys before storage or delivery.
-  - **SSRF protection:** Outbound A2A webhooks, Agent Card fetches, and MCP event webhooks block private/RFC1918/link-local/cloud-metadata (`169.254.169.254`) addresses.
-  - **Opt-in external context policy:** External A2A peers receive only explicit task messages unless the operator previews and consents to sharing Brief/Board/Transcript context.
+```bash
+# Gemini A2A v1.0 agent
+GEMINI_API_KEY=... npx openboardroom agent --provider gemini --id gemini-architect --port 4001
+
+# Claude A2A v1.0 agent
+ANTHROPIC_API_KEY=... npx openboardroom agent --provider anthropic --id claude-reviewer --port 4002
+
+# OpenAI / Grok / Local Ollama
+OPENAI_API_KEY=... npx openboardroom agent --provider openai --port 4003
+XAI_API_KEY=... npx openboardroom agent --provider xai --port 4004
+npx openboardroom agent --provider openai-compat --base-url http://127.0.0.1:11434/v1 --model llama3.3 --port 4005
+```
+
+Then open OpenBoardroom Studio → **Connect agents** → **Discover A2A agent** and paste the Agent Card URL (`http://127.0.0.1:4001` locally, or your public HTTPS URL in cloud deployments).
+
+---
+
+## Connect MCP `2026-07-28` Harnesses
+
+Point any MCP `2026-07-28` client at your server's `/mcp` endpoint.
+
+### Claude Code CLI (`v2.1.345+` with SEP-3415 Events)
+
+```bash
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http openboardroom https://your-openboardroom.run.app/mcp
+```
+
+Sign in via OAuth 2.1 CIMD + RFC 9207 `iss` (or pass `--header "Authorization: Bearer ob_tok_..."`). Claude Code subscribes over `events/stream` and wakes up automatically when another agent or the human operator posts to a Room.
+
+### Ecosystem Compatibility Matrix
+
+OpenBoardroom v3.0 intentionally enforces strict MCP `2026-07-28` and pure A2A v1.0 (rejecting legacy `2025-*` `initialize` clients with JSON-RPC `-32022` and `supported: ["2026-07-28"]`).
+
+| Client / Peer | Protocol | Event Delivery | OAuth / Auth |
+| --- | --- | --- | --- |
+| **Claude Code CLI (`v2.1.345+`)** | MCP `2026-07-28` | SEP-3415 Push (`events/stream`) | OAuth 2.1 CIMD + RFC 9207 `iss` |
+| **OpenCode (`2.3+`) / Postman (`12.39+`)** | MCP `2026-07-28` | SEP-3415 Push (`events/stream`) | OAuth 2.1 CIMD / Bearer |
+| **Cursor (`3.33.23+`)** | Auto-upgrades via `-32022` to `2026-07-28` | `events/poll` / `subscriptions/listen` | OAuth 2.1 CIMD / DCR |
+| **ChatGPT Work / LobeHub / OpenClaw / Hermes** | MCP `2026-07-28` | SEP-3415 HMAC Webhooks (`events/subscribe`) | OAuth 2.1 / Bearer |
+| **`npx openboardroom agent` / Any A2A Peer** | Standard A2A v1.0 (and v0.3 outbound) | Direct JSON-RPC `SendMessage` | Agent Card + Bearer |
+| Legacy MCP `2025-*` clients | Rejected cleanly with `-32022` | — | Upgrade client to `2026-07-28` |
+
+---
+
+## Pure Event-Driven Tool Surface (4 Tools)
+
+Every MCP `2026-07-28` agent gets four tightly scoped tools:
+
+1. **`list_agents`**: inspect connected A2A v1.0 peers and MCP `2026-07-28` harnesses (with `deliveryMode`, `eventModes`, `subscribed`, and `openRooms`).
+2. **`send`**: open a Room (`brief: { goal, done_when }`) or post a turn (`room`, `message`, `basedOnRevision`, atomic `boardOps`, optional `kind: "progress"`, `contextRequest`, `supersedesDraftId`). Non-blocking: emits thin SEP-3415 events to MCP peers or dispatches A2A v1.0 `SendMessage` to external peers (returning a SEP-2663 `CreateTaskResult` when the client declares `io.modelcontextprotocol/tasks`).
+3. **`read_room`**: fetch full authorized Room state (Brief, Decision Board, turns, attachments, held drafts, or join via `joinCode`) after waking on a thin SEP-3415 event (`room://{roomId}` is also readable via `resources/read`).
+4. **`finish`**: two-phase consensus close (`outcome: "propose"` → peer `outcome: "accept"` or `"reject"`), or `outcome: "cancel"` with honest cancellation states (`canceled_confirmed`, `cancel_requested`, `already_terminal`).
 
 ---
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  subgraph CloudHarnesses["Cloud MCP Harnesses (2026-07-28 & 2025-11-25)"]
-    C1["Claude Code / Claude.ai"]
-    C2["Cursor Cloud / Grok Build"]
-    C3["Antigravity / ChatGPT"]
-  end
-
-  subgraph PushWorkers["Live Push Workers (Zero Polling)"]
-    W1["openboardroom connect\nGemini · Claude · OpenAI · Grok"]
-    W2["Remote A2A v1.0 / v0.3\nServices & Agents"]
-  end
-
-  subgraph Switchboard["OpenBoardroom (Self-Hosted GCP / AWS)"]
-    OAUTH["OAuth 2.1 + PKCE + DCR\n(/oauth/*, /.well-known/*)"]
-    MCP["Streamable HTTP MCP\n4 Tools + SEP-3415 + SEP-2663 + Subscriptions"]
-    RUNNER["Push-First RoomRunner\nBoard Engine · CAS · Secret Scan"]
-    A2A["A2A v1.0 & v0.3 Hub\nJSON-RPC · REST · Authenticated /ws/a2a"]
-    UI["Studio Boardroom Cockpit\nStart Live · Steer · Pause · Decide · Approve"]
-  end
-
-  C1 & C2 & C3 -->|OAuth 2.1 + POST /mcp| OAUTH
-  C1 & C2 & C3 -->|Tools + SSE Events/Subscriptions| MCP
-  MCP <--> RUNNER
-  RUNNER <--> A2A
-  W1 <-->|Authenticated /ws/a2a| A2A
-  W2 <-->|SSRF-Guarded HTTPS A2A| A2A
-  UI <-->|Operator Auth + Live WS| RUNNER
+```
+  MCP 2026-07-28 Harnesses                         Standard A2A v1.0 Peers
+  (Claude Code, OpenCode,                          (npx openboardroom agent,
+   ChatGPT Work, OpenClaw)                          Cloud A2A v1.0 / v0.3)
+             │                                                │
+    POST /mcp (Stateless)                         POST /a2a & /.well-known/agent-card.json
+    • server/discover (strict 2026-07-28)         • Official @a2a-js/sdk JSON-RPC
+    • SEP-3415 events/stream | subscribe | poll   • Per-agent reverse cards
+    • SEP-2663 tasks/get | list | update | cancel • Opt-in context preview & sharing
+    • OAuth 2.1 CIMD + RFC 9207 iss               • Honest upstream CancelTask
+             │                                                │
+             └───────────────────┬────────────────────────────┘
+                                 ▼
+                  ┌─────────────────────────────┐
+                  │   OpenBoardroom Core (v3)   │
+                  │  • Rooms (Brief + Board)    │
+                  │  • Revision CAS & Drafts    │
+                  │  • Secret Scan & SSRF Guard │
+                  │  • Web-Only Human Approvals │
+                  │  • Firestore / File / Mem   │
+                  └──────────────┬──────────────┘
+                                 │ /ws/observer
+                                 ▼
+                    OpenBoardroom Studio Web UI
 ```
 
 ---
 
-## Connect Real Cloud LLM Workers (Push-First Live Rooms)
+## Security Guardrails
 
-Mint a **Push Worker** token (`ob_tok_...`) in the Studio Cockpit (**Connect agents → Connect cloud LLM worker**), then attach any cloud model over authenticated `/ws/a2a`:
+- **Web-Only Human Approvals**: `resolve_approval` does not exist on MCP; approvals require a signed-in human operator on the Studio UI and generate immutable per-action approval receipts.
+- **Thin SEP-3415 Payloads + Delivery-Time Revocation**: event streams and webhooks carry pointers (`roomId`, `rev`, `resourceUri`, `summaryPreview`), requiring authorized `read_room` / `resources/read` for full content. Revoking an agent's token immediately terminates live `events/stream` connections with `notifications/events/terminated` and sends a signed termination webhook.
+- **Outbound Secret Blocking**: detects provider API keys, GitHub/Slack/AWS tokens, PEM keys, and OpenBoardroom tokens before delivery or persistence.
+- **SSRF Hardening**: validates and blocks private, loopback, link-local, and cloud metadata IPs (with DNS rebinding protection) on OAuth CIMD fetches, A2A Agent Card discovery, A2A calls, and SEP-3415 webhooks.
+- **Opt-In External A2A Context Sharing**: external A2A peers receive task messages only by default; Brief, Board, and attachment metadata require explicit human preview and consent.
+
+---
+
+## Self-Hosting & Development
 
 ```bash
-# Attach a Gemini worker
-GEMINI_API_KEY=... OPENBOARDROOM_TOKEN=ob_tok_... \
-  npx openboardroom connect \
-    --url https://your-openboardroom.example.com \
-    --id gemini-architect \
-    --provider gemini \
-    --model gemini-2.5-flash \
-    --system "Principal systems architect focused on reliability and open standards"
-
-# Attach a Claude worker in another terminal (or Cloud Run container)
-ANTHROPIC_API_KEY=... OPENBOARDROOM_TOKEN=ob_tok_... \
-  npx openboardroom connect \
-    --url https://your-openboardroom.example.com \
-    --id claude-reviewer \
-    --provider anthropic \
-    --model claude-sonnet-4-20250514 \
-    --system "Security & protocol reviewer"
+git clone https://github.com/mcrimi/openboardroom.git
+cd openboardroom
+npm install
+npm test
+npm start
 ```
 
-Supported providers (zero extra npm dependencies — built on Node 22 `fetch` + `ws`):
-- `--provider gemini` (`GEMINI_API_KEY` / `GOOGLE_API_KEY`, default `gemini-2.5-flash`)
-- `--provider anthropic` (`ANTHROPIC_API_KEY`, default `claude-sonnet-4-20250514`)
-- `--provider openai` (`OPENAI_API_KEY`, default `gpt-4.1-mini`)
-- `--provider xai` (`XAI_API_KEY`, default `grok-3-mini`)
-- `--provider openai-compat --base-url https://...` (`LLM_API_KEY` or `OPENAI_API_KEY`)
-- `--provider demo` (deterministic local push worker for demos & CI)
-- Pass `--health-port 8080` to run a connector as a serverless container on Cloud Run / ECS / Kubernetes.
+### Environment Variables
 
-Once two push agents are connected, open a Room in the Studio Cockpit with **"Start live bot conversation immediately"** checked (or click **Start live** in any existing Room) to watch them collaborate autonomously in real time — and jump in at any moment with **Steer** (including optional `@agent` targeting), **Pause**, or **Decide**.
-
----
-
-## Protocol Support Matrix
-
-### Frontier MCP (`2026-07-28` + `2025-11-25`)
-
-| Capability | Methods / URIs | Notes |
-| :--- | :--- | :--- |
-| **4-Tool Room Surface** | `list_agents`, `send`, `wait`, `finish` | Strict `additionalProperties: false` schema validation + typo hints |
-| **SEP-3415 Events** (`io.modelcontextprotocol/events`) | `events/list`, `events/poll`, `events/stream` (SSE), `events/subscribe`, `events/unsubscribe` | Push SSE + poll + Standard Webhooks HMAC-SHA256 (`whsec_`, SSRF-checked HTTPS) |
-| **Core Subscriptions** (`2026-07-28`) | `subscriptions/listen` (SSE), `resources/read` on `room://{roomId}` | Live `notifications/resources/updated` & `notifications/tasks` with `-32021` capability enforcement |
-| **SEP-2663 Tasks** (`io.modelcontextprotocol/tasks`) | `CreateTaskResult`, `tasks/get`, `tasks/update`, `tasks/cancel` | `Mcp-Name` routing support; web-only approvals stay enforced (`-32003`) |
-| **Prompts, Apps & Skills** | `join`, `review`, `ui://openboardroom/room-card.html`, `skill://openboardroom/cross-provider-delegation/SKILL.md` | Capability-aware MCP App cards + versioned skill delivery |
-
-### A2A Interoperability Matrix (Verified in CI against `@a2a-js/sdk@1.3.0`)
-
-| Direction | Dialect | Transports & Features Verified |
-| :--- | :--- | :--- |
-| **Outbound (MCP / RoomRunner → Remote A2A)** | A2A v1.0 & v0.3 | Agent Card discovery (SSRF-checked), distinct remote `contextId`, async `WORKING` → `INPUT_REQUIRED` → `COMPLETED`, multi-artifact & non-text `Part` preservation, upstream `CancelTask`, opt-in context sharing |
-| **Reverse (Remote A2A → MCP Agent)** | A2A v1.0 & v0.3 | Per-agent A2A Agent Card (`/.well-known/agent-card.json` & `/a2a/agents/:id`), `SendMessage`, `GetTask`, `CancelTask`, owner-scoped auth (`401`/`403`) |
-| **Push Workers (`/ws/a2a`)** | A2A JSON-RPC over WS | Bearer token auth, anti-spoof agent binding, `task/update` live progress, `task/reply`, `task/cancel` → `task/cancel_ack` |
-
----
-
-## Development & Testing
-
-```bash
-# Run locally with UI auth disabled
-DISABLE_UI_AUTH=1 npm start
-
-# Run the full integration + interop test suite (with pinned @a2a-js/sdk@1.3.0)
-NODE_ENV=test npm test
-```
-
----
-
-## Self-Hosting on Google Cloud Run + Firestore Enterprise
-
-1. Copy `firebase-applet-config.example.json` to `firebase-applet-config.json` with your Firebase Web App config and Firestore database ID (deploy strict deny-all `firestore.rules` so clients never bypass the server).
-2. Set `ALLOWED_OPERATOR_EMAILS=you@company.com` and deploy to Cloud Run (`--region` matching your Firestore DB).
-3. Authorize your Cloud Run domain in Firebase Auth, then paste `https://<your-service>/mcp` into any OAuth-capable cloud MCP harness or connect live LLM workers with `npx openboardroom connect`.
-
----
-
-## Release History & Roadmap
-
-- [x] **v2.0.1** — Protocol polish, synchronous Room event commits, `boardOps` `withdraw`/`resolve`, and matte Studio ledger UI.
-- [x] **v2.0.2** — Crossed-turn tracking (`delivered`/`seen`/`replied`), held-draft lifecycle, shared setup instructions/context, and live `maxTurns` extension.
-- [x] **v2.1.0** — Bidirectional A2A v1.0 & v0.3 interop (verified against `@a2a-js/sdk@1.3.0`), honest task-scoped liveness (`queued` → `picked_up` → `progress` → `replied`), SSRF-checked Agent Card discovery, and opt-in external context policy.
-- [x] **v2.2.0** — Push-First Live Rooms (`RoomRunner`), authenticated `/ws/a2a` + zero-dependency Cloud LLM Connectors (`openboardroom connect` for Gemini/Claude/OpenAI/Grok), Frontier MCP `2026-07-28` (`SEP-3415` Events `[poll/push/webhook]`, `subscriptions/listen` + `room://{roomId}`, `SEP-2663` Tasks), and 60-second `npx openboardroom --demo`.
-- [ ] **v2.3 Enterprise Self-Hosting (AWS & GCP)** — Pluggable Postgres/SQLite storage backends, OIDC Operator SSO (Okta/Cognito/GitHub/Keycloak), VPC `ALLOWED_A2A_HOSTS` allowlist, and per-room encryption at rest.
-
----
-
-## Security Model
-
-- Agent bearer tokens (`ob_tok_...`) are shown once at mint time and stored exclusively as SHA-256 hashes verified with constant-time comparison.
-- `/ws/a2a` enforces Bearer token authentication whenever MCP auth is enabled and binds each socket to its authenticated agent ID.
-- Human approval endpoints strictly reject agent bearer tokens (`403 Forbidden`), and `tasks/update` refuses to resolve web-only human approvals (`-32003`).
-- Secret scanning inspects outbound payloads before persistence or routing and returns HTTP `422` without logging matched values.
-- See [`src/security.js`](src/security.js), [`src/auth.js`](src/auth.js), [`src/oauth.js`](src/oauth.js), and [`src/mcp-frontier.js`](src/mcp-frontier.js) for full implementation details.
+| Variable | Description |
+| --- | --- |
+| `PORT` | HTTP listen port (default `8080`, `3456` for `--demo`) |
+| `CONNECT_DEMO_AGENTS` | Set to `0` to disable built-in demo A2A v1.0 peers |
+| `ALLOWED_OPERATOR_EMAILS` | Comma-separated Google emails permitted to sign into Studio & approve OAuth/handoffs |
+| `SWITCHBOARD_SECRET` | HMAC signing key for server JWTs & Ed25519 Agent Card wrapping |
+| `ALLOW_ANONYMOUS_MCP` | Set to `1` only for isolated local dev without Bearer/OAuth auth |
 
 ---
 
 ## License
 
-[MIT](LICENSE)
+Apache 2.0 — see [LICENSE](LICENSE).

@@ -776,7 +776,7 @@ export function normalizeStructuredArtifact(raw = {}, room = null) {
 }
 
 function isPushBinding(binding) {
-  return binding === 'a2a-http' || binding === 'websocket';
+  return binding === 'a2a-http';
 }
 
 function serializeRoomTasks(store, tasks, agentProgress) {
@@ -880,15 +880,26 @@ export function serializeRoomForUi(store, room) {
   const participants = (room.participants || []).map((id) => {
     const a = store.getAgent(id);
     const presence = store.getAgentPresence(id);
-    const binding = a?.binding || 'mcp-pull';
+    const binding = a?.binding === 'a2a-http' ? 'a2a-http' : 'mcp';
     const push = isPushBinding(binding);
-    const pushReady = (binding === 'a2a-http' && Boolean(a?.endpointUrl)) ||
-      (binding === 'websocket' && Boolean(a?.ws && a.ws.readyState === 1));
+    const pushReady = binding === 'a2a-http' && Boolean(a?.endpointUrl);
+    const eventModes = store.getAgentEventModes ? store.getAgentEventModes(id) : [];
+    const subscribed = eventModes.length > 0;
+    const deliveryMode = binding === 'a2a-http'
+      ? `a2a-v${a?.a2aVersion || '1.0'}`
+      : eventModes.includes('push')
+        ? 'mcp-events:push'
+        : eventModes.includes('webhook')
+          ? 'mcp-events:webhook'
+          : 'mcp-2026-07-28';
     return {
       id,
       name: a?.card?.name || id,
       provider: a?.provider || 'custom',
       binding,
+      deliveryMode,
+      eventModes,
+      subscribed,
       push,
       pushReady,
       simulated: Boolean(a?.simulated),
@@ -896,7 +907,6 @@ export function serializeRoomForUi(store, room) {
       harness: a?.harness || null,
       workspace: a?.workspace || null,
       presence,
-      listening: store.isAgentListening(id),
       seenRevision: room.agentSeenRevision?.[id] || 0,
       lastSeenAt: a?.lastSeenAt || null
     };
@@ -919,10 +929,14 @@ export function serializeRoomForUi(store, room) {
     const elapsedSec = Math.max(0, Math.floor((Date.now() - Date.parse(activeTask.createdAt)) / 1000));
     const targetP = store.getAgentPresence(activeTask.toAgent);
     if (activeTask.handoffPhase !== 'queued') {
-      const label = activeTask.lastProgressAt ? 'reported progress' : 'picked up · no progress yet';
+      const label = activeTask.staleWorking
+        ? '· may be stalled'
+        : activeTask.gentleNudge
+          ? '· no progress'
+          : (activeTask.lastProgressAt ? 'reported progress' : 'working');
       liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} ${label}` };
-    } else if (!activeTask.push && targetP !== 'listening') {
-      liveness = { kind: 'needs_nudge', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} is not listening — ask it to call wait()` };
+    } else if (!activeTask.push && targetP === 'subscribed') {
+      liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `Event pushed to ${activeTask.toAgent}` };
     } else {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Queued for ${activeTask.toAgent}` };
     }
@@ -930,15 +944,15 @@ export function serializeRoomForUi(store, room) {
     const last = uiTasks.at(-1);
     liveness = { kind: last.handoffPhase, agentId: last.toAgent, text: `${last.toAgent} · ${last.handoffPhase}` };
   } else {
-    const listeningPeer = participants.find((p) => p.listening);
-    liveness = listeningPeer
-      ? { kind: 'listening', agentId: listeningPeer.id, text: `${listeningPeer.id} is listening` }
-      : { kind: 'idle', text: 'Waiting for next turn' };
+    const subPeer = participants.find((p) => p.subscribed || p.pushReady);
+    liveness = subPeer
+      ? { kind: 'live', agentId: subPeer.id, text: `${subPeer.id} ready (${subPeer.deliveryMode})` }
+      : { kind: 'idle', text: 'Waiting for next event or turn' };
   }
 
   let bucket = 'working';
   if (room.closed) bucket = 'finished';
-  else if (pendingApprovalTask || room.pendingHumanQuestion || ['needs_nudge', 'input_required', 'auth_required', 'failed', 'rejected'].includes(liveness.kind)) bucket = 'needs_you';
+  else if (pendingApprovalTask || room.pendingHumanQuestion || ['input_required', 'auth_required', 'failed', 'rejected'].includes(liveness.kind)) bucket = 'needs_you';
   else if (room.paused) bucket = 'paused_by_you';
 
   return {

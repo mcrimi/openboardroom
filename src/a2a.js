@@ -7,20 +7,18 @@ export const A2A_VERSION = '1.0';
 
 export function buildHubAgentCard({ trust, baseUrl, agents }) {
   const origin = baseUrl.replace(/\/$/, '');
-  const wsOrigin = origin.replace(/^http/, 'ws');
   const unsigned = {
     name: 'OpenBoardroom Cloud Broker',
-    description: 'Protocol-native cloud agent switchboard translating A2A v1.0, WebSockets, and stateless MCP 2026-07-28 with optional Rooms extension.',
+    description: 'Pure-standards cloud agent switchboard bridging strict MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD) and A2A v1.0.',
     supportedInterfaces: [
       { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: A2A_VERSION },
-      { url: `${origin}`, protocolBinding: 'HTTP+JSON', protocolVersion: A2A_VERSION },
-      { url: `${wsOrigin}/ws/a2a`, protocolBinding: 'https://a2a-protocol.org/bindings/websocket', protocolVersion: A2A_VERSION }
+      { url: `${origin}`, protocolBinding: 'HTTP+JSON', protocolVersion: A2A_VERSION }
     ],
     provider: {
       organization: 'OpenBoardroom',
       url: origin
     },
-    version: '2.2.0',
+    version: '3.0.0',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -48,8 +46,8 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       {
         id: 'route-agent-message',
         name: 'Route Cross-Provider Agent Message',
-        description: `Routes A2A v1.0 tasks across ${agents.length} registered cloud agents with guardrails, idempotency, and protocol translation.`,
-        tags: ['a2a', 'mcp', 'websocket', 'routing', 'rooms']
+        description: `Routes A2A v1.0 tasks across ${agents.length} registered cloud agents with guardrails, idempotency, and MCP 2026-07-28 translation.`,
+        tags: ['a2a', 'mcp', 'routing', 'rooms']
       }
     ]
   };
@@ -82,9 +80,9 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       organization: agent.provider || 'OpenBoardroom',
       url: origin
     },
-    version: agent.card?.version || '2.2.0',
+    version: agent.card?.version || '3.0.0',
     capabilities: {
-      streaming: agent.binding === 'websocket' || agent.binding === 'a2a-http',
+      streaming: agent.binding === 'a2a-http',
       pushNotifications: true,
       extendedAgentCard: true,
       extensions: [
@@ -495,289 +493,6 @@ export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
 
   store.on(`task:${taskId}`, onEvent);
   req.on('close', cleanup);
-}
-
-export function attachA2AWebSocket({ ws, req, store, router, trust, baseUrl, requireMcpAuth = false }) {
-  const url = new URL(req.url, baseUrl);
-  const queryAgentId = url.searchParams.get('agentId');
-  const queryToken = url.searchParams.get('token');
-  const authHeader = req.headers.authorization;
-  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : queryToken;
-
-  let boundAgentId = null;
-  let boundOwnerUid = 'local-operator';
-  let boundAuthMethod = 'ws-session';
-
-  if (bearerToken) {
-    let verifiedAgentId = null;
-    let verifiedOwnerUid = 'local-operator';
-    if (isAgentBearerToken(bearerToken) && store?.verifyAgentBearerToken) {
-      const opaque = store.verifyAgentBearerToken(bearerToken);
-      if (!opaque.valid) {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          error: { code: -32001, message: `Unauthorized WebSocket token: ${opaque.reason}` }
-        }));
-        ws.close(4401, 'unauthorized');
-        return;
-      }
-      verifiedAgentId = opaque.agentId;
-      verifiedOwnerUid = opaque.ownerUid || 'local-operator';
-    } else {
-      const verified = trust.verifyToken(bearerToken, { expectedAudience: 'openboardroom' });
-      if (!verified.valid) {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          error: { code: -32001, message: `Unauthorized WebSocket token: ${verified.reason}` }
-        }));
-        ws.close(4401, 'unauthorized');
-        return;
-      }
-      const existingBySub = store.getAgent(verified.claims.sub);
-      if (existingBySub?.revoked) {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          error: { code: -32001, message: 'Unauthorized WebSocket token: revoked' }
-        }));
-        ws.close(4401, 'unauthorized');
-        return;
-      }
-      verifiedAgentId = verified.claims.sub;
-      verifiedOwnerUid = existingBySub?.ownerUid || 'local-operator';
-    }
-    boundAgentId = verifiedAgentId;
-    boundOwnerUid = verifiedOwnerUid;
-    boundAuthMethod = 'verified-bearer';
-    if (store.getAgent(boundAgentId)) {
-      store.setAgentSocket(boundAgentId, ws);
-      ws.send(JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'agent/connected',
-        params: {
-          agentId: boundAgentId,
-          protocolBinding: 'https://a2a-protocol.org/bindings/websocket',
-          protocolVersion: A2A_VERSION,
-          card: store.getAgent(boundAgentId).card
-        }
-      }));
-    }
-  } else if (requireMcpAuth) {
-    ws.send(JSON.stringify({
-      jsonrpc: '2.0',
-      error: { code: -32001, message: 'Unauthorized: Bearer token required on /ws/a2a.' }
-    }));
-    ws.close(4401, 'unauthorized');
-    return;
-  } else if (queryAgentId && store.getAgent(queryAgentId)) {
-    boundAgentId = queryAgentId;
-    store.setAgentSocket(boundAgentId, ws);
-    ws.send(JSON.stringify({
-      jsonrpc: '2.0',
-      method: 'agent/connected',
-      params: {
-        agentId: boundAgentId,
-        protocolBinding: 'https://a2a-protocol.org/bindings/websocket',
-        protocolVersion: A2A_VERSION,
-        card: store.getAgent(boundAgentId).card
-      }
-    }));
-  }
-
-  ws.on('message', async (raw) => {
-    let frame;
-    try {
-      frame = JSON.parse(raw.toString('utf8'));
-    } catch {
-      ws.send(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }));
-      return;
-    }
-
-    const { id = null, method, params = {} } = frame;
-
-    try {
-      if (method === 'ping') {
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: { pong: Date.now() } }));
-        return;
-      }
-
-      if (method === 'agent/register') {
-        if (requireMcpAuth && boundAuthMethod !== 'verified-bearer') {
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32001, message: 'Unauthorized: Bearer token required before agent/register.' }
-          }));
-          return;
-        }
-        const effectiveId = (requireMcpAuth && boundAgentId) ? boundAgentId : params.id;
-        if (requireMcpAuth && params.id && boundAgentId && params.id !== boundAgentId) {
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32003, message: `Forbidden: Bearer token is bound to '${boundAgentId}', not '${params.id}'.` }
-          }));
-          return;
-        }
-        const existing = effectiveId ? store.getAgent(effectiveId) : null;
-        const agent = store.registerAgent({
-          ...params,
-          id: effectiveId,
-          ownerUid: existing?.ownerUid || boundOwnerUid,
-          binding: 'websocket',
-          status: 'online'
-        }, baseUrl);
-        boundAgentId = agent.id;
-        store.setAgentSocket(agent.id, ws);
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            agentId: agent.id,
-            token: agent.token,
-            card: agent.card
-          }
-        }));
-        return;
-      }
-
-      if (!boundAgentId) {
-        ws.send(JSON.stringify({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32001, message: 'Socket not bound to an agent. Send agent/register first.' }
-        }));
-        return;
-      }
-
-      if (method === 'SendMessage' || method === 'message/send') {
-        const toAgentId = params.tenant || params.toAgent || params.targetAgent;
-        const cfg = params.configuration || {};
-        const returnImmediately = typeof cfg.returnImmediately === 'boolean'
-          ? cfg.returnImmediately
-          : params.waitForReply === false;
-
-        const task = await router.sendMessage({
-          fromAgent: boundAgentId,
-          callerAuth: boundAuthMethod,
-          callerOwnerUid: boundOwnerUid,
-          toAgentId,
-          message: params.message,
-          contextId: params.contextId || params.message?.contextId || null,
-          skill: params.skill || params.metadata?.skill || null,
-          clientRequestId: params.clientRequestId || params.metadata?.clientRequestId || null,
-          forceNew: true,
-          originProtocol: 'a2a-ws',
-          returnImmediately,
-          timeoutMs: cfg.timeoutMs || params.timeoutMs || 25000,
-          maxTurns: cfg.maxTurns || params.maxTurns,
-          metadata: params.metadata || {}
-        });
-
-        const { _timedOut, _deduplicated, _duplicateWarning, ...cleanTask } = task;
-        if (returnImmediately && !TERMINAL_STATES.has(cleanTask.status.state)) {
-          const forward = (streamResponse) => {
-            if (ws.readyState === 1) {
-              ws.send(JSON.stringify({
-                jsonrpc: '2.0',
-                method: streamResponse.artifactUpdate ? 'task/artifact' : 'task/status',
-                params: streamResponse
-              }));
-            }
-            const st = streamResponse?.statusUpdate?.status?.state;
-            if (st && TERMINAL_STATES.has(st)) {
-              store.off(`task:${cleanTask.id}`, forward);
-            }
-          };
-          store.on(`task:${cleanTask.id}`, forward);
-        }
-
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: { task: cleanTask } }));
-        return;
-      }
-
-      if (method === 'task/cancel_ack') {
-        const targetTask = store.getTask(params.taskId || params.id);
-        if (targetTask && targetTask.toAgent !== boundAgentId) {
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32003, message: 'Forbidden: task belongs to a different agent.' }
-          }));
-          return;
-        }
-        router.handleCancelAck(params.taskId || params.id, {
-          confirmed: params.confirmed !== false,
-          message: params.message || null
-        });
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: { ok: true } }));
-        return;
-      }
-
-      if (method === 'task/update' || method === 'task/complete' || method === 'task/fail') {
-        const targetTask = store.getTask(params.taskId);
-        if (targetTask && targetTask.toAgent !== boundAgentId) {
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0',
-            id,
-            error: { code: -32003, message: 'Forbidden: task belongs to a different agent.' }
-          }));
-          return;
-        }
-        const state = method === 'task/complete'
-          ? TASK_STATE.COMPLETED
-          : method === 'task/fail'
-            ? TASK_STATE.FAILED
-            : (params.state || TASK_STATE.WORKING);
-        if (method === 'task/update' && state === TASK_STATE.WORKING && targetTask && params.message) {
-          const progressText = (params.message?.parts || [])
-            .map((p) => (typeof p?.text === 'string' ? p.text : ''))
-            .filter(Boolean)
-            .join(' ')
-            .trim();
-          if (progressText) {
-            targetTask.lastProgressAt = new Date().toISOString();
-            store.recordRoomProgress(targetTask.contextId, boundAgentId, progressText);
-          }
-        }
-        const updated = router.handleAgentReply(params.taskId, {
-          state,
-          message: params.message || null,
-          artifact: params.artifact || null,
-          artifacts: params.artifacts || null
-        });
-        ws.send(JSON.stringify({ jsonrpc: '2.0', id, result: { task: updated } }));
-        return;
-      }
-
-      ws.send(JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        error: { code: -32601, message: `Unknown WebSocket A2A method: ${method}` }
-      }));
-    } catch (err) {
-      ws.send(JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        error: {
-          code: err.code || -32000,
-          message: err.message,
-          data: {
-            ...(err.task ? { task: err.task } : {}),
-            ...(err.existingTaskId ? { existingTaskId: err.existingTaskId } : {})
-          }
-        }
-      }));
-    }
-  });
-
-  ws.on('close', () => {
-    if (boundAgentId) {
-      const current = store.getAgent(boundAgentId);
-      if (current && current.ws === ws) {
-        store.setAgentSocket(boundAgentId, null);
-      }
-    }
-  });
 }
 
 export function resolveCallerIdentity(req, trust, fallbackId = 'external-client', store = null) {

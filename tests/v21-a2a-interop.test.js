@@ -531,18 +531,17 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
     const regRev = await fetch(`${baseUrl}/v1/agents/register`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: 'mcp-reviewer', name: 'MCP Reviewer', binding: 'mcp-pull', provider: 'anthropic' })
+      body: JSON.stringify({ id: 'mcp-reviewer', name: 'MCP Reviewer', binding: 'mcp', provider: 'anthropic' })
     });
     const revTok = (await regRev.json()).bearerToken;
 
-    // Turn 1: MCP reviewer opens Room with external SDK v1.0 planner
+    // Turn 1: MCP reviewer opens Room with external SDK v1.0 planner (event-driven non-blocking send)
     const turn1 = await mcpCall(baseUrl, revTok, 'tools/call', {
       name: 'send',
       arguments: {
         to: 'planner-v1',
         brief: { goal: 'Coordinate release-plan', done_when: 'Zero-downtime plan approved' },
-        message: 'Draft release-plan for v2.1',
-        waitMs: 5000
+        message: 'Draft release-plan for v3.0'
       }
     }, 10);
     assert.equal(turn1.status, 200);
@@ -550,11 +549,8 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
     const roomId = sc1.room;
     assert.ok(roomId);
 
-    // Wait briefly for bounded async polling to settle on INPUT_REQUIRED
-    const wait1 = await mcpCall(baseUrl, revTok, 'tools/call', {
-      name: 'wait',
-      arguments: { room: roomId, taskId: sc1.taskId, waitMs: 5000 }
-    }, 11);
+    // Wait for async external A2A v1.0 polling to settle on INPUT_REQUIRED
+    await sw.router.waitForTask(sc1.taskId, { timeoutMs: 5000 });
     const t1 = sw.store.getTask(sc1.taskId);
     assert.equal(t1.status.state, TASK_STATE.INPUT_REQUIRED);
     assert.ok(t1.deliveredAt, 'deliveredAt must be set once remote peer acknowledged');
@@ -577,12 +573,12 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       arguments: {
         room: roomId,
         basedOnRevision: sc1.revision,
-        message: 'Operator decided: no downtime required.',
-        waitMs: 5000
+        message: 'Operator decided: no downtime required.'
       }
     }, 12);
     assert.equal(turn2.status, 200);
     const sc2 = turn2.json.result.structuredContent;
+    await sw.router.waitForTask(sc2.taskId, { timeoutMs: 5000 });
     const t2 = sw.store.getTask(sc2.taskId);
     assert.equal(t2.status.state, TASK_STATE.COMPLETED);
     assert.equal(t2.artifacts.length, 2, 'Must preserve ALL artifacts returned by remote A2A peer');
@@ -878,20 +874,25 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       });
       assert.equal(stealTask.status, 403);
 
-      // Offline MCP peer comes online via wait(), picks up task (WORKING), and replies (COMPLETED)
+      // MCP peer receives SEP-3415 event via events/poll, calls read_room({ room }) to pick up task (WORKING), and replies (COMPLETED)
+      const polled = await mcpCall(authBase, targetATok, 'events/poll', { name: 'agent.message.received' }, 59);
+      assert.equal(polled.status, 200);
+      const wakeEvent = polled.json.result.events.find((e) => e.data?.taskId === revTaskId);
+      assert.ok(wakeEvent?.data?.roomId, 'SEP-3415 events/poll must deliver thin wake event with roomId');
+      const roomId = wakeEvent.data.roomId;
+
       const picked = await mcpCall(authBase, targetATok, 'tools/call', {
-        name: 'wait',
-        arguments: { waitMs: 2000 }
+        name: 'read_room',
+        arguments: { room: roomId }
       }, 60);
-      assert.equal(picked.json.result.structuredContent.status, 'message_received');
-      const roomId = picked.json.result.structuredContent.room;
+      assert.equal(picked.json.result.structuredContent.status, 'open');
 
       const workingTask = await v1Client.getTask({ id: revTaskId });
       assert.equal(workingTask.status.state, 2 /* TASK_STATE_WORKING */);
 
       await mcpCall(authBase, targetATok, 'tools/call', {
         name: 'send',
-        arguments: { room: roomId, basedOnRevision: picked.json.result.structuredContent.revision, message: 'MCP peer completed reverse request!', waitMs: 0 }
+        arguments: { room: roomId, basedOnRevision: picked.json.result.structuredContent.revision, message: 'MCP peer completed reverse request!', expectReply: false }
       }, 61);
 
       const completedTask = await v1Client.getTask({ id: revTaskId });

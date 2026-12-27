@@ -65,20 +65,22 @@ test('OpenBoardroom v2.0.2 Setup Instructions & Shared Context Auto-Injection', 
     assert.equal(exported.settings.defaultContext, body.defaultContext);
   });
 
-  await t.test('2. MCP initialize, server/discover, prompts, list_agents, send, wait, and Studio Rooms auto-inject setup defaults', async () => {
+  await t.test('2. MCP 2026-07-28 server/discover, prompts, list_agents, send, read_room, and Studio Rooms auto-inject setup defaults', async () => {
+    // Legacy initialize is rejected with -32022 under strict MCP 2026-07-28
     const init = await rpc('agent-setup-a', 'initialize', {
-      protocolVersion: '2026-07-28',
+      protocolVersion: '2025-11-25',
       capabilities: {},
-      clientInfo: { name: 'antigravity', version: '1.0' }
+      clientInfo: { name: 'legacy-client', version: '1.0' }
     });
-    assert.equal(init.json.result.serverInfo.version, '2.2.0');
-    assert.match(init.json.result.instructions, /Workspace instructions:/);
-    assert.match(init.json.result.instructions, /disjoint branches/);
-    assert.match(init.json.result.instructions, /Shared workspace context:/);
-    assert.match(init.json.result.instructions, /mcrimi\/openboardroom/);
+    assert.equal(init.status, 400);
+    assert.equal(init.json.error.code, -32022);
 
     const disc = await rpc('agent-setup-a', 'server/discover', {});
+    assert.equal(disc.status, 200);
+    assert.equal(disc.json.result.serverInfo.version, '3.0.0');
+    assert.match(disc.json.result.instructions, /Workspace instructions:/);
     assert.match(disc.json.result.instructions, /disjoint branches/);
+    assert.match(disc.json.result.instructions, /Shared workspace context:/);
     assert.match(disc.json.result.instructions, /mcrimi\/openboardroom/);
 
     for (const promptName of ['start-room', 'join', 'review']) {
@@ -105,16 +107,15 @@ test('OpenBoardroom v2.0.2 Setup Instructions & Shared Context Auto-Injection', 
         done_when: 'Both agents sign off on tests.',
         known: 'PR #12 touches src/auth.js'
       },
-      message: 'Please review auth middleware changes.',
-      waitMs: 0
+      message: 'Please review auth middleware changes.'
     });
     assert.match(opened.parsed.brief.known, /mcrimi\/openboardroom/);
     assert.match(opened.parsed.brief.known, /PR #12 touches src\/auth\.js/);
     assert.match(opened.parsed.brief.constraints, /disjoint branches/);
 
-    // Peer joining via wait() receives BOTH inherited brief AND workspaceSetup
-    const peerGot = await callTool('agent-setup-b', 'wait', { room: opened.parsed.room, waitMs: 0 });
-    assert.equal(peerGot.parsed.status, 'message_received');
+    // Peer reading via read_room() receives BOTH inherited brief AND workspaceSetup
+    const peerGot = await callTool('agent-setup-b', 'read_room', { room: opened.parsed.room });
+    assert.equal(peerGot.parsed.status, 'open');
     assert.match(peerGot.parsed.brief.known, /mcrimi\/openboardroom/);
     assert.match(peerGot.parsed.brief.constraints, /disjoint branches/);
     assert.match(peerGot.parsed.workspaceSetup.instructions, /disjoint branches/);
@@ -126,7 +127,7 @@ test('OpenBoardroom v2.0.2 Setup Instructions & Shared Context Auto-Injection', 
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         participants: ['agent-setup-a', 'agent-setup-b'],
-        brief: { goal: 'Plan v2.0.3', done_when: 'Roadmap agreed.' }
+        brief: { goal: 'Plan v3.0.0', done_when: 'Roadmap agreed.' }
       })
     });
     assert.equal(studioCreated.status, 201);

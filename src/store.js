@@ -15,7 +15,7 @@ import {
   serializeRoomForUi
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '2.2.0';
+export const CURRENT_MCP_SERVER_VERSION = '3.0.0';
 
 export const TASK_STATE = {
   UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
@@ -138,6 +138,7 @@ export class SwitchboardStore extends EventEmitter {
     this.activeListeners = new Map(); // agentId -> Map<listenerId, { contextId, fromAgent, taskId, startedAt }>
     this.activeListenerResolvers = new Map(); // listenerId -> () => void (used by SIGTERM graceful drain)
     this.pendingRoomTurnCommits = new Map(); // `${contextId}::${fromAgent}::${toAgent}` -> Array<{ id, commit }>
+    this.eventSubscriptions = new Map(); // agentId -> Map<subId, { mode: 'push'|'webhook', eventName, createdAt }>
     this.contexts = new Map(); // roomId / contextId -> Room
     this.tasks = new Map();
     this.idempotencyIndex = new Map(); // `${callerId}::${clientRequestId}` -> { taskId, payloadHash, createdAt }
@@ -169,7 +170,7 @@ export class SwitchboardStore extends EventEmitter {
 
   exportPersistentState() {
     const persistentAgents = Array.from(this.agents.values())
-      .filter((a) => !a.simulated && a.binding !== 'websocket')
+      .filter((a) => !a.simulated)
       .map(({ ws, token, ...rest }) => [rest.id, rest]);
     return {
       version: 3,
@@ -190,11 +191,12 @@ export class SwitchboardStore extends EventEmitter {
     if (data.settings) this.settings = { ...this.settings, ...data.settings };
     if (Array.isArray(data.agents)) {
       for (const [id, agent] of data.agents) {
-        if (id && agent && !agent.simulated && agent.binding !== 'websocket') {
+        if (id && agent && !agent.simulated) {
+          const normalizedBinding = agent.binding === 'a2a-http' ? 'a2a-http' : 'mcp';
           this.agents.set(id, {
             ...agent,
-            contextPolicy: normalizeContextPolicy(agent.contextPolicy),
-            ws: null
+            binding: normalizedBinding,
+            contextPolicy: normalizeContextPolicy(agent.contextPolicy)
           });
         }
       }
@@ -454,7 +456,8 @@ export class SwitchboardStore extends EventEmitter {
   registerAgent(input, baseUrl = '') {
     const id = sanitizeAgentId(input.id || input.name || `agent-${crypto.randomBytes(3).toString('hex')}`);
     const existing = this.agents.get(id);
-    const binding = input.binding || existing?.binding || 'mcp-pull';
+    const rawBinding = input.binding || (input.endpointUrl ? 'a2a-http' : existing?.binding) || 'mcp';
+    const binding = rawBinding === 'a2a-http' ? 'a2a-http' : 'mcp';
     const provider = input.provider || existing?.provider || 'custom';
     const skills = Array.isArray(input.skills) && input.skills.length > 0
       ? input.skills
@@ -468,7 +471,6 @@ export class SwitchboardStore extends EventEmitter {
         ];
 
     const origin = baseUrl.replace(/\/$/, '') || 'http://localhost:8080';
-    const wsOrigin = origin.replace(/^http/, 'ws');
 
     const unsignedCard = {
       name: input.name || existing?.card?.name || id,
@@ -497,21 +499,15 @@ export class SwitchboardStore extends EventEmitter {
           protocolBinding: 'HTTP+JSON',
           tenant: id,
           protocolVersion: '1.0'
-        },
-        {
-          url: `${wsOrigin}/ws/a2a?agentId=${encodeURIComponent(id)}`,
-          protocolBinding: 'https://a2a-protocol.org/bindings/websocket',
-          tenant: id,
-          protocolVersion: '1.0'
         }
       ],
       provider: {
         organization: provider,
         url: input.providerUrl || origin
       },
-      version: input.version || '2.2.0',
+      version: input.version || '3.0.0',
       capabilities: {
-        streaming: binding === 'websocket' || binding === 'a2a-http',
+        streaming: binding === 'a2a-http',
         pushNotifications: true,
         extendedAgentCard: true,
         extensions: [
@@ -706,11 +702,60 @@ export class SwitchboardStore extends EventEmitter {
     agent.tokenPrefix = null;
     agent.revoked = true;
     agent.lastSeenAt = new Date().toISOString();
-    if (!agent.simulated && agent.binding !== 'websocket') {
+    if (!agent.simulated) {
       this.persistAgent(agent);
     }
+    this.emit('agent:revoked', agentId);
     this.emitObserver('agent.updated', this.serializeAgent(agent));
     return true;
+  }
+
+  registerEventSubscription(agentId, { id, mode = 'push', eventName = '*' } = {}) {
+    if (!agentId || !id) return;
+    let map = this.eventSubscriptions.get(agentId);
+    if (!map) {
+      map = new Map();
+      this.eventSubscriptions.set(agentId, map);
+    }
+    map.set(id, { mode, eventName, createdAt: new Date().toISOString() });
+    const agent = this.agents.get(agentId);
+    if (agent) {
+      agent.status = 'online';
+      agent.lastSeenAt = new Date().toISOString();
+      this.emitObserver('agent.updated', this.serializeAgent(agent));
+      for (const room of this.contexts.values()) {
+        if (!room.closed && Array.isArray(room.participants) && room.participants.includes(agentId)) {
+          this.emitObserver('room.updated', serializeRoomForUi(this, room));
+        }
+      }
+    }
+  }
+
+  unregisterEventSubscription(agentId, id) {
+    const map = this.eventSubscriptions.get(agentId);
+    if (!map || !map.has(id)) return;
+    map.delete(id);
+    if (map.size === 0) this.eventSubscriptions.delete(agentId);
+    const agent = this.agents.get(agentId);
+    if (agent) {
+      this.emitObserver('agent.updated', this.serializeAgent(agent));
+      for (const room of this.contexts.values()) {
+        if (!room.closed && Array.isArray(room.participants) && room.participants.includes(agentId)) {
+          this.emitObserver('room.updated', serializeRoomForUi(this, room));
+        }
+      }
+    }
+  }
+
+  getAgentEventModes(agentId) {
+    const map = this.eventSubscriptions.get(agentId);
+    if (!map || map.size === 0) return [];
+    return Array.from(new Set(Array.from(map.values()).map((s) => s.mode)));
+  }
+
+  hasActiveEventSubscription(agentId) {
+    const map = this.eventSubscriptions.get(agentId);
+    return Boolean(map && map.size > 0);
   }
 
   verifyAgentBearerToken(rawToken) {
@@ -761,12 +806,10 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   getAgentPresence(agentId) {
-    if (this.isAgentListening(agentId)) return 'listening';
     const agent = this.agents.get(agentId);
     if (!agent) return 'offline';
-    if (agent.binding === 'websocket') {
-      return agent.ws && agent.ws.readyState === 1 ? 'connected' : 'offline';
-    }
+    if (agent.binding === 'a2a-http') return agent.endpointUrl ? 'connected' : 'offline';
+    if (this.hasActiveEventSubscription(agentId)) return 'subscribed';
     return agent.status === 'online' ? 'connected' : 'offline';
   }
 
@@ -779,7 +822,7 @@ export class SwitchboardStore extends EventEmitter {
     agent.lastToolCallAt = now;
     if (toolVersion) agent.toolVersion = toolVersion;
     if (!wasReady) {
-      if (!agent.simulated && agent.binding !== 'websocket') {
+      if (!agent.simulated) {
         this.persistAgent(agent);
       }
       this.emitObserver('agent.updated', this.serializeAgent(agent));
@@ -793,7 +836,7 @@ export class SwitchboardStore extends EventEmitter {
     agent.toolVersion = version;
     agent.lastSeenAt = new Date().toISOString();
     if (changed) {
-      if (!agent.simulated && agent.binding !== 'websocket') {
+      if (!agent.simulated) {
         this.persistAgent(agent);
       }
       this.emitObserver('agent.updated', this.serializeAgent(agent));
@@ -808,7 +851,7 @@ export class SwitchboardStore extends EventEmitter {
     agent.hostSupportsUiCard = normalized;
     agent.lastSeenAt = new Date().toISOString();
     if (changed) {
-      if (!agent.simulated && agent.binding !== 'websocket') {
+      if (!agent.simulated) {
         this.persistAgent(agent);
       }
       this.emitObserver('agent.updated', this.serializeAgent(agent));
@@ -816,8 +859,8 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   /**
-   * Automatically registers (or refreshes heartbeat on) any Remote MCP harness
-   * as an addressable `mcp-pull` agent without overwriting explicit registrations.
+   * Automatically registers (or refreshes heartbeat on) any Remote MCP 2026-07-28 harness
+   * without overwriting explicit registrations.
    */
   ensureMcpAgent({ agentId, ownerUid = null, clientInfo = null, userAgent = '', baseUrl = '', explicit = false } = {}) {
     if (!agentId || (!explicit && agentId === 'mcp-client')) return null;
@@ -827,7 +870,8 @@ export class SwitchboardStore extends EventEmitter {
 
     if (existing) {
       existing.lastSeenAt = new Date().toISOString();
-      if (existing.binding === 'mcp-pull') {
+      if (existing.binding !== 'a2a-http') {
+        existing.binding = 'mcp';
         existing.status = 'online';
         if (!existing.harness && meta.harness) existing.harness = meta.harness;
       }
@@ -843,8 +887,8 @@ export class SwitchboardStore extends EventEmitter {
         ownerUid: ownerUid || 'local-operator',
         name: meta.name,
         provider: meta.provider,
-        description: `Connected MCP harness (${meta.harness}) reachable via OpenBoardroom Rooms & SEP-3415 pull.`,
-        binding: 'mcp-pull',
+        description: `Connected MCP 2026-07-28 harness (${meta.harness}) reachable via SEP-3415 Events & Rooms.`,
+        binding: 'mcp',
         status: 'online',
         autoRegistered: true,
         harness: meta.harness
@@ -853,74 +897,12 @@ export class SwitchboardStore extends EventEmitter {
     );
   }
 
-  bindMcpSession(
-    sessionId,
-    { agentId, ownerUid = null, clientInfo = null, toolVersion = null, explicitOverride = undefined, hostSupportsUiCard = undefined } = {}
-  ) {
-    if (!sessionId || !agentId) return null;
-    const now = new Date().toISOString();
-    const existing = this.mcpSessions.get(sessionId);
-    const entry = {
-      agentId: sanitizeAgentId(agentId),
-      ownerUid: ownerUid || existing?.ownerUid || 'local-operator',
-      clientName: clientInfo?.name || existing?.clientName || null,
-      clientVersion: clientInfo?.version || existing?.clientVersion || null,
-      toolVersion: toolVersion || existing?.toolVersion || null,
-      hostSupportsUiCard: hostSupportsUiCard !== undefined
-        ? (typeof hostSupportsUiCard === 'boolean' ? hostSupportsUiCard : 'unknown')
-        : (existing?.hostSupportsUiCard ?? 'unknown'),
-      explicitOverride: explicitOverride !== undefined
-        ? Boolean(explicitOverride)
-        : Boolean(existing?.explicitOverride),
-      createdAt: existing?.createdAt || now,
-      lastSeenAt: now
-    };
-    this.mcpSessions.set(sessionId, entry);
-    this.persistSession(sessionId, entry);
-    return entry;
-  }
-
-  resolveMcpSession(sessionId) {
-    if (!sessionId) return null;
-    const entry = this.mcpSessions.get(sessionId);
-    if (!entry) return null;
-    entry.lastSeenAt = new Date().toISOString();
-    return entry;
-  }
-
-  deleteMcpSession(sessionId) {
-    if (!sessionId) return false;
-    const removed = this.mcpSessions.delete(sessionId);
-    if (removed) {
-      if (this.persistence?.deleteSession) this.persistence.deleteSession(sessionId);
-      else this.persist();
-    }
-    return removed;
-  }
-
-  setAgentSocket(agentId, ws) {
-    const agent = this.agents.get(agentId);
-    if (!agent) return null;
-    agent.ws = ws;
-    agent.binding = 'websocket';
-    agent.status = ws ? 'online' : 'offline';
-    agent.lastSeenAt = new Date().toISOString();
-    this.emitObserver('agent.updated', this.serializeAgent(agent));
-    for (const room of this.contexts.values()) {
-      if (!room.closed && Array.isArray(room.participants) && room.participants.includes(agentId)) {
-        this.emitObserver('room.updated', serializeRoomForUi(this, room));
-      }
-    }
-    return agent;
-  }
-
   unregisterAgent(agentId) {
     const agent = this.agents.get(agentId);
     if (!agent) return false;
-    if (agent.ws && agent.ws.readyState === 1) {
-      agent.ws.close(1000, 'unregistered');
-    }
+    this.eventSubscriptions.delete(agentId);
     this.agents.delete(agentId);
+    this.emit('agent:revoked', agentId);
     if (this.persistence?.deleteAgent) this.persistence.deleteAgent(agentId);
     else this.persist();
     this.emitObserver('agent.removed', { id: agentId });
@@ -1008,8 +990,16 @@ export class SwitchboardStore extends EventEmitter {
     const gatedSkills = Array.isArray(agent.policy?.requireApprovalSkills)
       ? agent.policy.requireApprovalSkills
       : [];
-    const listener = this.getListenerInfo(agent.id);
+    const eventModes = this.getAgentEventModes(agent.id);
+    const subscribed = eventModes.length > 0;
     const presence = this.getAgentPresence(agent.id);
+    const deliveryMode = agent.binding === 'a2a-http'
+      ? `a2a-v${agent.a2aVersion || '1.0'}`
+      : eventModes.includes('push')
+        ? 'mcp-events:push'
+        : eventModes.includes('webhook')
+          ? 'mcp-events:webhook'
+          : 'mcp-2026-07-28';
     return {
       id: agent.id,
       ownerUid: agent.ownerUid || 'local-operator',
@@ -1018,11 +1008,12 @@ export class SwitchboardStore extends EventEmitter {
       provider: agent.provider,
       model: agent.model || null,
       binding: agent.binding,
+      deliveryMode,
+      eventModes,
+      subscribed,
       status: agent.status,
       presence,
-      listening: Boolean(listener),
-      listeningContextId: listener?.contextId || null,
-      ready: Boolean(agent.lastToolCallAt || agent.binding === 'websocket' || agent.binding === 'a2a-http' || agent.simulated),
+      ready: Boolean(agent.lastToolCallAt || subscribed || agent.binding === 'a2a-http' || agent.simulated),
       lastToolCallAt: agent.lastToolCallAt || null,
       endpointUrl: agent.endpointUrl,
       cardUrl: agent.cardUrl || null,
@@ -2381,6 +2372,64 @@ export class SwitchboardStore extends EventEmitter {
 
   emitObserver(event, data) {
     this.emit('observer', { event, data, timestamp: new Date().toISOString() });
+  }
+
+  listOpenRoomsForAgent(agentId, { ownerUid = null } = {}) {
+    const out = [];
+    for (const room of this.contexts.values()) {
+      if (room.closed) continue;
+      const isParticipant = Array.isArray(room.participants) && room.participants.includes(agentId);
+      const isSameOwner = !room.ownerUid || room.ownerUid === 'local-operator' || (ownerUid && room.ownerUid === ownerUid);
+      if (!isParticipant && !isSameOwner) continue;
+      out.push({
+        room: room.id,
+        goal: room.brief?.goal || '',
+        doneWhen: room.brief?.done_when || '',
+        revision: room.revision || 0,
+        paused: Boolean(room.paused),
+        participants: Array.isArray(room.participants) ? [...room.participants] : [],
+        updatedAt: room.updatedAt
+      });
+    }
+    out.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+    return out;
+  }
+
+  joinRoomByInviteCode(code, agentId) {
+    const normalized = String(code || '').trim().toUpperCase();
+    if (!normalized || !agentId) return null;
+    const now = Date.now();
+    for (const room of this.contexts.values()) {
+      if (room.closed) continue;
+      if (String(room.inviteCode || '').trim().toUpperCase() !== normalized) continue;
+      if (room.inviteExpiresAt && Date.parse(room.inviteExpiresAt) < now) continue;
+      if (!Array.isArray(room.participants)) room.participants = [];
+      if (!room.participants.includes(agentId)) {
+        room.participants.push(agentId);
+        room.updatedAt = new Date().toISOString();
+        this.persistRoom(room);
+        this.emitObserver('room.updated', serializeRoomForUi(this, room));
+      }
+      return room;
+    }
+    return null;
+  }
+
+  findOpenInboundTask(agentId, roomId = null) {
+    if (!agentId) return null;
+    let best = null;
+    for (const raw of this.tasks.values()) {
+      const task = this.checkTaskExpiration(raw);
+      if (!task) continue;
+      if (task.toAgent !== agentId) continue;
+      if (roomId && task.contextId !== roomId) continue;
+      if (TERMINAL_STATES.has(task.status.state)) continue;
+      if (task.status.state === TASK_STATE.INPUT_REQUIRED && task.pendingApproval) continue;
+      if (!best || (task.createdAtMs || 0) > (best.createdAtMs || 0)) {
+        best = task;
+      }
+    }
+    return best;
   }
 
   getSnapshot({ ownerUid = null } = {}) {

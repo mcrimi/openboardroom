@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  CURRENT_MCP_SERVER_VERSION,
   TASK_STATE,
   extractMessageText
 } from './store.js';
@@ -10,6 +11,23 @@ import {
 
 export const MCP_SUBSCRIPTION_ID_META_KEY = 'io.modelcontextprotocol/subscriptionId';
 export const MCP_CLIENT_CAPS_META_KEY = 'io.modelcontextprotocol/clientCapabilities';
+export const MCP_CLIENT_INFO_META_KEY = 'io.modelcontextprotocol/clientInfo';
+export const MCP_PROTOCOL_VERSION_META_KEY = 'io.modelcontextprotocol/protocolVersion';
+export const MCP_SERVER_INFO_META_KEY = 'io.modelcontextprotocol/serverInfo';
+
+export function getServerInfo() {
+  return {
+    name: 'openboardroom-cloud-switchboard',
+    version: CURRENT_MCP_SERVER_VERSION
+  };
+}
+
+export function withServerInfoMeta(meta = {}) {
+  return {
+    ...(meta && typeof meta === 'object' ? meta : {}),
+    [MCP_SERVER_INFO_META_KEY]: getServerInfo()
+  };
+}
 
 const DEFAULT_EVENT_INPUT_SCHEMA = {
   type: 'object',
@@ -24,12 +42,14 @@ const DEFAULT_EVENT_PAYLOAD_SCHEMA = {
   type: 'object',
   properties: {
     roomId: { type: 'string' },
-    contextId: { type: 'string' },
     taskId: { type: 'string' },
     fromAgent: { type: 'string' },
-    rev: { type: 'integer' }
+    rev: { type: 'integer' },
+    state: { type: 'string' },
+    resourceUri: { type: 'string', description: 'Canonical room://{roomId} MCP resource URI to fetch full authorized context.' },
+    summaryPreview: { type: 'string', description: 'Thin preview (<= 180 chars); fetch full Brief, Board, and turns via read_room or resources/read.' }
   },
-  additionalProperties: true
+  additionalProperties: false
 };
 
 /**
@@ -41,7 +61,7 @@ const DEFAULT_EVENT_PAYLOAD_SCHEMA = {
 export const MCP_EVENTS_CATALOG = [
   {
     name: 'agent.message.received',
-    description: 'Emitted when another cloud agent sends a Room turn or A2A task to you.',
+    description: 'Emitted when another cloud agent sends a Room turn or A2A task to you. Fetch full authorized Room context via read_room or room://{roomId}.',
     delivery: ['push', 'poll', 'webhook'],
     inputSchema: DEFAULT_EVENT_INPUT_SCHEMA,
     payloadSchema: DEFAULT_EVENT_PAYLOAD_SCHEMA
@@ -76,7 +96,7 @@ export const MCP_EVENTS_CATALOG = [
   },
   {
     name: 'task.completed',
-    description: 'Emitted when a delegated A2A task reaches TASK_STATE_COMPLETED.',
+    description: 'Emitted when a delegated A2A or MCP task reaches TASK_STATE_COMPLETED.',
     delivery: ['push', 'poll', 'webhook'],
     inputSchema: DEFAULT_EVENT_INPUT_SCHEMA,
     payloadSchema: DEFAULT_EVENT_PAYLOAD_SCHEMA
@@ -118,7 +138,7 @@ export const MCP_EVENTS_CATALOG = [
   },
   {
     name: 'task.status.updated',
-    description: 'Emitted when a delegated task updates status or hits initial poll bounds.',
+    description: 'Emitted when a delegated task updates status.',
     delivery: ['push', 'poll', 'webhook'],
     inputSchema: DEFAULT_EVENT_INPUT_SCHEMA,
     payloadSchema: DEFAULT_EVENT_PAYLOAD_SCHEMA
@@ -171,14 +191,33 @@ export function matchesEventFilter(item, { eventName = null, args = null, maxAge
   return true;
 }
 
-export function toEventOccurrence(item, { includeCursor = false } = {}) {
+/**
+ * Builds a SEP-3415 thin-payload occurrence envelope so waking agents fetch full
+ * Room Brief/Board/Transcript through permissioned `read_room` or `resources/read`.
+ */
+export function buildThinEventData(raw = {}) {
+  const roomId = raw.roomId || raw.contextId || null;
+  const rawPreview = raw.summaryPreview || raw.text || raw.answer || extractMessageText(raw.message) || '';
+  const summaryPreview = String(rawPreview).replace(/\s+/g, ' ').trim().slice(0, 180);
+  const out = {};
+  if (roomId) {
+    out.roomId = roomId;
+    out.resourceUri = `room://${encodeURIComponent(roomId)}`;
+  }
+  if (raw.taskId) out.taskId = raw.taskId;
+  if (raw.fromAgent) out.fromAgent = raw.fromAgent;
+  if (typeof raw.rev === 'number') out.rev = raw.rev;
+  if (raw.state) out.state = raw.state;
+  if (summaryPreview) out.summaryPreview = summaryPreview;
+  return out;
+}
+
+export function toEventOccurrence(item, { includeCursor = true } = {}) {
   return {
     eventId: item.id,
-    id: item.id, // backward compatibility
     name: item.type,
-    type: item.type, // backward compatibility
     timestamp: item.timestamp,
-    data: item.data ?? {},
+    data: buildThinEventData(item.data || {}),
     ...(includeCursor ? { cursor: item.cursor ?? null } : {})
   };
 }
@@ -249,11 +288,13 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
     return {
       ...base,
       result: {
+        resultType: 'complete',
         content: [{ type: 'text', text: replyText }],
         structuredContent: {
           status: 'reply_received',
           taskId: a2aTask.id,
           room: a2aTask.contextId,
+          resourceUri: `room://${encodeURIComponent(a2aTask.contextId)}`,
           reply: replyText,
           artifacts: a2aTask.artifacts || []
         },
@@ -315,8 +356,8 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
 /**
  * SEP-3415 Webhook Subscription Registry (`events/subscribe` & `events/unsubscribe`).
  * Validates HTTPS + SSRF + Standard Webhooks `whsec_` secrets, computes deterministic
- * subscription IDs over `(principal, url, name, canonicalArgs)`, enforces finite TTLs,
- * and delivers Standard Webhooks signed POST payloads.
+ * subscription IDs, enforces finite TTLs, performs delivery-time auth re-checks,
+ * sends signed `terminated` envelopes on revocation, and delivers signed event POSTs.
  */
 export class McpWebhookManager {
   constructor({ store, allowLoopback = process.env.NODE_ENV === 'test' } = {}) {
@@ -326,7 +367,11 @@ export class McpWebhookManager {
     this.onInboxAny = ({ agentId, item }) => {
       this.dispatchMatching(agentId, item);
     };
+    this.onAgentRevoked = (agentId) => {
+      this.terminateForAgent(agentId, 'Agent credentials revoked.').catch(() => {});
+    };
     this.store.on('inbox:any', this.onInboxAny);
+    this.store.on('agent:revoked', this.onAgentRevoked);
   }
 
   deriveKey({ principal, url, name, args }) {
@@ -374,7 +419,6 @@ export class McpWebhookManager {
       throw err;
     }
 
-    // Clamp TTL between 60s and 24h (never grant infinite expiry on ephemeral memory subscriptions)
     const minTtl = 60_000;
     const maxTtl = 86_400_000;
     const defaultTtl = 3_600_000;
@@ -407,8 +451,8 @@ export class McpWebhookManager {
       failureCount: 0
     };
     this.subscriptions.set(key, sub);
+    this.store.registerEventSubscription?.(agentId, { id: sub.id, mode: 'webhook', eventName: name });
 
-    // Optional cursor replay
     let watermark = this.store.getInboxCursor(agentId);
     let truncated = false;
     if (cursor !== null && cursor !== undefined) {
@@ -435,7 +479,7 @@ export class McpWebhookManager {
     };
   }
 
-  unsubscribe({ principal, name, args = {}, delivery = {} }) {
+  unsubscribe({ principal, agentId = null, name, args = {}, delivery = {} }) {
     if (!principal || principal === 'anonymous') {
       const err = new Error('Forbidden: events/unsubscribe requires an authenticated principal.');
       err.code = -32003;
@@ -444,8 +488,25 @@ export class McpWebhookManager {
     }
     const url = typeof delivery?.url === 'string' ? delivery.url.trim() : '';
     const key = this.deriveKey({ principal, url, name, args });
+    const existing = this.subscriptions.get(key);
     const removed = this.subscriptions.delete(key);
+    if (existing) {
+      this.store.unregisterEventSubscription?.(existing.agentId || agentId, existing.id);
+    }
     return { resultType: 'complete', removed };
+  }
+
+  async terminateForAgent(agentId, reason = 'Agent credentials revoked.') {
+    for (const [key, sub] of this.subscriptions.entries()) {
+      if (sub.agentId !== agentId) continue;
+      this.subscriptions.delete(key);
+      this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+      await this.postSignedPayload(sub, {
+        type: 'terminated',
+        subscriptionId: sub.id,
+        error: { code: -32003, message: reason }
+      }).catch(() => {});
+    }
   }
 
   dispatchMatching(agentId, item) {
@@ -453,18 +514,25 @@ export class McpWebhookManager {
     for (const [key, sub] of this.subscriptions.entries()) {
       if (sub.expiresAtMs <= now) {
         this.subscriptions.delete(key);
+        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
         continue;
       }
       if (!sub.active || sub.agentId !== agentId) continue;
+      // Delivery-time authorization re-check (SEP-3415 security best practice)
+      const agent = this.store.getAgent(agentId);
+      if (!agent || agent.revoked) {
+        this.terminateForAgent(agentId, 'Agent credentials revoked.').catch(() => {});
+        continue;
+      }
       if (!matchesEventFilter(item, { eventName: sub.name, args: sub.args })) continue;
       this.deliverToSub(sub, item).catch(() => {});
     }
   }
 
-  async deliverToSub(sub, item) {
+  async postSignedPayload(sub, payloadObj) {
     const webhookId = `msg_${crypto.randomBytes(12).toString('hex')}`;
     const timestampSec = Math.floor(Date.now() / 1000);
-    const body = JSON.stringify(toEventOccurrence(item, { includeCursor: true }));
+    const body = JSON.stringify(payloadObj);
     const primarySig = signStandardWebhook({
       secretBytes: sub.secretBytes,
       webhookId,
@@ -475,23 +543,27 @@ export class McpWebhookManager {
       ? `${primarySig} ${signStandardWebhook({ secretBytes: sub.prevSecretBytes, webhookId, timestampSec, body })}`
       : primarySig;
 
-    try {
-      const res = await safeOutboundFetch(
-        sub.url,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'webhook-id': webhookId,
-            'webhook-timestamp': String(timestampSec),
-            'webhook-signature': sigHeader,
-            'x-mcp-subscription-id': sub.id
-          },
-          body,
-          signal: AbortSignal.timeout(8000)
+    return safeOutboundFetch(
+      sub.url,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'webhook-id': webhookId,
+          'webhook-timestamp': String(timestampSec),
+          'webhook-signature': sigHeader,
+          'x-mcp-subscription-id': sub.id
         },
-        { allowLoopback: this.allowLoopback }
-      );
+        body,
+        signal: AbortSignal.timeout(8000)
+      },
+      { allowLoopback: this.allowLoopback }
+    );
+  }
+
+  async deliverToSub(sub, item) {
+    try {
+      const res = await this.postSignedPayload(sub, toEventOccurrence(item, { includeCursor: true }));
       if (res.ok) {
         sub.lastSuccessAt = new Date().toISOString();
         sub.lastError = null;
@@ -509,13 +581,20 @@ export class McpWebhookManager {
   }
 
   stopAll() {
+    for (const sub of this.subscriptions.values()) {
+      this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+    }
     this.subscriptions.clear();
     this.store.off('inbox:any', this.onInboxAny);
+    this.store.off('agent:revoked', this.onAgentRevoked);
   }
 }
 
 /**
- * SEP-3415 `events/stream` SSE handler (and legacy `GET /mcp?events` compatible).
+ * SEP-3415 `events/stream` SSE handler (MCP 2026-07-28 pure push mode).
+ * Sends `notifications/events/active` first, thin-payload `notifications/events/event` frames,
+ * cursor-carrying `notifications/events/heartbeat` frames, and `notifications/events/terminated`
+ * on credential revocation.
  */
 export function streamSep3415Events({
   req,
@@ -531,6 +610,7 @@ export function streamSep3415Events({
   protocolVersion = '2026-07-28'
 }) {
   const grantedHeartbeatMs = Math.max(2000, Math.min(45000, Number(heartbeatMs) || 20000));
+  const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}`;
   const subMeta = rpcId !== null && rpcId !== undefined
     ? { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId }
     : undefined;
@@ -542,6 +622,8 @@ export function streamSep3415Events({
     truncated = replay.truncated;
     replayEvents = replay.events.filter((ev) => matchesEventFilter(ev, { eventName, args, maxAgeMs }));
   }
+
+  store.registerEventSubscription?.(agentId, { id: subKey, mode: 'push', eventName: eventName || '*' });
 
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -564,7 +646,6 @@ export function streamSep3415Events({
     jsonrpc: '2.0',
     method: 'notifications/events/active',
     params: {
-      agentId,
       cursor: store.getInboxCursor(agentId),
       truncated,
       heartbeatMs: grantedHeartbeatMs,
@@ -580,7 +661,6 @@ export function streamSep3415Events({
         method: 'notifications/events/event',
         params: {
           ...occurrence,
-          event: occurrence, // legacy compatibility field
           ...(subMeta ? { _meta: subMeta } : {})
         }
       },
@@ -598,7 +678,6 @@ export function streamSep3415Events({
     }
   };
 
-  // SEP-3415: Heartbeats are JSON-RPC notifications carrying advancing cursor (NOT SSE comments)
   const heartbeat = setInterval(() => {
     writeFrame({
       jsonrpc: '2.0',
@@ -615,8 +694,36 @@ export function streamSep3415Events({
     if (cleaned) return;
     cleaned = true;
     clearInterval(heartbeat);
+    store.unregisterEventSubscription?.(agentId, subKey);
     store.off(`inbox:${agentId}`, onInbox);
+    store.off('agent:revoked', onRevoked);
     store.off('drain', onDrain);
+  };
+
+  const onRevoked = (revokedId) => {
+    if (revokedId !== agentId) return;
+    if (!res.writableEnded) {
+      writeFrame({
+        jsonrpc: '2.0',
+        method: 'notifications/events/terminated',
+        params: {
+          error: { code: -32003, message: 'Agent credentials revoked.' },
+          ...(subMeta ? { _meta: subMeta } : {})
+        }
+      });
+      if (rpcId !== null && rpcId !== undefined) {
+        writeFrame({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            resultType: 'complete',
+            _meta: withServerInfoMeta(subMeta)
+          }
+        });
+      }
+    }
+    cleanup();
+    if (!res.writableEnded) res.end();
   };
 
   const onDrain = () => {
@@ -626,7 +733,7 @@ export function streamSep3415Events({
         id: rpcId,
         result: {
           resultType: 'complete',
-          _meta: { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId }
+          _meta: withServerInfoMeta(subMeta)
         }
       });
     }
@@ -635,13 +742,15 @@ export function streamSep3415Events({
   };
 
   store.on(`inbox:${agentId}`, onInbox);
+  store.on('agent:revoked', onRevoked);
   store.on('drain', onDrain);
   req.on('close', cleanup);
 }
 
 /**
  * MCP `2026-07-28` Core `subscriptions/listen` SSE stream handler.
- * Supports `resourceSubscriptions` (`room://{roomId}`) and SEP-2663 `taskIds` (`notifications/tasks`).
+ * Supports `resourceSubscriptions` (`room://{roomId}`), `toolsListChanged`,
+ * and SEP-2663 `taskIds` (`notifications/tasks`).
  */
 export function streamMcpSubscriptions({
   req,
@@ -791,7 +900,7 @@ export function streamMcpSubscriptions({
         id: rpcId,
         result: {
           resultType: 'complete',
-          _meta: subMeta
+          _meta: withServerInfoMeta(subMeta)
         }
       });
     }
