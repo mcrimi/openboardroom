@@ -187,7 +187,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     const baseUrl = `http://127.0.0.1:${port}`;
     st.after(() => hub.stop());
 
-    // Local CIMD metadata server hosting valid + mismatched documents
+    // Local CIMD metadata server hosting valid (RFC 8252 portless loopback like Claude Code) + mismatched documents
     let cimdPort = 0;
     const cimdServer = http.createServer((req, res) => {
       if (req.url === '/client-valid.json') {
@@ -195,7 +195,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
         res.end(JSON.stringify({
           client_id: `http://127.0.0.1:${cimdPort}/client-valid.json`,
           client_name: 'Claude Code CLI CIMD',
-          redirect_uris: ['http://127.0.0.1:49999/callback'],
+          redirect_uris: ['http://localhost/callback', 'http://127.0.0.1/callback'],
           grant_types: ['authorization_code'],
           response_types: ['code'],
           token_endpoint_auth_method: 'none'
@@ -207,7 +207,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
         res.end(JSON.stringify({
           client_id: 'https://evil.example/different.json',
           client_name: 'Spoofed',
-          redirect_uris: ['http://127.0.0.1:49999/callback'],
+          redirect_uris: ['http://127.0.0.1/callback'],
           token_endpoint_auth_method: 'none'
         }));
         return;
@@ -235,22 +235,29 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     );
     assert.equal(badAuth.status, 400);
 
-    // Valid CIMD client renders consent page
+    // Wrong callback path on loopback is STILL rejected even under RFC 8252
+    const badPath = await fetch(
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(validClientId)}&redirect_uri=${encodeURIComponent('http://localhost:49999/evil')}&code_challenge=${challenge}&code_challenge_method=S256`
+    );
+    assert.equal(badPath.status, 400);
+
+    // Valid CIMD client with RFC 8252 ephemeral loopback port renders consent page
+    const runtimeRedirect = 'http://localhost:49999/callback';
     const authPage = await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(validClientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:49999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&state=st_cimd`
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(validClientId)}&redirect_uri=${encodeURIComponent(runtimeRedirect)}&code_challenge=${challenge}&code_challenge_method=S256&state=st_cimd`
     );
     assert.equal(authPage.status, 200);
     const html = await authPage.text();
     assert.match(html, /Claude Code CLI CIMD/);
     assert.match(html, /read_room/);
 
-    // Approve -> redirect includes RFC 9207 `iss` matching baseUrl!
+    // Approve -> redirect includes RFC 9207 `iss` matching baseUrl and exact ephemeral loopback port!
     const approveRes = await fetch(`${baseUrl}/oauth/approve`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         client_id: validClientId,
-        redirect_uri: 'http://127.0.0.1:49999/callback',
+        redirect_uri: runtimeRedirect,
         code_challenge: challenge,
         code_challenge_method: 'S256',
         state: 'st_cimd',
@@ -261,6 +268,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     assert.equal(approveRes.status, 200);
     const approved = await approveRes.json();
     const redirectUrl = new URL(approved.redirect_to);
+    assert.equal(redirectUrl.origin, 'http://localhost:49999');
     assert.equal(redirectUrl.searchParams.get('state'), 'st_cimd');
     assert.equal(redirectUrl.searchParams.get('iss'), baseUrl, 'RFC 9207 iss parameter must equal issuer');
     const code = redirectUrl.searchParams.get('code');
@@ -274,7 +282,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
         grant_type: 'authorization_code',
         code,
         client_id: validClientId,
-        redirect_uri: 'http://127.0.0.1:49999/callback',
+        redirect_uri: runtimeRedirect,
         code_verifier: verifier
       })
     });

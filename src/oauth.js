@@ -35,6 +35,64 @@ export function isSafeRedirectUri(rawUri) {
   return /^[a-z][a-z0-9+.-]{1,31}:$/.test(proto);
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Matches a runtime `redirect_uri` against registered `redirect_uris` per OAuth 2.1 & RFC 8252 §7.3:
+ * - Non-loopback URIs require exact string equality.
+ * - Loopback HTTP URIs (`http://localhost`, `http://127.0.0.1`, `http://[::1]`) allow any
+ *   ephemeral port (`1..65535`) as long as scheme, hostname, pathname, and query match exactly
+ *   (and there is no fragment or userinfo).
+ */
+export function matchesRegisteredRedirectUri(requestedUri, registeredUris = []) {
+  if (typeof requestedUri !== 'string' || !requestedUri || !Array.isArray(registeredUris)) {
+    return false;
+  }
+  if (registeredUris.includes(requestedUri)) return true;
+
+  let reqUrl;
+  try {
+    reqUrl = new URL(requestedUri);
+  } catch {
+    return false;
+  }
+  if (
+    reqUrl.protocol !== 'http:' ||
+    !LOOPBACK_HOSTS.has(reqUrl.hostname.toLowerCase()) ||
+    reqUrl.username ||
+    reqUrl.password ||
+    reqUrl.hash
+  ) {
+    return false;
+  }
+  // If a port is specified on the request, ensure it is a valid TCP port
+  if (reqUrl.port) {
+    const p = Number(reqUrl.port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  }
+
+  for (const candidate of registeredUris) {
+    let regUrl;
+    try {
+      regUrl = new URL(candidate);
+    } catch {
+      continue;
+    }
+    if (
+      regUrl.protocol === 'http:' &&
+      regUrl.hostname.toLowerCase() === reqUrl.hostname.toLowerCase() &&
+      regUrl.pathname === reqUrl.pathname &&
+      regUrl.search === reqUrl.search &&
+      !regUrl.username &&
+      !regUrl.password &&
+      !regUrl.hash
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Validates whether a `client_id` is a valid MCP 2026-07-28 Client ID Metadata Document (CIMD) URL.
  * Per SEP-991 / OAuth Client ID Metadata Document: HTTPS URL with a non-root path, no fragment, no userinfo.
@@ -314,7 +372,7 @@ export class McpOAuthServer {
         description: 'Unknown client_id. Supply a valid HTTPS Client ID Metadata Document URL (CIMD) or register via /oauth/register.'
       };
     }
-    if (!redirectUri || !client.redirect_uris.includes(redirectUri)) {
+    if (!redirectUri || !matchesRegisteredRedirectUri(redirectUri, client.redirect_uris)) {
       return { ok: false, error: 'invalid_redirect_uri', description: 'redirect_uri does not match client metadata.' };
     }
     if (!codeChallenge || codeChallengeMethod !== 'S256') {
@@ -498,6 +556,7 @@ export class McpOAuthServer {
 
 export function inferDefaultAgentSlug(clientName = '') {
   const lower = String(clientName || '').toLowerCase();
+  if (lower.includes('claude code')) return 'claude-code';
   if (lower.includes('claude')) return 'claude-cloud';
   if (lower.includes('chatgpt') || lower.includes('openai')) return 'chatgpt-cloud';
   if (lower.includes('opencode')) return 'opencode-agent';
