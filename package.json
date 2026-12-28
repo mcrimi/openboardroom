@@ -12,6 +12,7 @@
     "bin/",
     "docs/",
     "public/",
+    "scripts/",
     "src/",
     "mcp-skills/",
     "server.js",
@@ -22,6 +23,7 @@
     "start": "node server.js",
     "demo": "node bin/opentalkback.mjs --demo",
     "channel": "node bin/opentalkback.mjs channel",
+    "mac-e2e": "node scripts/mac-e2e-harness.mjs",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {

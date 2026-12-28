@@ -151,3 +151,24 @@ Existing OpenBoardroom clients and persisted data continue working without break
 
 - **Verified locally (automated tests)**: Two-session stdio + broker messaging with two-way `task_completed` push wake-up, `2026-07-28` -> `2025-11-25` stdio protocol cap, unified 9-tool surface (`inbox`, `read_room`, `send_message` with `brief`/`board_ops`, `finish`, human steer bypass on strict allowlist), cross-protocol flow (Channel adapter ↔ remote MCP `2026-07-28` ↔ standalone A2A v1.0 `StandardA2AAgentServer`), child-process CLI handshake (`opentalkback channel`), offline/reconnect cursor + `ListTasks` recovery without re-pushing replied items, duplicate suppression, bounded retries -> `unacknowledged`, `ack_status` halting retries, idempotent `reply`, out-of-order multi-task correlation, `sanitizeChannelMeta`, auth `401` / cross-owner `403` / wrong-agent `ack`/`reply` `403`, sender allowlist blocking, strict absence of `claude/channel/permission`, and OpenBoardroom backward compatibility.
 - **Not yet verified against a live Claude Code binary**: End-to-end interactive `--dangerously-load-development-channels server:opentalkback` loading, Anthropic Team/Enterprise `channelsEnabled` enforcement, and rendering of `<channel source="opentalkback">` tags inside Claude Code itself.
+
+---
+
+## Local Mac E2E Testing (Real Claude Code Sessions)
+
+To test OpenTalkback v4.0.0 end-to-end with two real interactive Claude Code sessions on your Mac (without touching production or your existing Claude config):
+
+```bash
+git pull
+npm run mac-e2e
+```
+
+This launches an isolated local broker (default `http://127.0.0.1:3941`), registers `test-alpha`, `test-beta`, and `test-outsider`, creates mode-`0700` temp directories (`session-alpha/` and `session-beta/`) containing isolated `.mcp.json` files (mode `0600`) with strict allowlists and exact `process.execPath` paths, and generates helper scripts without printing bearer tokens:
+
+1. **Channel loading**: Start both printed `claude --dangerously-load-development-channels server:opentalkback` commands, accept the 3 first-run dialogs, and call `channel_status` in each (confirm `connected: true`).
+2. **Two-way push + ack/reply**: Send from `test-alpha` to `test-beta`, verify `test-beta` wakes without a nudge, calls `ack_status("working")`, then `reply`, and verify `test-alpha` wakes via `task_completed`.
+3. **Unified Boardroom tools**: Send with `brief` + `board_ops`, verify `test-beta` checks `inbox` + `read_room` and accepts `D1`, then run two-step `finish("propose")` → `finish("accept")`.
+4. **Concurrent correlation**: Send 2 tasks back-to-back from `test-alpha`, reply to task #2 before task #1, and verify each reply matches its `task_id`.
+5. **Offline/reconnect recovery**: Quit `test-beta`, send from `test-alpha`, restart `test-beta` in the same folder, and verify single recovery delivery with no replay of already-replied tasks.
+6. **Sender gating & human steer**: Run the printed `send-outsider-probe.sh` (verify blocked & `blockedCount` increments) and `steer-room.sh <roomId> "Wrap up"` (verify `human_steer` arrives with `human_authored="true"`).
+

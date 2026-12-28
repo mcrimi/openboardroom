@@ -30,7 +30,7 @@ jobs:
       - name: Syntax check
         run: |
           node --check server.js
-          for f in src/*.js public/*.js tests/*.test.js; do
+          for f in src/*.js public/*.js tests/*.test.js bin/*.mjs scripts/*.mjs; do
             node --check "$f"
           done
 

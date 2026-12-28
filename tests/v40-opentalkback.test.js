@@ -12,6 +12,7 @@ import { ClaudeChannelAdapter, negotiateChannelProtocolVersion, sanitizeChannelM
 import { StandardA2AAgentServer } from '../src/a2a-agent.js';
 import { hashBearerToken } from '../src/security.js';
 import { TASK_STATE } from '../src/store.js';
+import { startMacE2EHarness } from '../scripts/mac-e2e-harness.mjs';
 import * as legacyCli from '../bin/openboardroom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -758,5 +759,44 @@ test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     assert.equal(mcpTask.result.status, 'completed');
     const mcpRoom = await mcpRpc('tools/call', { name: 'read_room', arguments: { room: mcpRoomId } });
     assert.ok(JSON.stringify(mcpRoom.result.structuredContent).includes('Pong from Claude Channel!'));
+  });
+
+  await t.test('9. Isolated Mac E2E harness creates private .mcp.json configs, strict allowlists, helper scripts, and cleans up', async () => {
+    const logged = [];
+    const harness = await startMacE2EHarness({
+      port: 0,
+      cleanupOnStop: true,
+      logger: (msg) => logged.push(String(msg))
+    });
+    const workDir = harness.workDir;
+    try {
+      const alphaCfg = JSON.parse(fs.readFileSync(harness.agents.alpha.mcpConfigPath, 'utf8'));
+      const betaCfg = JSON.parse(fs.readFileSync(harness.agents.beta.mcpConfigPath, 'utf8'));
+      for (const [label, cfg, allowPath] of [
+        ['alpha', alphaCfg, harness.agents.alpha.allowlistFile],
+        ['beta', betaCfg, harness.agents.beta.allowlistFile]
+      ]) {
+        const srv = cfg.mcpServers.opentalkback;
+        assert.ok(srv, `${label} .mcp.json must define opentalkback server`);
+        assert.ok(srv.args.some((a) => a.endsWith(path.join('bin', 'opentalkback.mjs'))));
+        assert.ok(srv.args.includes('--strict-allowlist'));
+        assert.ok(srv.args.includes(allowPath));
+        const tokIdx = srv.args.indexOf('--token');
+        assert.ok(tokIdx !== -1 && srv.args[tokIdx + 1].startsWith('ot_tok_'), `${label} token must use ot_tok_`);
+        // Never leak raw bearer tokens in printed instructions
+        assert.equal(logged.join('\n').includes(srv.args[tokIdx + 1]), false, 'logger must not print raw tokens');
+        const allowList = JSON.parse(fs.readFileSync(allowPath, 'utf8'));
+        assert.equal(allowList.includes('test-outsider'), false, `${label} allowlist must exclude test-outsider`);
+      }
+
+      for (const scriptPath of [harness.helperScripts.outsiderProbe, harness.helperScripts.steerRoom]) {
+        const stat = fs.statSync(scriptPath);
+        assert.ok((stat.mode & 0o111) !== 0, `${scriptPath} must be executable`);
+      }
+      assert.ok(fs.existsSync(workDir));
+    } finally {
+      await harness.stop();
+    }
+    assert.equal(fs.existsSync(workDir), false, 'cleanupOnStop must remove temp workspace');
   });
 });
