@@ -208,7 +208,8 @@ export function matchesEventFilter(item, { eventName = null, args = null, maxAge
       const itemRoom = item.data?.roomId || item.data?.contextId || null;
       if (itemRoom !== roomFilter) return false;
     }
-    if (args.fromAgent && item.data?.fromAgent !== args.fromAgent) {
+    const fromFilter = args.fromAgent || args.from || null;
+    if (fromFilter && item.data?.fromAgent !== fromFilter) {
       return false;
     }
   }
@@ -537,12 +538,14 @@ export class McpWebhookManager {
       failedSince: existing?.failedSince || null,
       failureCount: 0
     };
+    const fromAgentFilter = args?.fromAgent || args?.from || null;
     this.subscriptions.set(key, sub);
     this.store.registerEventSubscription?.(agentId, {
       id: sub.id,
       mode: 'webhook',
       eventName: name,
       roomFilter,
+      fromAgentFilter,
       expiresAtMs
     });
 
@@ -663,8 +666,18 @@ export class McpWebhookManager {
         sub.lastError = null;
         sub.failedSince = null;
         sub.failureCount = 0;
-        if (item?.type === 'agent.message.received' && item?.data?.taskId) {
-          this.store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+        if (item?.type === 'agent.message.received') {
+          if (item?.data?.taskId) {
+            this.store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+          }
+          const rId = item?.data?.roomId || item?.data?.contextId;
+          if (rId) {
+            this.store.markRoomTurnDelivered?.(rId, {
+              messageId: item.data.messageId || null,
+              rev: typeof item.data.rev === 'number' ? item.data.rev : null,
+              emit: true
+            });
+          }
         }
       } else {
         sub.failureCount += 1;
@@ -726,6 +739,7 @@ export function streamSep3415Events({
   const subTtlMs = Math.max(grantedHeartbeatMs * 3, 60_000);
   const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}`;
   const roomFilter = args?.room || args?.roomId || args?.contextId || null;
+  const fromAgentFilter = args?.fromAgent || args?.from || null;
   const subMeta = rpcId !== null && rpcId !== undefined
     ? { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId }
     : undefined;
@@ -743,6 +757,7 @@ export function streamSep3415Events({
     mode: 'push',
     eventName: eventName || '*',
     roomFilter,
+    fromAgentFilter,
     ttlMs: subTtlMs
   });
 
@@ -810,8 +825,18 @@ export function streamSep3415Events({
         ...(subMeta ? { _meta: subMeta } : {})
       }
     });
-    if (wrote && item?.type === 'agent.message.received' && item?.data?.taskId) {
-      store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+    if (wrote && item?.type === 'agent.message.received') {
+      if (item?.data?.taskId) {
+        store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+      }
+      const rId = item?.data?.roomId || item?.data?.contextId;
+      if (rId) {
+        store.markRoomTurnDelivered?.(rId, {
+          messageId: item.data.messageId || null,
+          rev: typeof item.data.rev === 'number' ? item.data.rev : null,
+          emit: true
+        });
+      }
     }
   };
 

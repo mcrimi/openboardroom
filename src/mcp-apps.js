@@ -772,7 +772,10 @@ html, body {
     const attn = Array.isArray(state.needsYourAttention) ? state.needsYourAttention : [];
     const waiting = Array.isArray(state.waitingOnPeer) ? state.waitingOnPeer : [];
     const human = Array.isArray(state.waitingOnHuman) ? state.waitingOnHuman : [];
-    const fallbackRooms = (attn.length + waiting.length + human.length === 0 && Array.isArray(state.openRooms)) ? state.openRooms : [];
+    const idle = Array.isArray(state.idleRooms) ? state.idleRooms : [];
+    const fallbackRooms = (attn.length + waiting.length + human.length === 0)
+      ? (idle.length > 0 ? idle : (Array.isArray(state.openRooms) ? state.openRooms : []))
+      : [];
     const displayAttn = attn.length > 0 ? attn : fallbackRooms;
 
     const attnWrap = getEl('inbox-attention-wrap');
@@ -1356,7 +1359,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '3.1.0' },
+    appInfo: { name: 'openboardroom-room-card', version: '3.1.1' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

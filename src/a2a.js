@@ -18,7 +18,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       organization: 'OpenBoardroom',
       url: origin
     },
-    version: '3.1.0',
+    version: '3.1.1',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -80,7 +80,7 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       organization: agent.provider || 'OpenBoardroom',
       url: origin
     },
-    version: agent.card?.version || '3.1.0',
+    version: agent.card?.version || '3.1.1',
     capabilities: {
       streaming: agent.binding === 'a2a-http',
       pushNotifications: true,

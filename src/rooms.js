@@ -103,7 +103,18 @@ export function appendRoomEvent(store, room, { type, authorId, authorRole = 'age
   room.updatedAt = now;
 
   if (authorRole === 'agent' && authorId) {
-    room.agentSeenRevision[authorId] = room.revision;
+    const prevSeen = room.agentSeenRevision[authorId] || 0;
+    const effectiveSeen = typeof basedOnRevision === 'number'
+      ? Math.max(prevSeen, Math.min(basedOnRevision, room.revision - 1))
+      : prevSeen;
+    const hasUnreadFromOthers = room.events.some(
+      (ev) => ev.rev > effectiveSeen && ev.rev < room.revision && ev.authorId !== authorId
+    );
+    if (!hasUnreadFromOthers) {
+      room.agentSeenRevision[authorId] = room.revision;
+    } else if (effectiveSeen > prevSeen) {
+      room.agentSeenRevision[authorId] = effectiveSeen;
+    }
   }
 
   if (store.persistence?.appendRoomEvent) {
@@ -191,14 +202,16 @@ function resolveDispute(dispute, authorId, resolution) {
 
 /**
  * Applies optional `boardOps` from an agent turn.
- * Invalid ops never block message delivery — errors are returned separately so the
- * room degrades gracefully even on weaker models.
+ * Atomic by default: validates all operations against a cloned Board and commits
+ * only if every operation succeeds (when `errors.length > 0`, `room.board` is unchanged).
  */
-export function applyBoardOps(room, authorId, ops) {
+export function applyBoardOps(room, authorId, ops, { atomic = true, dryRun = false } = {}) {
   ensureRoomFields(room);
   const applied = [];
   const errors = [];
   if (!Array.isArray(ops) || ops.length === 0) return { applied, errors };
+
+  const board = atomic || dryRun ? structuredClone(room.board) : room.board;
 
   for (const op of ops.slice(0, 12)) {
     if (!op || typeof op !== 'object') {
@@ -213,7 +226,7 @@ export function applyBoardOps(room, authorId, ops) {
         errors.push({ op, error: 'propose requires non-empty "text".' });
         continue;
       }
-      const id = `D${room.board.decisions.length + 1}`;
+      const id = `D${board.decisions.length + 1}`;
       const item = {
         id,
         text,
@@ -224,10 +237,10 @@ export function applyBoardOps(room, authorId, ops) {
         sourceRev: room.revision + 1,
         evidenceFlagged: false
       };
-      room.board.decisions.push(item);
+      board.decisions.push(item);
       applied.push({ op: 'propose', id, status: 'proposed' });
     } else if (kind === 'withdraw' || kind === 'accept') {
-      const item = room.board.decisions.find((d) => d.id === targetId);
+      const item = board.decisions.find((d) => d.id === targetId);
       if (!item) {
         errors.push({ op, error: `Decision '${targetId}' not found.` });
         continue;
@@ -246,7 +259,7 @@ export function applyBoardOps(room, authorId, ops) {
           continue;
         }
         item.status = 'withdrawn';
-        for (const q of room.board.disputes) {
+        for (const q of board.disputes) {
           if (q.refDecisionId === item.id && q.status === 'open') {
             resolveDispute(q, authorId, `Decision ${item.id} withdrawn.`);
           }
@@ -266,7 +279,7 @@ export function applyBoardOps(room, authorId, ops) {
       item.acceptedBy = authorId;
       applied.push({ op: 'accept', id: item.id, status: 'agreed' });
     } else if (kind === 'resolve') {
-      const dispute = room.board.disputes.find((q) => q.id === targetId);
+      const dispute = board.disputes.find((q) => q.id === targetId);
       if (!dispute || dispute.status !== 'open') {
         errors.push({ op, error: `Open dispute '${targetId}' not found.` });
         continue;
@@ -275,9 +288,9 @@ export function applyBoardOps(room, authorId, ops) {
       applied.push({ op: kind, id: dispute.id, status: dispute.status });
 
       // Closing the last objection is not itself an acceptance of the proposal.
-      const parent = room.board.decisions.find((d) => d.id === dispute.refDecisionId);
+      const parent = board.decisions.find((d) => d.id === dispute.refDecisionId);
       if (parent?.status === 'disputed' &&
-          !room.board.disputes.some((q) => q.refDecisionId === parent.id && q.status === 'open')) {
+          !board.disputes.some((q) => q.refDecisionId === parent.id && q.status === 'open')) {
         parent.status = parent.acceptedBy ? 'agreed' : 'proposed';
       }
     } else if (kind === 'dispute') {
@@ -287,7 +300,7 @@ export function applyBoardOps(room, authorId, ops) {
         continue;
       }
       if (targetId) {
-        const dec = room.board.decisions.find((d) => d.id === targetId);
+        const dec = board.decisions.find((d) => d.id === targetId);
         if (dec) {
           if (dec.status === 'withdrawn') {
             errors.push({ op, error: `Decision '${dec.id}' was withdrawn.` });
@@ -304,8 +317,8 @@ export function applyBoardOps(room, authorId, ops) {
             continue;
           }
           dec.status = 'disputed';
-          const qId = `Q${room.board.disputes.length + 1}`;
-          room.board.disputes.push({
+          const qId = `Q${board.disputes.length + 1}`;
+          board.disputes.push({
             id: qId,
             refDecisionId: dec.id,
             text: `${dec.text} — ${text}`,
@@ -317,7 +330,7 @@ export function applyBoardOps(room, authorId, ops) {
           applied.push({ op: 'dispute', id: qId, refDecisionId: dec.id, status: 'open' });
           continue;
         }
-        const existingQ = room.board.disputes.find((q) => q.id === targetId);
+        const existingQ = board.disputes.find((q) => q.id === targetId);
         if (existingQ?.status === 'resolved') {
           errors.push({ op, error: `Dispute '${targetId}' was resolved.` });
           continue;
@@ -328,8 +341,8 @@ export function applyBoardOps(room, authorId, ops) {
           continue;
         }
       }
-      const qId = `Q${room.board.disputes.length + 1}`;
-      room.board.disputes.push({
+      const qId = `Q${board.disputes.length + 1}`;
+      board.disputes.push({
         id: qId,
         text,
         raisedBy: authorId,
@@ -343,6 +356,12 @@ export function applyBoardOps(room, authorId, ops) {
     }
   }
 
+  if (errors.length > 0 && atomic) {
+    return { applied: [], errors, rolledBack: true };
+  }
+  if (!dryRun && atomic) {
+    room.board = board;
+  }
   return { applied, errors };
 }
 
@@ -887,12 +906,15 @@ export function serializeRoomForUi(store, room) {
     const a = store.getAgent(id);
     const presence = store.getAgentPresence(id);
     const binding = a?.binding === 'a2a-http' ? 'a2a-http' : 'mcp';
-    const push = isPushBinding(binding);
-    const pushReady = binding === 'a2a-http' && Boolean(a?.endpointUrl);
+    const a2aPush = isPushBinding(binding);
+    const a2aPushReady = binding === 'a2a-http' && Boolean(a?.endpointUrl);
     const subInfo = store.getAgentSubscriptionInfo ? store.getAgentSubscriptionInfo(id) : null;
     const eventModes = subInfo ? subInfo.modes : (store.getAgentEventModes ? store.getAgentEventModes(id) : []);
     const subscribed = subInfo ? subInfo.subscribed : eventModes.length > 0;
     const listening = Boolean(subscribed || store.isAgentListening?.(id));
+    const eventPushReady = binding === 'mcp' && (eventModes.includes('push') || eventModes.includes('webhook'));
+    const push = Boolean(a2aPush || eventPushReady);
+    const pushReady = Boolean(a2aPushReady || eventPushReady);
     const reachable = Boolean(listening || pushReady);
     const deliveryMode = binding === 'a2a-http'
       ? `a2a-v${a?.a2aVersion || '1.0'}`
@@ -912,8 +934,10 @@ export function serializeRoomForUi(store, room) {
       listening,
       reachable,
       subscriptionScope: subInfo?.scope || null,
+      ...(subInfo?.senders ? { subscriptionSenders: subInfo.senders } : {}),
       push,
       pushReady,
+      a2aPushReady,
       simulated: Boolean(a?.simulated),
       model: a?.model || null,
       harness: a?.harness || null,
@@ -984,16 +1008,22 @@ export function serializeRoomForUi(store, room) {
       steeringNote: t.approvalReceipt.steeringNote || null
     }));
 
+  const turnCount = room.turnCount ?? 0;
+  const maxTurns = room.maxTurns ?? 12;
+  const turnsRemaining = Math.max(0, maxTurns - turnCount);
+  const effectiveHalted = Boolean(room.halted || (!room.closed && turnsRemaining === 0));
+  const effectiveHaltedReason = room.haltedReason || (effectiveHalted && turnsRemaining === 0 ? `Max turn budget reached (${turnCount}/${maxTurns})` : null);
+
   return {
     id: room.id,
     ownerUid: room.ownerUid,
     revision: room.revision,
-    turnCount: room.turnCount,
-    maxTurns: room.maxTurns,
-    turnsRemaining: Math.max(0, (room.maxTurns ?? 0) - (room.turnCount ?? 0)),
+    turnCount,
+    maxTurns,
+    turnsRemaining,
     canExtendTurns: !turnExtensionBlocker(room),
-    halted: Boolean(room.halted),
-    haltedReason: room.haltedReason || null,
+    halted: effectiveHalted,
+    haltedReason: effectiveHaltedReason,
     paused: room.paused,
     pausedBy: room.pausedBy ? 'you' : null,
     pausedAt: room.pausedAt,
@@ -1001,7 +1031,7 @@ export function serializeRoomForUi(store, room) {
     closedBy: room.closedBy || null,
     closedAt: room.closedAt || null,
     liveRelay: Boolean(room.liveRelay),
-    pushParticipantsReady: participants.filter((p) => p.pushReady).map((p) => p.id),
+    pushParticipantsReady: participants.filter((p) => p.a2aPushReady).map((p) => p.id),
     bucket,
     liveness,
     participants,

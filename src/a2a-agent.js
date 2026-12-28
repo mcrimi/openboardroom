@@ -282,7 +282,7 @@ export class StandardA2AAgentServer {
     return AgentCard.fromJSON({
       name: this.name,
       description: this.description,
-      version: '3.1.0',
+      version: '3.1.1',
       supportedInterfaces: [
         { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }
       ],

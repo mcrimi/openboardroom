@@ -1124,7 +1124,19 @@ export class SwitchboardRouter {
     ).trim();
     if (!text) return null;
 
-    const msgId = messageId || task.metadata?.replyMessageId || `msg_${crypto.randomBytes(6).toString('hex')}`;
+    const msgId = messageId
+      || task.metadata?.replyMessageId
+      || task.status?.message?.messageId
+      || `msg_${crypto.randomBytes(6).toString('hex')}`;
+    if (task.status?.message && task.status.message.messageId !== msgId) {
+      task.status.message.messageId = msgId;
+    }
+    if (Array.isArray(task.history) && task.history.length > 0) {
+      const lastHist = task.history[task.history.length - 1];
+      if (lastHist && lastHist.role === ROLE.AGENT && lastHist.messageId !== msgId) {
+        lastHist.messageId = msgId;
+      }
+    }
     const turnEv = appendRoomEvent(this.store, room, {
       type: 'room.turn',
       authorId: task.toAgent,
@@ -1134,7 +1146,13 @@ export class SwitchboardRouter {
         taskId: task.id,
         toAgent: task.fromAgent,
         text,
-        expectReply: false
+        expectReply: false,
+        delivery: {
+          state: 'delivered',
+          sentAt: new Date().toISOString(),
+          deliveredAt: new Date().toISOString(),
+          readAt: null
+        }
       }
     });
     task.metadata = {
@@ -1213,23 +1231,27 @@ export class SwitchboardRouter {
     }
 
     const normalizedState = normalizeTaskState(state);
+    const effectiveMsgId = messageId || (message && typeof message === 'object' ? message.messageId : null) || null;
+    const enrichedMessage = message && typeof message === 'object' && effectiveMsgId && !message.messageId
+      ? { ...message, messageId: effectiveMsgId }
+      : message;
     const metadataPatch = skipRoomTurn
       ? {
           replyTurnRecorded: true,
-          ...(messageId ? { replyMessageId: messageId } : {}),
+          ...(effectiveMsgId ? { replyMessageId: effectiveMsgId } : {}),
           ...(typeof roomRev === 'number' ? { replyRoomRev: roomRev } : {})
         }
-      : (messageId ? { replyMessageId: messageId } : null);
+      : (effectiveMsgId ? { replyMessageId: effectiveMsgId } : null);
     const updated = this.store.updateTaskStatus(taskId, normalizedState, {
-      message,
+      message: enrichedMessage,
       artifact,
       artifacts,
       metadataPatch
     });
     const replyMeta = !skipRoomTurn && normalizedState === TASK_STATE.COMPLETED
-      ? this.recordReplyTurnToRoom(updated, { messageId })
+      ? this.recordReplyTurnToRoom(updated, { messageId: effectiveMsgId })
       : {
-          ...(messageId ? { messageId } : {}),
+          ...(effectiveMsgId ? { messageId: effectiveMsgId } : {}),
           ...(typeof roomRev === 'number' ? { rev: roomRev } : {})
         };
     const eventType = eventTypeForTaskState(normalizedState);
