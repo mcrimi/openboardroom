@@ -3,7 +3,8 @@ export const MCP_APPS_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 export const MCP_APPS_PROTOCOL_VERSION = '2026-01-26';
 
 export const MCP_APP_URIS = {
-  ROOM_CARD: 'ui://openboardroom/room-card.html'
+  ROOM_CARD: 'ui://open-channels/room-card.html',
+  LEGACY_ROOM_CARD: 'ui://openboardroom/room-card.html'
 };
 
 const RESOURCE_META = {
@@ -17,9 +18,17 @@ export function listMcpAppResources() {
   return [
     {
       uri: MCP_APP_URIS.ROOM_CARD,
+      name: 'open-channels-room-card',
+      title: 'Open Channels Studio Card',
+      description: 'Warm Modern Studio inline Inbox, Conversation Composer, and Live Room Card (on inbox/list_agents/send/read_room/finish) with truthful delivery states, explicit ack status, compact transcript, inline quick reply, peer nudges, human-approval badges, and web cockpit link.',
+      mimeType: MCP_APP_MIME_TYPE,
+      _meta: RESOURCE_META
+    },
+    {
+      uri: MCP_APP_URIS.LEGACY_ROOM_CARD,
       name: 'openboardroom-room-card',
-      title: 'OpenBoardroom Studio Card',
-      description: 'Warm Modern Studio inline Inbox, Conversation Composer, and Live Room Card (on inbox/list_agents/send/read_room/finish) with truthful delivery states, compact transcript, inline quick reply, peer nudges, human-approval badges, and web cockpit link.',
+      title: 'OpenBoardroom Studio Card (legacy alias)',
+      description: 'Legacy OpenBoardroom URI alias serving the Open Channels Studio Card for backward compatibility.',
       mimeType: MCP_APP_MIME_TYPE,
       _meta: RESOURCE_META
     }
@@ -28,7 +37,7 @@ export function listMcpAppResources() {
 
 export function readMcpAppResource(uri, { controlPlaneUrl = '' } = {}) {
   const safeBase = String(controlPlaneUrl || '').replace(/\/$/, '');
-  if (uri === MCP_APP_URIS.ROOM_CARD) {
+  if (uri === MCP_APP_URIS.ROOM_CARD || uri === MCP_APP_URIS.LEGACY_ROOM_CARD) {
     return {
       contents: [
         {
@@ -1361,7 +1370,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '3.1.2' },
+    appInfo: { name: 'open-channels-room-card', version: '4.0.0' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

@@ -361,11 +361,40 @@ export class SwitchboardRouter {
 
     this.store.recordContextTurn(context, normalizedMessage);
 
+    let outboundRoomRev = typeof metadata?.roomRev === 'number' ? metadata.roomRev : null;
+    const outboundMessageId = metadata?.messageId || normalizedMessage.messageId;
+    if (originProtocol === 'a2a-http' && !metadata?.outboundTurnRecorded && fromAgent !== 'human-operator') {
+      const nowIso = new Date().toISOString();
+      const outboundEv = appendRoomEvent(this.store, context, {
+        type: 'room.turn',
+        authorId: fromAgent,
+        authorRole: 'agent',
+        payload: {
+          messageId: outboundMessageId,
+          toAgent: toAgent.id,
+          text: extractMessageText(normalizedMessage),
+          expectReply: metadata?.expectReply !== false,
+          ...(metadata?.replyToTaskId ? { replyToTaskId: metadata.replyToTaskId } : {}),
+          ...(metadata?.replyToMessageId ? { replyToMessageId: metadata.replyToMessageId } : {}),
+          ...(typeof metadata?.replyToRev === 'number' ? { replyToRev: metadata.replyToRev } : {}),
+          delivery: {
+            state: 'queued',
+            sentAt: nowIso,
+            deliveredAt: null,
+            readAt: null
+          }
+        }
+      });
+      outboundRoomRev = outboundEv.rev;
+    }
+
     const effectiveExpireMs = typeof metadata?.expireAfterMs === 'number' && metadata.expireAfterMs > 0
       ? metadata.expireAfterMs
       : null;
     const enrichedMetadata = {
       ...metadata,
+      ...(outboundMessageId && !metadata?.messageId ? { messageId: outboundMessageId } : {}),
+      ...(typeof outboundRoomRev === 'number' && typeof metadata?.roomRev !== 'number' ? { roomRev: outboundRoomRev } : {}),
       ...(callerOwnerUid ? { callerOwnerUid } : {}),
       ...(effectiveExpireMs && !metadata?.expiresAt
         ? { expiresAt: new Date(Date.now() + effectiveExpireMs).toISOString() }
@@ -1211,7 +1240,7 @@ export class SwitchboardRouter {
 
   handleAgentReply(
     taskId,
-    { state = TASK_STATE.COMPLETED, message = null, artifact = null, artifacts = null, skipRoomTurn = false, messageId = null, roomRev = null } = {}
+    { state = TASK_STATE.COMPLETED, message = null, artifact = null, artifacts = null, skipRoomTurn = false, messageId = null, roomRev = null, metadataExtra = null } = {}
   ) {
     const task = this.store.getTask(taskId);
     if (!task) {
@@ -1243,18 +1272,17 @@ export class SwitchboardRouter {
     const enrichedMessage = message && typeof message === 'object' && effectiveMsgId && !message.messageId
       ? { ...message, messageId: effectiveMsgId }
       : message;
-    const metadataPatch = skipRoomTurn
-      ? {
-          replyTurnRecorded: true,
-          ...(effectiveMsgId ? { replyMessageId: effectiveMsgId } : {}),
-          ...(typeof roomRev === 'number' ? { replyRoomRev: roomRev } : {})
-        }
-      : (effectiveMsgId ? { replyMessageId: effectiveMsgId } : null);
+    const metadataPatch = {
+      ...(metadataExtra && typeof metadataExtra === 'object' ? metadataExtra : {}),
+      ...(skipRoomTurn ? { replyTurnRecorded: true } : {}),
+      ...(effectiveMsgId ? { replyMessageId: effectiveMsgId } : {}),
+      ...(skipRoomTurn && typeof roomRev === 'number' ? { replyRoomRev: roomRev } : {})
+    };
     const updated = this.store.updateTaskStatus(taskId, normalizedState, {
       message: enrichedMessage,
       artifact,
       artifacts,
-      metadataPatch
+      metadataPatch: Object.keys(metadataPatch).length > 0 ? metadataPatch : null
     });
     const replyMeta = !skipRoomTurn && normalizedState === TASK_STATE.COMPLETED
       ? this.recordReplyTurnToRoom(updated, { messageId: effectiveMsgId })
@@ -1273,6 +1301,133 @@ export class SwitchboardRouter {
     });
     this.deliverPushNotifications(taskId);
     return this.store.serializeA2ATask(updated);
+  }
+
+  /**
+   * Receiver-only, idempotent application-level task acknowledgment.
+   * Only `task.toAgent` may acknowledge receipt/progress/unacknowledged status.
+   */
+  ackTask(taskId, { callerAgentId, state = 'received', note = null, requestId = null } = {}) {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      const err = new Error(`Task '${taskId}' not found.`);
+      err.httpStatus = 404;
+      throw err;
+    }
+    if (task.toAgent !== callerAgentId) {
+      const err = new Error(`Forbidden: only receiver '${task.toAgent}' can ack task '${taskId}'.`);
+      err.httpStatus = 403;
+      err.code = -32003;
+      throw err;
+    }
+    const allowedAckStates = new Set(['received', 'working', 'input_required', 'failed', 'unacknowledged']);
+    const normalizedAck = String(state || 'received').toLowerCase().replace(/-/g, '_');
+    if (!allowedAckStates.has(normalizedAck)) {
+      const err = new Error(`Invalid ack state '${state}'. Allowed: ${Array.from(allowedAckStates).join(', ')}.`);
+      err.httpStatus = 400;
+      err.code = -32602;
+      throw err;
+    }
+    if (TERMINAL_STATES.has(task.status.state)) {
+      return this.store.serializeA2ATask(task);
+    }
+    if (requestId && task.metadata?.lastAckRequestId === requestId && task.ackState === normalizedAck) {
+      return this.store.serializeA2ATask(task);
+    }
+    if (task.ackState === normalizedAck && (!note || task.ackNote === note)) {
+      return this.store.serializeA2ATask(task);
+    }
+
+    const now = new Date().toISOString();
+    if (normalizedAck === 'received' || normalizedAck === 'working') {
+      this.store.markTaskDelivered?.(task.id, { at: now, emit: false });
+      this.store.markTaskRead?.(task.id, { at: now, emit: false });
+      if (task.contextId) {
+        this.store.markRoomTurnDelivered?.(task.contextId, {
+          messageId: task.metadata?.messageId || null,
+          rev: typeof task.metadata?.roomRev === 'number' ? task.metadata.roomRev : null,
+          at: now,
+          emit: false
+        });
+      }
+    }
+    if (normalizedAck === 'input_required' || normalizedAck === 'failed') {
+      const nextState = normalizedAck === 'failed' ? TASK_STATE.FAILED : TASK_STATE.INPUT_REQUIRED;
+      this.store.updateTaskStatus(task.id, nextState, {
+        message: note ? { role: ROLE.AGENT, parts: [{ text: String(note) }] } : null,
+        metadataPatch: requestId ? { lastAckRequestId: requestId } : null
+      });
+    } else if (requestId) {
+      task.metadata = { ...(task.metadata || {}), lastAckRequestId: requestId };
+    }
+    const updated = this.store.recordTaskAck(task.id, {
+      ackState: normalizedAck,
+      ackedBy: callerAgentId,
+      note: note ? String(note).slice(0, 400) : null,
+      at: now
+    });
+    if (normalizedAck === 'failed') {
+      this.notifyCallerInbox(updated, 'task.failed', { state: TASK_STATE.FAILED, message: updated.status.message, ackState: normalizedAck });
+    } else if (normalizedAck === 'input_required') {
+      this.notifyCallerInbox(updated, 'task.input_required', { state: TASK_STATE.INPUT_REQUIRED, message: updated.status.message, ackState: normalizedAck });
+    }
+    return this.store.serializeA2ATask(updated);
+  }
+
+  /**
+   * Receiver-only, idempotent explicit reply completing an inbound task.
+   * Deduplicates retries by `requestId` or `messageId`.
+   */
+  replyToTask(taskId, { callerAgentId, message = '', state = TASK_STATE.COMPLETED, artifact = null, requestId = null, messageId = null } = {}) {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      const err = new Error(`Task '${taskId}' not found.`);
+      err.httpStatus = 404;
+      throw err;
+    }
+    if (task.toAgent !== callerAgentId) {
+      const err = new Error(`Forbidden: only receiver '${task.toAgent}' can reply to task '${taskId}'.`);
+      err.httpStatus = 403;
+      err.code = -32003;
+      throw err;
+    }
+    const normalizedMsg = typeof message === 'string'
+      ? { role: ROLE.AGENT, parts: [{ text: message }], ...(messageId ? { messageId } : {}) }
+      : (message && typeof message === 'object' ? { ...message, role: message.role || ROLE.AGENT, ...(messageId && !message.messageId ? { messageId } : {}) } : { role: ROLE.AGENT, parts: [{ text: '' }] });
+    const effectiveMsgId = messageId || normalizedMsg.messageId || `msg_${crypto.randomBytes(6).toString('hex')}`;
+    if (TERMINAL_STATES.has(task.status.state)) {
+      if (
+        (requestId && task.metadata?.replyRequestId === requestId) ||
+        (messageId && task.metadata?.replyMessageId === messageId)
+      ) {
+        return { ...this.store.serializeA2ATask(task), _deduplicated: true };
+      }
+      const err = new Error(`Task '${taskId}' is already in terminal state '${task.status.state}' and cannot accept a different reply.`);
+      err.httpStatus = 409;
+      err.code = -32009;
+      err.task = this.store.serializeA2ATask(task);
+      throw err;
+    }
+    const normalizedState = normalizeTaskState(state);
+    const effectiveArtifact = artifact || (normalizedState === TASK_STATE.COMPLETED
+      ? { name: `${callerAgentId}-reply`, parts: normalizedMsg.parts }
+      : null);
+    const serialized = this.handleAgentReply(taskId, {
+      state: normalizedState,
+      message: { ...normalizedMsg, messageId: effectiveMsgId },
+      artifact: effectiveArtifact,
+      messageId: effectiveMsgId,
+      metadataExtra: {
+        ...(requestId ? { replyRequestId: requestId } : {})
+      }
+    });
+    this.store.recordTaskAck(taskId, {
+      ackState: normalizedState === TASK_STATE.COMPLETED ? 'completed' : 'failed',
+      ackedBy: callerAgentId,
+      note: 'replied'
+    });
+    const fresh = this.store.getTask(taskId);
+    return this.store.serializeA2ATask(fresh || serialized);
   }
 
   /**

@@ -2656,6 +2656,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       metadata: {
         roomRev: turnEv.rev,
         messageId,
+        outboundTurnRecorded: true,
         ...replyMeta
       }
     });

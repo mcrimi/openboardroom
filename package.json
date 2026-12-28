@@ -1,14 +1,16 @@
 {
-  "name": "openboardroom",
-  "version": "3.1.2",
-  "description": "Pure-standards MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD) <-> A2A v1.0 cloud switchboard with Board-first Rooms and web-only human approvals.",
+  "name": "open-channels",
+  "version": "4.0.0",
+  "description": "Pure-standards A2A v1.0 + MCP 2026-07-28 + per-session Claude Code Channels broker for seamless cross-session AI collaboration.",
   "type": "module",
   "main": "server.js",
   "bin": {
+    "open-channels": "./bin/open-channels.mjs",
     "openboardroom": "./bin/openboardroom.mjs"
   },
   "files": [
     "bin/",
+    "docs/",
     "public/",
     "src/",
     "mcp-skills/",
@@ -18,7 +20,8 @@
   ],
   "scripts": {
     "start": "node server.js",
-    "demo": "node bin/openboardroom.mjs --demo",
+    "demo": "node bin/open-channels.mjs --demo",
+    "channel": "node bin/open-channels.mjs channel",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
@@ -39,11 +42,13 @@
     "url": "https://github.com/mcrimi/openboardroom/issues"
   },
   "keywords": [
+    "open-channels",
+    "claude-channels",
+    "a2a",
     "mcp",
     "mcp-2026-07-28",
     "sep-3415",
     "sep-2663",
-    "a2a",
     "agent-to-agent",
     "multi-agent",
     "oauth2",

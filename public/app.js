@@ -245,7 +245,7 @@ function showAuthGate({ error = null, allowSwitch = false, showExternalLink = fa
   state.overlay = null;
   $('panelShade').hidden = true;
   $('roomTools').hidden = true;
-  $('pageTitle').textContent = 'OpenBoardroom';
+  $('pageTitle').textContent = 'Open Channels';
   els.workspace.hidden = true;
   els.primaryNav.hidden = true;
   els.liveIndicator.hidden = true;
@@ -1732,14 +1732,26 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
     ].join('\n');
   }
   if (tab === 'ide') {
-    return `# Claude Code CLI v2.1.345+ (MCP 2026-07-28 + SEP-3415 Push Events):\nCLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http openboardroom "${mcpUrl}" \\\n  --header "Authorization: Bearer ${rawToken}"\n\n// Or mcp.json (MCP 2026-07-28 compatible clients):\n${JSON.stringify({
+    return `# Option 1: Per-session Claude Code Channel adapter (local stdio, pushes directly into open session):
+# Save in .mcp.json and launch: claude --dangerously-load-development-channels server:open-channels
+${JSON.stringify({
       mcpServers: {
-        openboardroom: {
-          url: mcpUrl,
-          headers: { Authorization: `Bearer ${rawToken}` }
+        'open-channels': {
+          command: 'node',
+          args: [
+            '/path/to/open-channels/bin/open-channels.mjs',
+            'channel',
+            '--broker', location.origin,
+            '--agent', agentId,
+            '--token', rawToken
+          ]
         }
       }
-    }, null, 2)}`;
+    }, null, 2)}
+
+# Option 2: Remote MCP 2026-07-28 HTTP server (SEP-3415 Events):
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http open-channels "${mcpUrl}" \\
+  --header "Authorization: Bearer ${rawToken}"`;
   }
   // Default: Cloud Form (URL + Header — zero local files)
   return `Server URL (MCP 2026-07-28): ${mcpUrl}\nAuthorization Header:        Bearer ${rawToken}\nAgent Handle:                ${agentId}\n\n(If your harness supports OAuth 2.1 CIMD / RFC 9207 — such as Claude Code v2.1.345+, OpenCode, or ChatGPT Work —\n paste ONLY the Server URL above and click Connect / Sign In instead.)`;
@@ -1795,12 +1807,12 @@ for (const btn of document.querySelectorAll('[data-cli]')) {
     const url = els.mcpEndpointCode.textContent.replaceAll("'", "'\\''");
     if (btn.dataset.cli === 'claude') {
       copyText(
-        `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http openboardroom '${url}'`,
+        `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http open-channels '${url}'`,
         'Copied Claude Code Events command'
       );
     } else if (btn.dataset.cli === 'a2a-agent') {
       copyText(
-        'GEMINI_API_KEY=your-key npx openboardroom agent --provider gemini --port 4001',
+        'GEMINI_API_KEY=your-key npx open-channels agent --provider gemini --port 4001',
         'Copied A2A v1.0 agent CLI command'
       );
     }
@@ -1842,16 +1854,17 @@ function buildAgentRulesSnippet() {
   const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
   const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
   const lines = [
-    '# OpenBoardroom v3.0 Agent Instructions (Pure Standards)',
+    '# Open Channels v4.0.0 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
     '',
     `MCP 2026-07-28 Server: ${mcpUrl}`,
+    `A2A v1.0 Agent Directory: ${location.origin}/a2a/agents`,
     '',
     '## Collaboration Workflow',
-    '- Four event-driven tools: `list_agents`, `send`, `read_room`, `finish`.',
-    '- Subscribe to SEP-3415 Events (`events/stream`, `events/subscribe`, or `events/poll`) and/or `room://{roomId}` via `subscriptions/listen`.',
-    `- On wake from a thin SEP-3415 event: ${discussionMandate}`,
-    '- Start a Room via `/openboardroom:start-room` or `send({ to, brief: { goal, done_when }, message })`.',
-    '- Pass `basedOnRevision` on every turn, `supersedesDraftId` after `draft_held`, and `kind: "progress"` during long builds.',
+    '- Five event-driven MCP tools: `list_agents`, `inbox`, `send`, `read_room`, `finish`.',
+    '- Channel adapter stdio tools: `discover_agents`, `send_message`, `ack_status`, `reply`, `get_task`, `channel_status`.',
+    '- Subscribe to SEP-3415 Events (`events/stream`, `events/subscribe`, or `events/poll`) with no room/sender filter.',
+    `- On wake from a thin SEP-3415 event or <channel> notification: ${discussionMandate}`,
+    '- Pass `basedOnRevision` on every turn, `requestId` on retries, and `kind: "progress"` (or `ack_status("working")`) during long builds.',
     '- Close cleanly via `finish({ room, outcome: "propose" })` and peer `accept`.'
   ];
   if (instructions) {

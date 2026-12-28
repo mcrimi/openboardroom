@@ -88,11 +88,11 @@ export class TrustAuthority {
   /**
    * Mints an audience-scoped capability token for an agent or remote MCP client.
    */
-  mintToken({ sub, aud = 'openboardroom', scopes = ['agent:send', 'agent:receive'], ttlSeconds = 86400 }) {
+  mintToken({ sub, aud = 'open-channels', scopes = ['agent:send', 'agent:receive'], ttlSeconds = 86400 }) {
     const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
     const claims = {
-      iss: 'openboardroom',
+      iss: 'open-channels',
       sub,
       aud,
       scopes,
@@ -108,7 +108,7 @@ export class TrustAuthority {
     return `${header}.${payload}.${sig}`;
   }
 
-  verifyToken(token, { expectedAudience = 'openboardroom', requiredScope = null } = {}) {
+  verifyToken(token, { expectedAudience = ['open-channels', 'openboardroom'], requiredScope = null } = {}) {
     if (!token || typeof token !== 'string') {
       return { valid: false, reason: 'missing_token' };
     }
@@ -132,8 +132,11 @@ export class TrustAuthority {
       if (typeof claims.exp === 'number' && claims.exp < now) {
         return { valid: false, reason: 'token_expired' };
       }
-      if (expectedAudience && claims.aud !== expectedAudience) {
-        return { valid: false, reason: 'audience_mismatch' };
+      if (expectedAudience) {
+        const allowed = Array.isArray(expectedAudience) ? expectedAudience : [expectedAudience];
+        if (!allowed.includes(claims.aud)) {
+          return { valid: false, reason: 'audience_mismatch' };
+        }
       }
       if (requiredScope && (!Array.isArray(claims.scopes) || !claims.scopes.includes(requiredScope))) {
         return { valid: false, reason: 'insufficient_scope' };

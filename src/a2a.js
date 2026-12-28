@@ -8,17 +8,17 @@ export const A2A_VERSION = '1.0';
 export function buildHubAgentCard({ trust, baseUrl, agents }) {
   const origin = baseUrl.replace(/\/$/, '');
   const unsigned = {
-    name: 'OpenBoardroom Cloud Broker',
-    description: 'Pure-standards cloud agent switchboard bridging strict MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD) and A2A v1.0.',
+    name: 'Open Channels Broker',
+    description: 'Pure-standards cloud agent broker bridging A2A v1.0 (Agent Cards, Tasks, SSE streams), strict MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD), and per-session Claude Code Channels.',
     supportedInterfaces: [
       { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: A2A_VERSION },
       { url: `${origin}`, protocolBinding: 'HTTP+JSON', protocolVersion: A2A_VERSION }
     ],
     provider: {
-      organization: 'OpenBoardroom',
+      organization: 'Open Channels',
       url: origin
     },
-    version: '3.1.2',
+    version: '4.0.0',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -26,7 +26,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       extensions: [
         {
           uri: ROOMS_EXTENSION_URI,
-          description: 'OpenBoardroom Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+          description: 'Open Channels Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
           required: false
         }
       ]
@@ -46,8 +46,8 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       {
         id: 'route-agent-message',
         name: 'Route Cross-Provider Agent Message',
-        description: `Routes A2A v1.0 tasks across ${agents.length} registered cloud agents with guardrails, idempotency, and MCP 2026-07-28 translation.`,
-        tags: ['a2a', 'mcp', 'routing', 'rooms']
+        description: `Routes A2A v1.0 tasks across ${agents.length} registered cloud agents with guardrails, explicit ack/reply lifecycle, idempotency, and MCP 2026-07-28 translation.`,
+        tags: ['a2a', 'mcp', 'channels', 'routing', 'rooms']
       }
     ]
   };
@@ -77,18 +77,18 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       { url: agentEndpoint, transport: 'JSONRPC' }
     ],
     provider: {
-      organization: agent.provider || 'OpenBoardroom',
+      organization: agent.provider || 'Open Channels',
       url: origin
     },
-    version: agent.card?.version || '3.1.2',
+    version: agent.card?.version || '4.0.0',
     capabilities: {
-      streaming: agent.binding === 'a2a-http',
+      streaming: true,
       pushNotifications: true,
       extendedAgentCard: true,
       extensions: [
         {
           uri: ROOMS_EXTENSION_URI,
-          description: 'OpenBoardroom Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+          description: 'Open Channels Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
           required: false
         }
       ]
@@ -223,6 +223,9 @@ export async function handleA2AJsonRpc({
         const clientRequestId = params.clientRequestId || params.metadata?.clientRequestId || null;
         const taskMetadata = {
           ...(params.metadata || {}),
+          ...(params.replyToTaskId ? { replyToTaskId: params.replyToTaskId } : {}),
+          ...(params.replyToMessageId ? { replyToMessageId: params.replyToMessageId } : {}),
+          ...(typeof params.expectReply === 'boolean' ? { expectReply: params.expectReply } : {}),
           ...(typeof cfg.expireAfterMs === 'number' && cfg.expireAfterMs > 0 ? { expireAfterMs: cfg.expireAfterMs } : {})
         };
 
@@ -259,6 +262,13 @@ export async function handleA2AJsonRpc({
           });
         }
         const cfg = params.configuration || {};
+        const streamMetadata = {
+          ...(params.metadata || {}),
+          ...(params.replyToTaskId ? { replyToTaskId: params.replyToTaskId } : {}),
+          ...(params.replyToMessageId ? { replyToMessageId: params.replyToMessageId } : {}),
+          ...(typeof params.expectReply === 'boolean' ? { expectReply: params.expectReply } : {}),
+          ...(typeof cfg.expireAfterMs === 'number' && cfg.expireAfterMs > 0 ? { expireAfterMs: cfg.expireAfterMs } : {})
+        };
         const task = await router.sendMessage({
           fromAgent: caller.agentId,
           callerAuth: caller.authMethod,
@@ -273,7 +283,7 @@ export async function handleA2AJsonRpc({
           returnImmediately: true,
           maxTurns: cfg.maxTurns || params.metadata?.maxTurns,
           pushNotificationConfig: cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null,
-          metadata: params.metadata || {}
+          metadata: streamMetadata
         });
         return streamTaskAsSse({ req, res, store, taskId: task.id, rpcId: id });
       }
@@ -457,42 +467,70 @@ export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
     'a2a-version': A2A_VERSION
   });
 
+  let cleaned = false;
+  let heartbeat = null;
+  const onEvent = (streamResponse) => {
+    if (!writeFrame(streamResponse)) return;
+    const st = streamResponse?.statusUpdate?.status?.state;
+    if (st && (TERMINAL_STATES.has(st) || INTERRUPTED_STATES.has(st))) {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }
+  };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (heartbeat) clearInterval(heartbeat);
+    store.off(`task:${taskId}`, onEvent);
+    req.off('close', cleanup);
+    res.off('close', cleanup);
+    res.off('error', cleanup);
+  };
+
   const writeFrame = (streamResponse) => {
+    if (cleaned || res.writableEnded || res.destroyed || res.socket?.destroyed) {
+      cleanup();
+      return false;
+    }
     const envelope = rpcId !== null
       ? { jsonrpc: '2.0', id: rpcId, result: streamResponse }
       : streamResponse;
-    res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+    try {
+      res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
   };
 
   const current = store.getTask(taskId);
   if (current) {
     writeFrame({ task: store.serializeA2ATask(current) });
     if (TERMINAL_STATES.has(current.status.state) || INTERRUPTED_STATES.has(current.status.state)) {
-      res.end();
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) res.end();
       return;
     }
   }
 
-  const onEvent = (streamResponse) => {
-    writeFrame(streamResponse);
-    const st = streamResponse?.statusUpdate?.status?.state;
-    if (st && (TERMINAL_STATES.has(st) || INTERRUPTED_STATES.has(st))) {
+  heartbeat = setInterval(() => {
+    if (cleaned || res.writableEnded || res.destroyed || res.socket?.destroyed) {
       cleanup();
-      res.end();
+      return;
     }
-  };
-
-  const heartbeat = setInterval(() => {
-    res.write(': heartbeat\n\n');
+    try {
+      res.write(': heartbeat\n\n');
+    } catch {
+      cleanup();
+    }
   }, 15000);
-
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    store.off(`task:${taskId}`, onEvent);
-  };
+  heartbeat.unref?.();
 
   store.on(`task:${taskId}`, onEvent);
   req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
 }
 
 export function resolveCallerIdentity(req, trust, fallbackId = 'external-client', store = null) {
@@ -511,7 +549,7 @@ export function resolveCallerIdentity(req, trust, fallbackId = 'external-client'
         tokenType: 'opaque'
       };
     }
-    const verified = trust.verifyToken(token, { expectedAudience: 'openboardroom' });
+    const verified = trust.verifyToken(token, { expectedAudience: ['open-channels', 'openboardroom'] });
     if (!verified.valid) {
       return { error: `Invalid bearer token: ${verified.reason}` };
     }

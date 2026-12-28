@@ -305,7 +305,39 @@ export function createSwitchboardServer({
         return;
       }
 
-      // --- Per-Agent A2A Reverse Card & JSON-RPC Routes (/a2a/agents/:agentId) ---
+      // --- Per-Agent A2A Directory, Reverse Card & JSON-RPC Routes (/a2a/agents) ---
+      if (req.method === 'GET' && (pathname === '/a2a/agents' || pathname === '/a2a/agents/')) {
+        let authorizedOwner = null;
+        let authorizedAgentId = null;
+        if (effectiveRequireMcpAuth) {
+          const caller = resolveCallerIdentity(req, trust, null, store);
+          if (!caller.error && caller.authMethod === 'verified-bearer') {
+            authorizedOwner = caller.ownerUid;
+            authorizedAgentId = caller.agentId;
+          } else if (operatorAuth.enabled) {
+            const opAuth = await operatorAuth.verifyHttpRequest(req);
+            if (!opAuth.ok) {
+              return sendA2AJson(res, 401, { error: 'Unauthorized: Bearer token or operator sign-in required for A2A agent directory.' });
+            }
+            authorizedOwner = opAuth.user.uid;
+          } else {
+            return sendA2AJson(res, 401, { error: 'Unauthorized: Bearer token required for A2A agent directory.' });
+          }
+        }
+        const visibleAgents = store.listAgents().filter((a) => {
+          if (!effectiveRequireMcpAuth && !effectiveOwnerIsolation) return true;
+          if (authorizedAgentId) {
+            return a.id === authorizedAgentId || store.canAgentAccessPeer(authorizedAgentId, a.id, { callerOwnerUid: authorizedOwner });
+          }
+          return a.simulated || !a.ownerUid || a.ownerUid === 'local-operator' || a.ownerUid === authorizedOwner;
+        });
+        const cards = visibleAgents.map((a) => {
+          const full = store.getAgent(a.id);
+          return buildPerAgentCard({ trust, baseUrl, agent: full || a });
+        });
+        return sendA2AJson(res, 200, { agents: visibleAgents, cards });
+      }
+
       const perAgentCardMatch = /^\/(?:a2a\/)?agents\/([^/]+)\/\.well-known\/agent(?:-card)?\.json$/.exec(pathname);
       if (req.method === 'GET' && perAgentCardMatch) {
         const targetId = decodeURIComponent(perAgentCardMatch[1]);
@@ -343,6 +375,44 @@ export function createSwitchboardServer({
           return sendA2AJson(res, 404, { error: 'Agent not found.' });
         }
         return sendA2AJson(res, 200, buildPerAgentCard({ trust, baseUrl, agent: targetAgent }));
+      }
+
+      const perAgentTaskActionMatch = /^\/a2a\/agents\/([^/]+)\/tasks\/([^/]+)\/(ack|reply)$/.exec(pathname);
+      if (req.method === 'POST' && perAgentTaskActionMatch) {
+        const targetAgentId = decodeURIComponent(perAgentTaskActionMatch[1]);
+        const taskId = decodeURIComponent(perAgentTaskActionMatch[2]);
+        const action = perAgentTaskActionMatch[3];
+        const caller = resolveCallerIdentity(req, trust, null, store);
+        if (caller.error || caller.authMethod === 'anonymous' || (effectiveRequireMcpAuth && caller.authMethod !== 'verified-bearer')) {
+          return sendA2AJson(res, 401, { error: caller.error || 'Unauthorized: Bearer token required for task ack/reply.' });
+        }
+        if (caller.agentId !== targetAgentId) {
+          return sendA2AJson(res, 403, { error: `Forbidden: caller '${caller.agentId}' cannot ${action} tasks for '${targetAgentId}'.` });
+        }
+        const body = await readJsonBody(req);
+        try {
+          const result = action === 'ack'
+            ? router.ackTask(taskId, {
+                callerAgentId: caller.agentId,
+                state: body.state || body.ackState || 'received',
+                note: body.note || null,
+                requestId: body.requestId || null
+              })
+            : router.replyToTask(taskId, {
+                callerAgentId: caller.agentId,
+                message: body.message ?? body.text ?? '',
+                state: body.state || TASK_STATE.COMPLETED,
+                artifact: body.artifact || null,
+                requestId: body.requestId || null,
+                messageId: body.messageId || null
+              });
+          return sendA2AJson(res, 200, result);
+        } catch (err) {
+          return sendA2AJson(res, err.httpStatus || 500, {
+            error: err.message,
+            ...(err.task ? { task: err.task } : {})
+          });
+        }
       }
 
       const perAgentRpcMatch = /^\/a2a\/agents\/([^/]+)\/?$/.exec(pathname);
@@ -1377,9 +1447,15 @@ if (isMain) {
   const enableDemo = process.env.DISABLE_DEMO_AGENTS !== '1';
   const explicitFile = process.env.STATE_FILE || null;
   const hasFirestore = Boolean(loadFirestoreConfig());
+  const defaultStateFile = (() => {
+    const nextFile = '/tmp/open-channels-state.json';
+    const legacyFile = '/tmp/openboardroom-state.json';
+    if (!fs.existsSync(nextFile) && fs.existsSync(legacyFile)) return legacyFile;
+    return nextFile;
+  })();
   const app = createSwitchboardServer({
     connectDemoAgents: enableDemo,
-    persistencePath: explicitFile || (hasFirestore ? null : '/tmp/openboardroom-state.json'),
+    persistencePath: explicitFile || (hasFirestore ? null : defaultStateFile),
     useFirestore: !explicitFile && hasFirestore
   });
 
@@ -1387,7 +1463,7 @@ if (isMain) {
   const gracefulShutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[OpenBoardroom] Received ${signal} — draining active listeners and flushing persistence...`);
+    console.log(`[Open Channels] Received ${signal} — draining active listeners and flushing persistence...`);
     try {
       await app.stop();
     } finally {
@@ -1399,7 +1475,7 @@ if (isMain) {
 
   app.start().then(({ port }) => {
     console.log(
-      `OpenBoardroom v${CURRENT_MCP_SERVER_VERSION} listening at http://localhost:${port} ` +
+      `Open Channels v${CURRENT_MCP_SERVER_VERSION} listening at http://localhost:${port} ` +
       `(uiAuth=${app.operatorAuth.enabled ? 'google-signin' : 'disabled'}, ` +
       `persistence=${app.persistence?.kind || 'memory'})`
     );

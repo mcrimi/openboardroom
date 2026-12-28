@@ -17,7 +17,7 @@ import {
   turnExtensionBlocker
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '3.1.2';
+export const CURRENT_MCP_SERVER_VERSION = '4.0.0';
 const AGENT_CONNECTED_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_SUBSCRIPTION_TTL_MS = 90_000;
 
@@ -261,6 +261,19 @@ export class SwitchboardStore extends EventEmitter {
               task.readAt = task.readAt || task.seenAt || task.updatedAt || task.createdAt || null;
               if (!task.deliveredAt) task.deliveredAt = task.readAt;
             }
+          }
+          if (task) {
+            if (!task.ackState) {
+              task.ackState = task.status?.state === TASK_STATE.COMPLETED
+                ? 'completed'
+                : task.status?.state === TASK_STATE.FAILED
+                  ? 'failed'
+                  : 'pending';
+            }
+            if (task.ackedAt === undefined) task.ackedAt = null;
+            if (task.ackedBy === undefined) task.ackedBy = null;
+            if (task.ackNote === undefined) task.ackNote = null;
+            if (typeof task.deliveryAttempts !== 'number') task.deliveryAttempts = 0;
           }
           return [id, task];
         })
@@ -1284,6 +1297,7 @@ export class SwitchboardStore extends EventEmitter {
       subscribed,
       listening,
       reachable,
+      channelConnected: Boolean(subscribed && eventModes.includes('push')),
       subscriptionScope: subInfo.scope,
       subscriptionRooms: subInfo.rooms,
       subscriptionSenders: subInfo.senders,
@@ -1528,6 +1542,39 @@ export class SwitchboardStore extends EventEmitter {
     this.persistTask(task);
     if (emit && room) {
       this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    }
+    return task;
+  }
+
+  /**
+   * Records an explicit application-level acknowledgment from the receiver agent
+   * (`received`, `working`, `input_required`, `completed`, `failed`, or `unacknowledged`).
+   */
+  recordTaskAck(taskId, { ackState = 'received', ackedBy = null, note = null, at = new Date().toISOString() } = {}) {
+    const task = this.tasks.get(taskId);
+    if (!task) return null;
+    task.ackState = ackState;
+    task.ackedAt = at;
+    if (ackedBy) task.ackedBy = ackedBy;
+    if (note !== undefined && note !== null) task.ackNote = String(note).slice(0, 400);
+    if (ackState === 'working' && task.status?.state === TASK_STATE.SUBMITTED) {
+      if (!task.workingAt) task.workingAt = at;
+      this.updateTaskStatus(taskId, TASK_STATE.WORKING);
+    } else {
+      task.updatedAt = at;
+      this.persistTask(task);
+      this.emit(`task:${taskId}`, {
+        statusUpdate: {
+          taskId,
+          contextId: task.contextId,
+          status: task.status,
+          ackState: task.ackState
+        }
+      });
+      this.emit('task:changed', task);
+      this.emitObserver('task.updated', this.serializeTaskForUi(task));
+      const room = this.contexts.get(task.contextId);
+      if (room) this.emitObserver('room.updated', serializeRoomForUi(this, room));
     }
     return task;
   }
@@ -1912,6 +1959,11 @@ export class SwitchboardStore extends EventEmitter {
       workingAt: null,
       seenAt: null,
       repliedAt: null,
+      ackState: 'pending',
+      ackedAt: null,
+      ackedBy: null,
+      ackNote: null,
+      deliveryAttempts: 0,
       createdAt: now,
       updatedAt: now,
       createdAtMs: Date.now(),
@@ -2195,7 +2247,12 @@ export class SwitchboardStore extends EventEmitter {
         ...(typeof task.readRev === 'number' ? { readRev: task.readRev } : {}),
         ...(task.workingAt ? { workingAt: task.workingAt } : {}),
         ...(task.seenAt ? { seenAt: task.seenAt } : {}),
-        ...(task.repliedAt ? { repliedAt: task.repliedAt } : {})
+        ...(task.repliedAt ? { repliedAt: task.repliedAt } : {}),
+        ackState: task.ackState || 'pending',
+        ...(task.ackedAt ? { ackedAt: task.ackedAt } : {}),
+        ...(task.ackedBy ? { ackedBy: task.ackedBy } : {}),
+        ...(task.ackNote ? { ackNote: task.ackNote } : {}),
+        deliveryAttempts: typeof task.deliveryAttempts === 'number' ? task.deliveryAttempts : 0
       }
     };
   }
@@ -2224,6 +2281,11 @@ export class SwitchboardStore extends EventEmitter {
       workingAt: task.workingAt || null,
       seenAt: task.seenAt || null,
       repliedAt: task.repliedAt || null,
+      ackState: task.ackState || 'pending',
+      ackedAt: task.ackedAt || null,
+      ackedBy: task.ackedBy || null,
+      ackNote: task.ackNote || null,
+      deliveryAttempts: typeof task.deliveryAttempts === 'number' ? task.deliveryAttempts : 0,
       remoteTaskId: task.metadata?.remoteTaskId || null,
       remoteContextId: task.metadata?.remoteContextId || null,
       remoteDialect: task.metadata?.remoteDialect || null,

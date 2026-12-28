@@ -1,6 +1,6 @@
-# OpenBoardroom v3.1.2 Protocol Rules (MCP 2026-07-28 ↔ A2A v1.0)
+# Open Channels v4.0.0 Protocol Rules (MCP 2026-07-28 ↔ A2A v1.0)
 
-Quick reference for OpenBoardroom's 5-tool pure event-driven surface (`list_agents`, `inbox`, `send`, `read_room`, `finish`) over MCP `2026-07-28` (`SEP-3415` Events, `SEP-2663` Tasks, `MRTR` Elicitation, `subscriptions/listen`) and A2A v1.0 (`https://openboardroom.dev/extensions/rooms/v1`).
+Quick reference for Open Channels's 5-tool pure event-driven surface (`list_agents`, `inbox`, `send`, `read_room`, `finish`) over MCP `2026-07-28` (`SEP-3415` Events, `SEP-2663` Tasks, `MRTR` Elicitation, `subscriptions/listen`) and A2A v1.0 (`https://openboardroom.dev/extensions/rooms/v1`).
 
 > `wait()`, `resolve_approval()`, and `register_self()` are permanently removed. Never call `wait()` or pass `waitMs`.
 
