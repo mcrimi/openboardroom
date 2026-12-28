@@ -83,6 +83,30 @@ export function normalizeBrief(input = {}, existing = null) {
   };
 }
 
+const DO_NOT_CLOSE_RE = /\b(?:do\s+not|don'?t|never|avoid)\s+(?:close|finish)\b|\b(?:keep|leave|stay|remain)\s+(?:(?:this|the|both|all|isolated|test|open)\s+){0,4}(?:rooms?|threads?|conversations?)?\s*open\b/i;
+const DO_NOT_EXTEND_RE = /\b(?:do\s+not|don'?t|never|avoid|decline)\s+(?:extend|extending|extension)\b/i;
+
+export function analyzeBriefConstraints(brief) {
+  if (!brief || typeof brief !== 'object') {
+    return { forbidsClosing: false, forbidsExtending: false };
+  }
+  const combined = [brief.goal, brief.done_when, brief.constraints, brief.known]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join('\n');
+  return {
+    forbidsClosing: DO_NOT_CLOSE_RE.test(combined),
+    forbidsExtending: DO_NOT_EXTEND_RE.test(combined)
+  };
+}
+
+export function briefForbidsClosing(brief) {
+  return analyzeBriefConstraints(brief).forbidsClosing;
+}
+
+export function briefForbidsExtending(brief) {
+  return analyzeBriefConstraints(brief).forbidsExtending;
+}
+
 export function appendRoomEvent(store, room, { type, authorId, authorRole = 'agent', basedOnRevision = null, payload = {} }) {
   ensureRoomFields(room);
   room.revision += 1;
@@ -376,7 +400,7 @@ export function getOpenBoardItems(room) {
   return [...openDecisions, ...openDisputes];
 }
 
-function turnExtensionBlocker(room) {
+export function turnExtensionBlocker(room) {
   if (room.closed) return 'Cannot extend a closed Room.';
   // Only the budget breaker in evaluateGuardrails can be lifted by an extension.
   if (room.halted && !/^Max turn budget reached \(\d+\/\d+\)$/.test(room.haltedReason)) {
@@ -822,9 +846,12 @@ function serializeRoomTasks(store, tasks, agentProgress) {
     const timestamps = [task.createdAt, task.updatedAt, task.status.timestamp, pickedUpAt, task.lastActivityAt, lastProgressAt];
     const latest = Math.max(...timestamps.map(Date.parse).filter(Number.isFinite));
     const active = state === TASK_STATE.WORKING || state === TASK_STATE.SUBMITTED;
-    const handoffPhase = active ? (lastProgressAt ? 'progress' : pickedUpAt && state === TASK_STATE.WORKING ? 'picked_up' : 'queued')
+    const handoffPhase = active
+      ? (state === TASK_STATE.SUBMITTED
+          ? (task.readAt ? 'read' : task.deliveredAt ? 'delivered' : 'queued')
+          : (lastProgressAt ? 'progress' : pickedUpAt && state === TASK_STATE.WORKING ? 'picked_up' : 'queued'))
       : state === TASK_STATE.COMPLETED ? 'replied' : state.replace(/^TASK_STATE_/, '').toLowerCase();
-    const silenceSeconds = active && handoffPhase !== 'queued' && Number.isFinite(latest)
+    const silenceSeconds = active && (handoffPhase === 'picked_up' || handoffPhase === 'progress') && Number.isFinite(latest)
       ? Math.max(0, Math.floor((Date.now() - latest) / 1000)) : null;
     const view = {
       ...store.serializeTaskForUi(task),
@@ -948,6 +975,12 @@ export function serializeRoomForUi(store, room) {
     };
   });
 
+  const turnCount = room.turnCount ?? 0;
+  const maxTurns = room.maxTurns ?? 12;
+  const turnsRemaining = Math.max(0, maxTurns - turnCount);
+  const effectiveHalted = Boolean(room.halted || (!room.closed && turnsRemaining === 0));
+  const effectiveHaltedReason = room.haltedReason || (effectiveHalted && turnsRemaining === 0 ? `Max turn budget reached (${turnCount}/${maxTurns})` : null);
+
   // Honest liveness line (server-observed only!)
   let liveness = null;
   if (room.closed) {
@@ -961,19 +994,21 @@ export function serializeRoomForUi(store, room) {
   } else if (interruption) {
     const need = interruption.state === TASK_STATE.AUTH_REQUIRED ? 'authorization' : 'input';
     liveness = { kind: interruption.handoffPhase, agentId: interruption.toAgent, text: `${interruption.toAgent} needs ${need}` };
+  } else if (effectiveHalted) {
+    liveness = { kind: 'halted', text: effectiveHaltedReason || `Turn budget reached (${turnCount}/${maxTurns})` };
   } else if (activeTask) {
     const elapsedSec = Math.max(0, Math.floor((Date.now() - Date.parse(activeTask.createdAt)) / 1000));
     const targetP = store.getAgentPresence(activeTask.toAgent);
-    if (activeTask.handoffPhase !== 'queued') {
+    if (activeTask.handoffPhase === 'picked_up' || activeTask.handoffPhase === 'progress') {
       const label = activeTask.staleWorking
         ? '· may be stalled'
         : activeTask.gentleNudge
           ? '· no progress'
           : (activeTask.lastProgressAt ? 'reported progress' : 'working');
       liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} ${label}` };
-    } else if (activeTask.deliveryState === 'read') {
+    } else if (activeTask.handoffPhase === 'read' || activeTask.deliveryState === 'read') {
       liveness = { kind: 'read', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} read the room` };
-    } else if (activeTask.deliveryState === 'delivered') {
+    } else if (activeTask.handoffPhase === 'delivered' || activeTask.deliveryState === 'delivered') {
       liveness = { kind: 'delivered', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
     } else if (!activeTask.push && targetP === 'listening') {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Listening (${activeTask.toAgent})` };
@@ -984,16 +1019,16 @@ export function serializeRoomForUi(store, room) {
     const last = uiTasks.at(-1);
     liveness = { kind: last.handoffPhase, agentId: last.toAgent, text: `${last.toAgent} · ${last.handoffPhase}` };
   } else {
-    const subPeer = participants.find((p) => p.subscribed || p.pushReady);
-    liveness = subPeer
-      ? { kind: 'live', agentId: subPeer.id, text: `${subPeer.id} ready (${subPeer.deliveryMode})` }
-      : { kind: 'idle', text: 'Waiting for next event or turn' };
+    liveness = { kind: 'idle', text: 'Idle (no pending turn)' };
   }
 
-  let bucket = 'working';
+  let bucket = 'idle';
   if (room.closed) bucket = 'finished';
   else if (pendingApprovalTask || room.pendingHumanQuestion || ['input_required', 'auth_required', 'failed', 'rejected'].includes(liveness.kind)) bucket = 'needs_you';
   else if (room.paused) bucket = 'paused_by_you';
+  else if (effectiveHalted) bucket = 'halted';
+  else if (activeTask && (activeTask.handoffPhase === 'picked_up' || activeTask.handoffPhase === 'progress')) bucket = 'working';
+  else if (activeTask) bucket = 'waiting';
 
   const humanApprovals = uiTasks
     .filter((t) => t.approvalReceipt)
@@ -1007,12 +1042,6 @@ export function serializeRoomForUi(store, room) {
       decidedAt: t.approvalReceipt.decidedAt,
       steeringNote: t.approvalReceipt.steeringNote || null
     }));
-
-  const turnCount = room.turnCount ?? 0;
-  const maxTurns = room.maxTurns ?? 12;
-  const turnsRemaining = Math.max(0, maxTurns - turnCount);
-  const effectiveHalted = Boolean(room.halted || (!room.closed && turnsRemaining === 0));
-  const effectiveHaltedReason = room.haltedReason || (effectiveHalted && turnsRemaining === 0 ? `Max turn budget reached (${turnCount}/${maxTurns})` : null);
 
   return {
     id: room.id,
@@ -1068,8 +1097,10 @@ export function buildHomeSummary(store, { ownerUid = null } = {}) {
     .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
 
   const needsYou = allRooms.filter((r) => r.bucket === 'needs_you');
+  const halted = allRooms.filter((r) => r.bucket === 'halted');
   const pausedByYou = allRooms.filter((r) => r.bucket === 'paused_by_you');
-  const working = allRooms.filter((r) => r.bucket === 'working');
+  const working = allRooms.filter((r) => r.bucket === 'working' || r.bucket === 'waiting');
+  const idle = allRooms.filter((r) => r.bucket === 'idle');
   const finished = allRooms.filter((r) => r.bucket === 'finished').slice(0, 15);
 
   let headline = 'Nothing needs you.';
@@ -1077,16 +1108,22 @@ export function buildHomeSummary(store, { ownerUid = null } = {}) {
     headline = `${needsYou.length} ${needsYou.length === 1 ? 'room needs' : 'rooms need'} you.`;
   } else if (working.length > 0) {
     headline = `Nothing needs you. ${working.length} ${working.length === 1 ? 'room' : 'rooms'} working.`;
+  } else if (halted.length > 0) {
+    headline = `Nothing needs you. ${halted.length} at turn limit.`;
   } else if (pausedByYou.length > 0) {
     headline = `Nothing needs you. ${pausedByYou.length} paused.`;
+  } else if (idle.length > 0) {
+    headline = `Nothing needs you. ${idle.length} open.`;
   }
 
   return {
     headline,
     needsYouCount: needsYou.length,
     needsYou,
+    halted,
     pausedByYou,
     working,
+    idle,
     finished
   };
 }

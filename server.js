@@ -83,7 +83,9 @@ export function createSwitchboardServer({
   a2aPollIntervalMs = undefined,
   a2aMaxPollAttempts = undefined,
   a2aPollDeadlineMs = undefined,
-  liveRelayDelayMs = undefined
+  liveRelayDelayMs = undefined,
+  eventStreamMaxMs = undefined,
+  eventRotationGraceMs = undefined
 } = {}) {
   const trust = new TrustAuthority({ signingSecret });
   const operatorAuth = new OperatorAuth({
@@ -290,7 +292,9 @@ export function createSwitchboardServer({
             trust,
             baseUrl,
             requireMcpAuth: effectiveRequireMcpAuth,
-            webhookManager
+            webhookManager,
+            eventStreamMaxMs,
+            eventRotationGraceMs
           });
         }
         res.writeHead(405, {

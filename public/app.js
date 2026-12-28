@@ -8,7 +8,7 @@ const FIREBASE_SDK_VERSION = '11.10.0';
 const state = {
   agents: [],
   rooms: [],
-  home: { headline: 'Nothing needs you.', needsYouCount: 0, needsYou: [], pausedByYou: [], working: [], finished: [] },
+  home: { headline: 'Nothing needs you.', needsYouCount: 0, needsYou: [], halted: [], pausedByYou: [], working: [], idle: [], finished: [] },
   tasks: [],
   settings: { defaultMaxTurns: 6, requireCrossProviderApproval: false, defaultInstructions: '', defaultContext: '' },
   endpoints: { mcp: '', a2a: '', a2aCard: '' },
@@ -497,16 +497,20 @@ function upsertRoom(room) {
 
 function refreshHomeAndRender() {
   const needsYou = state.rooms.filter((r) => r.bucket === 'needs_you');
+  const halted = state.rooms.filter((r) => r.bucket === 'halted');
   const pausedByYou = state.rooms.filter((r) => r.bucket === 'paused_by_you');
-  const working = state.rooms.filter((r) => r.bucket === 'working');
+  const working = state.rooms.filter((r) => r.bucket === 'working' || r.bucket === 'waiting');
+  const idle = state.rooms.filter((r) => r.bucket === 'idle');
   const finished = state.rooms.filter((r) => r.bucket === 'finished').slice(0, 15);
 
   let headline = 'Nothing needs you.';
   if (needsYou.length > 0) headline = `${needsYou.length} ${needsYou.length === 1 ? 'room needs' : 'rooms need'} you.`;
   else if (working.length > 0) headline = `Nothing needs you. ${working.length} ${working.length === 1 ? 'room' : 'rooms'} working.`;
+  else if (halted.length > 0) headline = `Nothing needs you. ${halted.length} at turn limit.`;
   else if (pausedByYou.length > 0) headline = `Nothing needs you. ${pausedByYou.length} paused.`;
+  else if (idle.length > 0) headline = `Nothing needs you. ${idle.length} open.`;
 
-  state.home = { headline, needsYouCount: needsYou.length, needsYou, pausedByYou, working, finished };
+  state.home = { headline, needsYouCount: needsYou.length, needsYou, halted, pausedByYou, working, idle, finished };
   renderNavBadges();
   renderCurrentView();
 }
@@ -642,8 +646,10 @@ function renderCurrentView() {
 function getFlatHomeRooms() {
   return [
     ...(state.home.needsYou || []),
+    ...(state.home.halted || []),
     ...(state.home.pausedByYou || []),
     ...(state.home.working || []),
+    ...(state.home.idle || []),
     ...(state.home.finished || [])
   ];
 }
@@ -653,8 +659,10 @@ function renderHome() {
   $('launchAgents').textContent = ready ? `${ready} agent${ready === 1 ? '' : 's'} ready` : 'Connect agents';
   const buckets = [
     { key: 'needsYou', title: 'Needs you', cls: 'needs', items: state.home.needsYou || [] },
+    { key: 'halted', title: 'Turn limit reached', cls: '', items: state.home.halted || [] },
     { key: 'pausedByYou', title: 'Paused by you', cls: '', items: state.home.pausedByYou || [] },
     { key: 'working', title: 'Working', cls: '', items: state.home.working || [] },
+    { key: 'idle', title: 'Open', cls: '', items: state.home.idle || [] },
     { key: 'finished', title: 'Finished', cls: '', items: state.home.finished || [] }
   ];
 

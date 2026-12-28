@@ -959,9 +959,10 @@ html, body {
       expired: 'Task expired'
     }[taskKind];
     const paused = state.paused || state.status === 'room_paused' || state.status === 'paused';
+    const turnLimitReached = !isClosed && (Boolean(state.halted) || state.status === 'halted' || state.turnsRemaining === 0);
     const budgetReached = state.status === 'wait_budget_reached';
     const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && (phase === 'replied' || deliveryState === 'replied'));
-    const active = !isClosed && !issue && !paused && !completed;
+    const active = !isClosed && !issue && !paused && !completed && !turnLimitReached;
     const working = phase === 'picked_up' || phase === 'progress' || (!phase && (deliveryState === 'working' || effectivePeerStatus === 'working'));
     const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http');
     const awaitingPeer = !pushOnly && active && !working && !budgetReached && (
@@ -990,10 +991,11 @@ html, body {
     humanBadge.hidden = !hasHumanApproval;
 
     const pillEl = getEl('room-state-pill');
-    pillEl.className = 'pill' + (issue || paused || awaitingPeer || quiet || budgetReached ? ' pill-warn' : (deliveryState === 'read' || deliveryState === 'delivered' ? ' pill-info' : (completed ? ' pill-ok' : '')));
+    pillEl.className = 'pill' + (issue || paused || turnLimitReached || awaitingPeer || quiet || budgetReached ? ' pill-warn' : (deliveryState === 'read' || phase === 'read' || deliveryState === 'delivered' || phase === 'delivered' ? ' pill-info' : (completed ? ' pill-ok' : '')));
     if (isClosed) pillEl.textContent = state.status === 'room_canceled' ? 'Room canceled' : state.status === 'room_deleted' ? 'Room deleted' : 'Room closed';
     else if (issue) pillEl.textContent = issue;
     else if (paused) pillEl.textContent = 'Paused';
+    else if (turnLimitReached) pillEl.textContent = 'Turn limit reached';
     else if (budgetReached) pillEl.textContent = 'Wait budget reached';
     else if (state.status === 'reply_sent') pillEl.textContent = 'Reply sent';
     else if (state.status === 'message_received') pillEl.textContent = 'Message received';
@@ -1004,8 +1006,8 @@ html, body {
     else if (phase === 'picked_up') pillEl.textContent = 'Picked up';
     else if (phase === 'progress') pillEl.textContent = 'Progress reported';
     else if (working) pillEl.textContent = 'Peer working';
-    else if (deliveryState === 'read') pillEl.textContent = 'Read by peer';
-    else if (deliveryState === 'delivered') pillEl.textContent = 'Delivered';
+    else if (phase === 'read' || deliveryState === 'read') pillEl.textContent = 'Read by peer';
+    else if (phase === 'delivered' || deliveryState === 'delivered') pillEl.textContent = 'Delivered';
     else if (deliveryState === 'waiting_for_human') pillEl.textContent = 'Waiting on human';
     else if (phase === 'queued' || deliveryState === 'queued' || taskKind === 'submitted' || effectivePeerStatus === 'queued') pillEl.textContent = 'Queued';
     else if (taskKind === 'working') pillEl.textContent = 'Working';
@@ -1359,7 +1361,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '3.1.1' },
+    appInfo: { name: 'openboardroom-room-card', version: '3.1.2' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

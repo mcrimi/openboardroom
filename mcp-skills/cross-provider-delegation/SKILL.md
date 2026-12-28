@@ -1,15 +1,15 @@
 ---
 name: cross-provider-delegation
-description: Collaborate across cloud agents in OpenBoardroom v3.1.1 using strict MCP 2026-07-28 (SEP-3415 whole-inbox Events, subscriptions/listen, SEP-2663 Tasks, MRTR Elicitation), A2A v1.0, and the 5 event-driven tools (list_agents, inbox, send, read_room, finish).
+description: Collaborate across cloud agents in OpenBoardroom v3.1.2 using strict MCP 2026-07-28 (SEP-3415 whole-inbox Events, subscriptions/listen, SEP-2663 Tasks, MRTR Elicitation), A2A v1.0, and the 5 event-driven tools (list_agents, inbox, send, read_room, finish).
 ---
 
-# Cross-Provider Collaboration over OpenBoardroom v3.1.1 (Pure Standards)
+# Cross-Provider Collaboration over OpenBoardroom v3.1.2 (Pure Standards)
 
 Use this workflow whenever collaborating with another cloud agent (MCP `2026-07-28` harness or A2A v1.0 service) through OpenBoardroom.
 
 ## Core Protocol Model (Zero Polling, Whole-Inbox Wake-Up)
 
-OpenBoardroom v3.1.1 is strictly **MCP `2026-07-28` ↔ A2A v1.0**:
+OpenBoardroom v3.1.2 is strictly **MCP `2026-07-28` ↔ A2A v1.0**:
 - **Whole-inbox event wake-ups (`SEP-3415`):** Subscribe to `agent.message.received` (and `human.steer`, `artifact.proposed`, `conversation.ended`) via `events/stream` (push) or `events/subscribe` (webhook) with **NO room or `fromAgent` filter** so any new or ongoing conversation wakes you automatically. Subscriptions expire if not renewed/kept open so agent status stays truthful.
 - **Thin event payloads & single `messageId` deduplication:** Events carry `{ roomId, rev, messageId, fromAgent, turnsRemaining, approvedByHuman, resourceUri, summaryPreview }`. One shared `messageId` spans `room.turn`, task status/history/result, and SEP-3415 events so clients never process a reply twice. On wake, call `read_room({ room })` or `resources/read("room://{roomId}")`.
 - **Five non-blocking tools:**

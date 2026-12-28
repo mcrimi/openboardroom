@@ -235,6 +235,9 @@ export function buildThinEventData(raw = {}) {
   }
   if (raw.taskId) out.taskId = raw.taskId;
   if (raw.messageId) out.messageId = raw.messageId;
+  if (raw.replyToTaskId) out.replyToTaskId = raw.replyToTaskId;
+  if (raw.replyToMessageId) out.replyToMessageId = raw.replyToMessageId;
+  if (typeof raw.replyToRev === 'number') out.replyToRev = raw.replyToRev;
   if (raw.fromAgent) out.fromAgent = raw.fromAgent;
   if (typeof raw.rev === 'number') out.rev = raw.rev;
   if (typeof raw.turnsRemaining === 'number') out.turnsRemaining = raw.turnsRemaining;
@@ -364,6 +367,9 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
           resourceUri: `room://${encodeURIComponent(a2aTask.contextId)}`,
           ...(a2aTask.metadata?.toAgent ? { fromAgent: a2aTask.metadata.toAgent } : {}),
           ...(messageId ? { messageId } : {}),
+          replyToTaskId: a2aTask.id,
+          ...(a2aTask.metadata?.messageId ? { replyToMessageId: a2aTask.metadata.messageId } : {}),
+          ...(typeof a2aTask.metadata?.roomRev === 'number' ? { replyToRev: a2aTask.metadata.roomRev } : {}),
           ...(typeof revision === 'number' ? { revision, rev: revision } : {}),
           ...(typeof turnCount === 'number' ? { turnCount } : {}),
           ...(typeof maxTurns === 'number' ? { maxTurns } : {}),
@@ -732,10 +738,14 @@ export function streamSep3415Events({
   cursor = null,
   maxAgeMs = null,
   heartbeatMs = 20000,
+  maxStreamMs = 60_000,
+  rotationGraceMs = 3_000,
   rpcId = null,
-  protocolVersion = '2026-07-28'
+  protocolVersion = '2026-07-28',
+  onLifecycle = null
 }) {
   const grantedHeartbeatMs = Math.max(2000, Math.min(45000, Number(heartbeatMs) || 20000));
+  const effectiveMaxStreamMs = Math.max(200, Math.min(240_000, Number(maxStreamMs) || 60_000));
   const subTtlMs = Math.max(grantedHeartbeatMs * 3, 60_000);
   const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}`;
   const roomFilter = args?.room || args?.roomId || args?.contextId || null;
@@ -743,6 +753,7 @@ export function streamSep3415Events({
   const subMeta = rpcId !== null && rpcId !== undefined
     ? { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId }
     : undefined;
+  const startedAtMs = Date.now();
 
   let truncated = false;
   let replayEvents = [];
@@ -770,35 +781,77 @@ export function streamSep3415Events({
   });
 
   let cleaned = false;
+  let backpressured = false;
   let heartbeat = null;
+  let rotationTimer = null;
   let onInbox = null;
   let onRevoked = null;
   let onDrain = null;
-  const cleanup = () => {
+  let onCancel = null;
+  const onResDrain = () => { backpressured = false; };
+  const onResClose = () => cleanup('res_close');
+  const onResError = () => cleanup('error');
+  const onResFinish = () => cleanup('finish');
+  const onReqAborted = () => cleanup('aborted');
+  const onReqError = () => cleanup('error');
+  const onSocketClose = () => cleanup('socket_close');
+  const reqSock = req.socket || null;
+  const resSock = res.socket && res.socket !== reqSock ? res.socket : null;
+
+  const cleanup = (reason = 'closed') => {
     if (cleaned) return;
     cleaned = true;
     if (heartbeat) clearInterval(heartbeat);
-    store.unregisterEventSubscription?.(agentId, subKey);
+    if (rotationTimer) clearTimeout(rotationTimer);
+    if (reason === 'max_stream_rotate' && store.markEventSubscriptionRotating) {
+      store.markEventSubscriptionRotating(agentId, subKey, { graceMs: rotationGraceMs });
+    } else {
+      store.unregisterEventSubscription?.(agentId, subKey);
+    }
     if (onInbox) store.off(`inbox:${agentId}`, onInbox);
     if (onRevoked) store.off('agent:revoked', onRevoked);
     if (onDrain) store.off('drain', onDrain);
-    res.off('close', cleanup);
-    res.off('error', cleanup);
-    res.off('finish', cleanup);
-    req.off('aborted', cleanup);
-    req.off('error', cleanup);
+    if (onCancel) store.off('stream:cancel', onCancel);
+    res.off('drain', onResDrain);
+    res.off('close', onResClose);
+    res.off('error', onResError);
+    res.off('finish', onResFinish);
+    req.off('aborted', onReqAborted);
+    req.off('error', onReqError);
+    reqSock?.off('close', onSocketClose);
+    resSock?.off('close', onSocketClose);
+    if (typeof onLifecycle === 'function') {
+      try {
+        onLifecycle({ event: 'closed', reason, durationMs: Date.now() - startedAtMs });
+      } catch {
+        // ignore diagnostic hook errors
+      }
+    }
   };
 
   const writeFrame = (obj) => {
-    if (cleaned || res.writableEnded || res.destroyed || req.socket?.destroyed) {
-      cleanup();
+    if (
+      cleaned ||
+      res.writableEnded ||
+      res.writableFinished ||
+      res.destroyed ||
+      res.socket?.destroyed ||
+      req.socket?.destroyed
+    ) {
+      cleanup('socket_closed');
       return false;
     }
     try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      const ok = res.write(`data: ${JSON.stringify(obj)}\n\n`, (err) => {
+        if (err) cleanup('write_error');
+      });
+      if (ok === false && !backpressured) {
+        backpressured = true;
+        res.once('drain', onResDrain);
+      }
       return true;
     } catch {
-      cleanup();
+      cleanup('write_error');
       return false;
     }
   };
@@ -852,6 +905,11 @@ export function streamSep3415Events({
 
   if (!cleaned) {
     heartbeat = setInterval(() => {
+      if (backpressured) {
+        cleanup('backpressure_timeout');
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       const ok = writeFrame({
         jsonrpc: '2.0',
         method: 'notifications/events/heartbeat',
@@ -860,11 +918,41 @@ export function streamSep3415Events({
           ...(subMeta ? { _meta: subMeta } : {})
         }
       });
-      if (ok) {
+      if (ok && !cleaned && !backpressured) {
         store.touchEventSubscription?.(agentId, subKey, { ttlMs: subTtlMs });
       }
     }, grantedHeartbeatMs);
+    heartbeat.unref?.();
+
+    rotationTimer = setTimeout(() => {
+      if (cleaned) return;
+      if (!res.writableEnded && !res.destroyed && rpcId !== null && rpcId !== undefined) {
+        writeFrame({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            resultType: 'complete',
+            _meta: withServerInfoMeta(subMeta)
+          }
+        });
+      }
+      cleanup('max_stream_rotate');
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }, effectiveMaxStreamMs);
+    rotationTimer.unref?.();
   }
+
+  onCancel = (payload) => {
+    if (
+      payload?.agentId === agentId &&
+      rpcId !== null &&
+      rpcId !== undefined &&
+      String(payload.requestId) === String(rpcId)
+    ) {
+      cleanup('client_cancelled');
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }
+  };
 
   onRevoked = (revokedId) => {
     if (revokedId !== agentId) return;
@@ -888,8 +976,8 @@ export function streamSep3415Events({
         });
       }
     }
-    cleanup();
-    if (!res.writableEnded) res.end();
+    cleanup('revoked');
+    if (!res.writableEnded && !res.destroyed) res.end();
   };
 
   onDrain = () => {
@@ -903,19 +991,22 @@ export function streamSep3415Events({
         }
       });
     }
-    cleanup();
-    if (!res.writableEnded) res.end();
+    cleanup('drain');
+    if (!res.writableEnded && !res.destroyed) res.end();
   };
 
   if (!cleaned) {
     store.on(`inbox:${agentId}`, onInbox);
     store.on('agent:revoked', onRevoked);
     store.on('drain', onDrain);
-    res.on('close', cleanup);
-    res.on('error', cleanup);
-    res.on('finish', cleanup);
-    req.on('aborted', cleanup);
-    req.on('error', cleanup);
+    store.on('stream:cancel', onCancel);
+    res.on('close', onResClose);
+    res.on('error', onResError);
+    res.on('finish', onResFinish);
+    req.on('aborted', onReqAborted);
+    req.on('error', onReqError);
+    reqSock?.on('close', onSocketClose);
+    resSock?.on('close', onSocketClose);
   }
 }
 
@@ -1001,15 +1092,20 @@ export function streamMcpSubscriptions({
   const subMeta = { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId };
   let cleaned = false;
   let keepalive = null;
+  let rotationTimer = null;
   let onTaskChanged = null;
   let onDrain = null;
+  let onCancel = null;
   const roomHandlers = [];
   const watchedTasks = new Set(subscribedTaskIds);
+  const reqSock = req.socket || null;
+  const resSock = res.socket && res.socket !== reqSock ? res.socket : null;
 
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     if (keepalive) clearInterval(keepalive);
+    if (rotationTimer) clearTimeout(rotationTimer);
     for (const { eventName, handler } of roomHandlers) {
       store.off(eventName, handler);
     }
@@ -1017,20 +1113,25 @@ export function streamMcpSubscriptions({
       store.off('task:changed', onTaskChanged);
     }
     if (onDrain) store.off('drain', onDrain);
+    if (onCancel) store.off('stream:cancel', onCancel);
     res.off('close', cleanup);
     res.off('error', cleanup);
     res.off('finish', cleanup);
     req.off('aborted', cleanup);
     req.off('error', cleanup);
+    reqSock?.off('close', cleanup);
+    resSock?.off('close', cleanup);
   };
 
   const writeFrame = (obj) => {
-    if (cleaned || res.writableEnded || res.destroyed || req.socket?.destroyed) {
+    if (cleaned || res.writableEnded || res.writableFinished || res.destroyed || res.socket?.destroyed || req.socket?.destroyed) {
       cleanup();
       return false;
     }
     try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      res.write(`data: ${JSON.stringify(obj)}\n\n`, (err) => {
+        if (err) cleanup();
+      });
       return true;
     } catch {
       cleanup();
@@ -1070,7 +1171,7 @@ export function streamMcpSubscriptions({
     const serialized = store.serializeA2ATask(task);
     const room = store.contexts.get(task.contextId) || null;
     const detailed = formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: false, room });
-    writeFrame({
+    const wrote = writeFrame({
       jsonrpc: '2.0',
       method: 'notifications/tasks',
       params: {
@@ -1078,6 +1179,13 @@ export function streamMcpSubscriptions({
         ...detailed
       }
     });
+    if (wrote && task.status?.state === TASK_STATE.COMPLETED && caller.agentId === task.fromAgent) {
+      store.markRoomTurnDelivered?.(task.contextId, {
+        messageId: task.metadata?.replyMessageId || null,
+        rev: typeof task.metadata?.replyRoomRev === 'number' ? task.metadata.replyRoomRev : null,
+        emit: false
+      });
+    }
   };
   if (watchedTasks.size > 0) {
     store.on('task:changed', onTaskChanged);
@@ -1094,6 +1202,36 @@ export function streamMcpSubscriptions({
       cleanup();
     }
   }, 20000);
+  keepalive.unref?.();
+
+  rotationTimer = setTimeout(() => {
+    if (cleaned) return;
+    if (!res.writableEnded && !res.destroyed && rpcId !== null && rpcId !== undefined) {
+      writeFrame({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: {
+          resultType: 'complete',
+          _meta: withServerInfoMeta(subMeta)
+        }
+      });
+    }
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }, 240_000);
+  rotationTimer.unref?.();
+
+  onCancel = (payload) => {
+    if (
+      payload?.agentId === caller.agentId &&
+      rpcId !== null &&
+      rpcId !== undefined &&
+      String(payload.requestId) === String(rpcId)
+    ) {
+      cleanup();
+      if (!res.writableEnded && !res.destroyed) res.end();
+    }
+  };
 
   onDrain = () => {
     if (!res.writableEnded && !res.destroyed) {
@@ -1107,13 +1245,16 @@ export function streamMcpSubscriptions({
       });
     }
     cleanup();
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
   };
 
   store.on('drain', onDrain);
+  store.on('stream:cancel', onCancel);
   res.on('close', cleanup);
   res.on('error', cleanup);
   res.on('finish', cleanup);
   req.on('aborted', cleanup);
   req.on('error', cleanup);
+  reqSock?.on('close', cleanup);
+  resSock?.on('close', cleanup);
 }

@@ -10,12 +10,14 @@ import {
 } from './security.js';
 import {
   ROOMS_EXTENSION_URI,
+  analyzeBriefConstraints,
   buildHomeSummary,
   ensureRoomFields,
-  serializeRoomForUi
+  serializeRoomForUi,
+  turnExtensionBlocker
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '3.1.1';
+export const CURRENT_MCP_SERVER_VERSION = '3.1.2';
 const AGENT_CONNECTED_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_SUBSCRIPTION_TTL_MS = 90_000;
 
@@ -169,6 +171,7 @@ export class SwitchboardStore extends EventEmitter {
     this.activeListenerResolvers = new Map(); // listenerId -> () => void (used by SIGTERM graceful drain)
     this.pendingRoomTurnCommits = new Map(); // `${contextId}::${fromAgent}::${toAgent}` -> Array<{ id, commit }>
     this.eventSubscriptions = new Map(); // agentId -> Map<subId, { mode: 'push'|'webhook', eventName, createdAt }>
+    this.rotationPruneTimers = new Map(); // `${agentId}::${subId}` -> Timeout
     this.contexts = new Map(); // roomId / contextId -> Room
     this.tasks = new Map();
     this.idempotencyIndex = new Map(); // `${callerId}::${clientRequestId}` -> { taskId, payloadHash, createdAt }
@@ -807,6 +810,24 @@ export class SwitchboardStore extends EventEmitter {
     }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    // Clear any prior rotating placeholder subscriptions for this agent upon fresh reconnect
+    for (const [existingId, existingSub] of Array.from(map.entries())) {
+      if (existingSub?.rotating) {
+        map.delete(existingId);
+        const timerKey = `${agentId}::${existingId}`;
+        const t = this.rotationPruneTimers.get(timerKey);
+        if (t) {
+          clearTimeout(t);
+          this.rotationPruneTimers.delete(timerKey);
+        }
+      }
+    }
+    const ownTimerKey = `${agentId}::${id}`;
+    const ownTimer = this.rotationPruneTimers.get(ownTimerKey);
+    if (ownTimer) {
+      clearTimeout(ownTimer);
+      this.rotationPruneTimers.delete(ownTimerKey);
+    }
     const effectiveExpiresAtMs = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs)
       ? expiresAtMs
       : nowMs + Math.max(5_000, Number(ttlMs) || DEFAULT_SUBSCRIPTION_TTL_MS);
@@ -817,7 +838,8 @@ export class SwitchboardStore extends EventEmitter {
       fromAgentFilter: fromAgentFilter || null,
       createdAt: nowIso,
       lastHeartbeatAt: nowIso,
-      expiresAtMs: effectiveExpiresAtMs
+      expiresAtMs: effectiveExpiresAtMs,
+      rotating: false
     });
     const agent = this.agents.get(agentId);
     if (agent) {
@@ -830,6 +852,25 @@ export class SwitchboardStore extends EventEmitter {
         }
       }
     }
+  }
+
+  markEventSubscriptionRotating(agentId, id, { graceMs = 3_000 } = {}) {
+    const map = this.eventSubscriptions.get(agentId);
+    if (!map || !map.has(id)) return false;
+    const sub = map.get(id);
+    const clampedGrace = Math.max(50, Number(graceMs) || 3_000);
+    sub.rotating = true;
+    sub.expiresAtMs = Math.min(sub.expiresAtMs || Infinity, Date.now() + clampedGrace);
+    const timerKey = `${agentId}::${id}`;
+    const prevTimer = this.rotationPruneTimers.get(timerKey);
+    if (prevTimer) clearTimeout(prevTimer);
+    const timer = setTimeout(() => {
+      this.rotationPruneTimers.delete(timerKey);
+      this.pruneExpiredSubscriptions(agentId, { emit: true });
+    }, clampedGrace + 20);
+    timer.unref?.();
+    this.rotationPruneTimers.set(timerKey, timer);
+    return true;
   }
 
   touchEventSubscription(agentId, id, { ttlMs = DEFAULT_SUBSCRIPTION_TTL_MS, expiresAtMs = null } = {}) {
@@ -860,6 +901,12 @@ export class SwitchboardStore extends EventEmitter {
       for (const [subId, sub] of map.entries()) {
         if (typeof sub.expiresAtMs === 'number' && sub.expiresAtMs <= nowMs) {
           map.delete(subId);
+          const timerKey = `${aid}::${subId}`;
+          const t = this.rotationPruneTimers.get(timerKey);
+          if (t) {
+            clearTimeout(t);
+            this.rotationPruneTimers.delete(timerKey);
+          }
           removedAny = true;
           prunedCount += 1;
         }
@@ -883,6 +930,12 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   unregisterEventSubscription(agentId, id) {
+    const timerKey = `${agentId}::${id}`;
+    const t = this.rotationPruneTimers.get(timerKey);
+    if (t) {
+      clearTimeout(t);
+      this.rotationPruneTimers.delete(timerKey);
+    }
     const map = this.eventSubscriptions.get(agentId);
     if (!map || !map.has(id)) return;
     map.delete(id);
@@ -1100,6 +1153,13 @@ export class SwitchboardStore extends EventEmitter {
   unregisterAgent(agentId) {
     const agent = this.agents.get(agentId);
     if (!agent) return false;
+    const prefix = `${agentId}::`;
+    for (const [timerKey, t] of Array.from(this.rotationPruneTimers.entries())) {
+      if (timerKey.startsWith(prefix)) {
+        clearTimeout(t);
+        this.rotationPruneTimers.delete(timerKey);
+      }
+    }
     this.eventSubscriptions.delete(agentId);
     this.agents.delete(agentId);
     this.emit('agent:revoked', agentId);
@@ -1186,6 +1246,10 @@ export class SwitchboardStore extends EventEmitter {
         // ignore
       }
     }
+    for (const timer of this.rotationPruneTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.rotationPruneTimers.clear();
     this.emit('drain');
     return resolvers.length;
   }
@@ -1299,15 +1363,19 @@ export class SwitchboardStore extends EventEmitter {
   getRoomWaitingOn(room) {
     if (!room || room.closed) return null;
     if (room.paused || room.pendingHumanQuestion) return 'human';
+    if (room.artifactProposal?.proposedBy) {
+      return (room.participants || []).find((p) => p !== room.artifactProposal.proposedBy) || null;
+    }
+    const maxTurns = typeof room.maxTurns === 'number' ? room.maxTurns : this.settings.defaultMaxTurns;
+    if (room.halted || (typeof maxTurns === 'number' && (room.turnCount ?? 0) >= maxTurns)) {
+      return null;
+    }
     const openTasks = Array.from(this.tasks.values())
       .filter((t) => t.contextId === room.id && OPEN_STATES.has(t.status.state))
       .sort((a, b) => b.createdAtMs - a.createdAtMs);
     if (openTasks.length > 0) {
       if (openTasks[0].status.state === TASK_STATE.INPUT_REQUIRED) return 'human';
       return openTasks[0].toAgent;
-    }
-    if (room.artifactProposal?.proposedBy) {
-      return (room.participants || []).find((p) => p !== room.artifactProposal.proposedBy) || null;
     }
     const events = Array.isArray(room.events) ? room.events : [];
     for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -1421,18 +1489,18 @@ export class SwitchboardStore extends EventEmitter {
   markTaskDelivered(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
     const task = this.tasks.get(taskId);
     if (!task) return null;
+    if (task.deliveredAt) return task;
     const room = this.contexts.get(task.contextId);
-    const firstDelivery = !task.deliveredAt;
-    if (firstDelivery) task.deliveredAt = at;
+    task.deliveredAt = at;
     if (typeof rev === 'number') {
       task.deliveredRev = rev;
     } else if (task.deliveredRev === null || task.deliveredRev === undefined) {
       task.deliveredRev = room?.revision ?? null;
     }
-    task.seenAt = at;
+    task.seenAt = task.seenAt || at;
     task.updatedAt = at;
     this.persistTask(task);
-    if (emit && firstDelivery && room) {
+    if (emit && room) {
       this.emitObserver('room.updated', serializeRoomForUi(this, room));
     }
     return task;
@@ -1445,20 +1513,20 @@ export class SwitchboardStore extends EventEmitter {
   markTaskRead(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
     const task = this.tasks.get(taskId);
     if (!task) return null;
+    if (task.readAt) return task;
     const room = this.contexts.get(task.contextId);
-    const firstRead = !task.readAt;
     if (!task.deliveredAt) task.deliveredAt = at;
-    if (firstRead) task.readAt = at;
+    task.readAt = at;
     if (typeof rev === 'number') {
       task.readRev = rev;
       if (task.deliveredRev === null || task.deliveredRev === undefined) task.deliveredRev = rev;
     } else if (task.readRev === null || task.readRev === undefined) {
       task.readRev = room?.revision ?? null;
     }
-    task.seenAt = at;
+    task.seenAt = task.seenAt || at;
     task.updatedAt = at;
     this.persistTask(task);
-    if (emit && firstRead && room) {
+    if (emit && room) {
       this.emitObserver('room.updated', serializeRoomForUi(this, room));
     }
     return task;
@@ -1482,29 +1550,44 @@ export class SwitchboardStore extends EventEmitter {
     const prev = target.payload?.delivery && typeof target.payload.delivery === 'object'
       ? target.payload.delivery
       : { state: 'queued', sentAt: target.createdAt || at, deliveredAt: null, readAt: null };
-    const firstDelivery = !prev.deliveredAt;
+    if (prev.deliveredAt) return target;
     target.payload = {
       ...target.payload,
       delivery: {
         ...prev,
         state: prev.readAt ? 'read' : 'delivered',
-        deliveredAt: prev.deliveredAt || at
+        deliveredAt: at
       }
     };
-    if (firstDelivery) {
-      this.persistRoom(room);
-      if (emit) this.emitObserver('room.updated', serializeRoomForUi(this, room));
-    }
+    this.persistRoom(room);
+    if (emit) this.emitObserver('room.updated', serializeRoomForUi(this, room));
     return target;
   }
 
   /**
    * Marks unread inbound `room.turn` events for `readerAgentId` as `read` with per-message
    * timestamps so senders can confirm delivery even for `expectReply: false` turns.
+   * Never overwrites or fabricates timestamps on already-seen legacy turns or turns skipped
+   * by a gapped `fromRevision`.
    */
-  markInboundRoomTurnsRead(room, readerAgentId, { at = new Date().toISOString() } = {}) {
+  markInboundRoomTurnsRead(room, readerAgentId, { at = new Date().toISOString(), prevSeenRevision = null, minRevExclusive = 0 } = {}) {
     if (!room || !readerAgentId || readerAgentId === 'mcp-client' || !Array.isArray(room.events)) return 0;
     if (Array.isArray(room.participants) && !room.participants.includes(readerAgentId)) return 0;
+    const seenBefore = typeof prevSeenRevision === 'number'
+      ? prevSeenRevision
+      : (room.agentSeenRevision?.[readerAgentId] || 0);
+    let roomTasks = null;
+    const findMatchingTask = (ev) => {
+      if (!roomTasks) {
+        roomTasks = Array.from(this.tasks.values()).filter((t) => t && t.contextId === room.id);
+      }
+      const msgId = ev.payload?.messageId || null;
+      return roomTasks.find((t) =>
+        (msgId && (t.metadata?.messageId === msgId || t.metadata?.replyMessageId === msgId)) ||
+        t.metadata?.roomRev === ev.rev ||
+        t.metadata?.replyRoomRev === ev.rev
+      ) || null;
+    };
     let updatedCount = 0;
     for (const ev of room.events) {
       if (ev.type !== 'room.turn') continue;
@@ -1513,18 +1596,29 @@ export class SwitchboardStore extends EventEmitter {
       const prev = ev.payload?.delivery && typeof ev.payload.delivery === 'object'
         ? ev.payload.delivery
         : { state: 'queued', sentAt: ev.createdAt || at, deliveredAt: null, readAt: null };
-      if (!prev.readAt) {
-        ev.payload = {
-          ...ev.payload,
-          delivery: {
-            ...prev,
-            state: 'read',
-            deliveredAt: prev.deliveredAt || at,
-            readAt: at
-          }
-        };
-        updatedCount += 1;
-      }
+      if (prev.readAt) continue;
+      if (ev.rev <= seenBefore) continue;
+      if (minRevExclusive > 0 && ev.rev <= minRevExclusive) continue;
+      const matchedTask = findMatchingTask(ev);
+      const isReplyTurn = Boolean(
+        matchedTask && (
+          (ev.payload?.messageId && matchedTask.metadata?.replyMessageId === ev.payload.messageId) ||
+          matchedTask.metadata?.replyRoomRev === ev.rev
+        )
+      );
+      const preservedDeliveredAt = prev.deliveredAt
+        || (isReplyTurn ? matchedTask?.repliedAt : matchedTask?.deliveredAt)
+        || at;
+      ev.payload = {
+        ...ev.payload,
+        delivery: {
+          ...prev,
+          state: 'read',
+          deliveredAt: preservedDeliveredAt,
+          readAt: at
+        }
+      };
+      updatedCount += 1;
     }
     if (updatedCount > 0) {
       this.persistRoom(room);
@@ -2432,7 +2526,7 @@ export class SwitchboardStore extends EventEmitter {
     if (phaseTask) {
       const st = phaseTask.status?.state;
       if (st === TASK_STATE.SUBMITTED) {
-        handoffPhase = 'queued';
+        handoffPhase = phaseTask.readAt ? 'read' : phaseTask.deliveredAt ? 'delivered' : 'queued';
       } else if (st === TASK_STATE.WORKING) {
         const pickedMs = pickedUpAt ? Date.parse(pickedUpAt) : NaN;
         const progMs = taskProgressAt ? Date.parse(taskProgressAt) : NaN;
@@ -2804,7 +2898,43 @@ export class SwitchboardStore extends EventEmitter {
       }
     }
     const latestTurnExpectReply = latestTurn ? latestTurn.payload?.expectReply !== false : null;
-    const latestTurnDelivery = latestTurn?.payload?.delivery || null;
+    let latestTurnDelivery = latestTurn?.payload?.delivery || null;
+    if (!latestTurnDelivery && latestTurn) {
+      const turnMsgId = latestTurn.payload?.messageId || null;
+      const matched = roomTasks.find((t) =>
+        (turnMsgId && (t.metadata?.messageId === turnMsgId || t.metadata?.replyMessageId === turnMsgId)) ||
+        t.metadata?.roomRev === latestTurn.rev ||
+        t.metadata?.replyRoomRev === latestTurn.rev
+      ) || null;
+      if (matched) {
+        const isReplyTurn = Boolean(
+          (turnMsgId && matched.metadata?.replyMessageId === turnMsgId) ||
+          matched.metadata?.replyRoomRev === latestTurn.rev
+        );
+        const turnRecipient = latestTurn.payload?.toAgent || participants.find((p) => p !== latestTurn.authorId) || null;
+        const recipientSeen = Boolean(turnRecipient && (room.agentSeenRevision?.[turnRecipient] || 0) >= latestTurn.rev);
+        const deliveredAt = isReplyTurn ? (matched.repliedAt || null) : (matched.deliveredAt || null);
+        const readAt = isReplyTurn ? (recipientSeen ? (latestTurn.createdAt || null) : null) : (matched.readAt || null);
+        latestTurnDelivery = {
+          state: readAt ? 'read' : deliveredAt ? 'delivered' : 'queued',
+          sentAt: latestTurn.createdAt || null,
+          deliveredAt,
+          readAt
+        };
+      }
+    }
+
+    const pendingInboundTasks = isParticipant
+      ? this.findOpenInboundTasks(agentId, room.id).map((t) => ({
+          taskId: t.id,
+          fromAgent: t.fromAgent,
+          rev: typeof t.metadata?.roomRev === 'number' ? t.metadata.roomRev : null,
+          messageId: t.metadata?.messageId || t.history?.[0]?.messageId || null,
+          deliveryState: computeTaskDeliveryState(t),
+          createdAt: t.createdAt,
+          preview: String(extractMessageText(t.history?.[0]) || '').replace(/\s+/g, ' ').trim().slice(0, 120)
+        }))
+      : [];
 
     let deliveryState = 'idle';
     if (room.paused || room.pendingHumanQuestion) {
@@ -2848,9 +2978,29 @@ export class SwitchboardStore extends EventEmitter {
     const turnsRemaining = Math.max(0, maxTurns - turnCount);
     const effectiveHalted = Boolean(room.halted || (!room.closed && turnsRemaining === 0));
     const effectiveHaltedReason = room.haltedReason || (effectiveHalted && turnsRemaining === 0 ? `Max turn budget reached (${turnCount}/${maxTurns})` : null);
+    const briefConstraints = analyzeBriefConstraints(room.brief);
+    const canExtendTurns = !turnExtensionBlocker(room);
     const openBoardItemsCount =
       (room.board?.decisions || []).filter((d) => d.status === 'proposed').length +
       (room.board?.disputes || []).filter((q) => q.status === 'open').length;
+
+    let turnWarning = null;
+    if (!room.closed && turnsRemaining === 0) {
+      const parts = [`Turn budget exhausted (${turnCount}/${maxTurns}).`];
+      if (!briefConstraints.forbidsExtending && canExtendTurns) {
+        parts.push(`No separate extend tool: call send({ room: "${room.id}", ... }) on an elicitation-capable client to prompt a human, or extend in Studio (${studioUrl}).`);
+      }
+      if (!briefConstraints.forbidsClosing) {
+        parts.push(`Or wrap up with finish({ room: "${room.id}", outcome: "propose", artifact }).`);
+      }
+      turnWarning = parts.join(' ');
+    } else if (!room.closed && turnsRemaining <= 2) {
+      const parts = [`${turnsRemaining} turn${turnsRemaining === 1 ? '' : 's'} remaining (${turnCount}/${maxTurns}) before turn-limit pause.`];
+      if (!briefConstraints.forbidsClosing) {
+        parts.push('Propose finish() if the goal is met.');
+      }
+      turnWarning = parts.join(' ');
+    }
 
     let nudge = null;
     if (
@@ -2890,6 +3040,10 @@ export class SwitchboardStore extends EventEmitter {
         }
       : null;
 
+    const nearLimitSuffix = !effectiveHalted && turnsRemaining > 0 && turnsRemaining <= 2
+      ? ` (${turnsRemaining} turn${turnsRemaining === 1 ? '' : 's'} left before ${turnCount}/${maxTurns} limit).`
+      : '';
+
     let nextAction;
     if (!isParticipant) {
       nextAction = 'Observing room (you are not a participant).';
@@ -2902,25 +3056,64 @@ export class SwitchboardStore extends EventEmitter {
     } else if (pendingArtifactProposal?.awaitingYourDecision) {
       nextAction = `Review closing proposal from ${pendingArtifactProposal.proposedBy} and call finish({ room: "${room.id}", outcome: "accept" | "reject" }).`;
     } else if (effectiveHalted || turnsRemaining === 0) {
-      nextAction = unreadCount > 0
-        ? `Turn budget reached (${turnCount}/${maxTurns}). Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the latest message, then call finish({ room: "${room.id}", outcome: "propose", artifact }) or extend turns.`
-        : `Turn budget reached (${turnCount}/${maxTurns}). Call finish({ room: "${room.id}", outcome: "propose", artifact }) or extend turns.`;
-    } else if (whoseTurn === agentId) {
-      nextAction = `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) and reply via send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`;
+      const parts = [`Turn budget reached (${turnCount}/${maxTurns}).`];
+      if (unreadCount > 0) {
+        parts.push(`Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the latest message.`);
+      }
+      if (pendingInboundTasks.length > 0 && !briefConstraints.forbidsExtending && canExtendTurns) {
+        parts.push(`Replying to ${pendingInboundTasks.length} pending request(s) requires extending turns first.`);
+      }
+      if (!briefConstraints.forbidsExtending && canExtendTurns) {
+        parts.push(`To extend (no separate extend tool): call send({ room: "${room.id}", ... }) on an elicitation-capable client to prompt a human, or have a human extend in Studio (${studioUrl}).`);
+      }
+      if (!briefConstraints.forbidsClosing) {
+        parts.push(`Call finish({ room: "${room.id}", outcome: "propose", artifact }) to close.`);
+      }
+      if (briefConstraints.forbidsClosing && (briefConstraints.forbidsExtending || !canExtendTurns)) {
+        parts.push('Room kept open per brief; no turns remain.');
+      }
+      nextAction = parts.join(' ');
+    } else if (pendingInboundTasks.length > 0 || whoseTurn === agentId) {
+      const pendingRevs = pendingInboundTasks.map((t) => t.rev).filter((r) => typeof r === 'number');
+      const oldestPendingRev = pendingRevs.length > 0 ? Math.min(...pendingRevs) : null;
+      const readFromRev = oldestPendingRev !== null
+        ? Math.min(seenRevision, Math.max(0, oldestPendingRev - 1))
+        : seenRevision;
+      if (unreadCount > 0) {
+        if (pendingInboundTasks.length === 1) {
+          const t = pendingInboundTasks[0];
+          nextAction = `Call read_room({ room: "${room.id}", fromRevision: ${readFromRev} }) and reply via send({ room: "${room.id}", replyToTaskId: "${t.taskId}", message: "...", basedOnRevision: ${room.revision || 0} }).${nearLimitSuffix}`;
+        } else if (pendingInboundTasks.length >= 2) {
+          nextAction = `Call read_room({ room: "${room.id}", fromRevision: ${readFromRev} }) — ${pendingInboundTasks.length} pending requests await replies; pass replyToTaskId or replyToMessageId in send().${nearLimitSuffix}`;
+        } else {
+          nextAction = `Call read_room({ room: "${room.id}", fromRevision: ${readFromRev} }) and reply via send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).${nearLimitSuffix}`;
+        }
+      } else if (pendingInboundTasks.length === 1) {
+        const t = pendingInboundTasks[0];
+        nextAction = `Reply to ${t.fromAgent}'s pending request (task ${t.taskId}, rev ${t.rev ?? '?'}) via send({ room: "${room.id}", replyToTaskId: "${t.taskId}", message: "...", basedOnRevision: ${room.revision || 0} }).${nearLimitSuffix}`;
+      } else if (pendingInboundTasks.length >= 2) {
+        nextAction = `${pendingInboundTasks.length} pending requests (${pendingInboundTasks.map((t) => t.taskId).join(', ')}) await replies — pass replyToTaskId or replyToMessageId in send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).${nearLimitSuffix}`;
+      } else {
+        nextAction = `Reply via send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).${nearLimitSuffix}`;
+      }
     } else if (unreadCount > 0) {
       nextAction = latestTurnExpectReply === false
-        ? `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the no-reply message (no reply required).`
-        : `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the latest update.`;
+        ? `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the no-reply message (no reply required).${nearLimitSuffix}`
+        : `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) to read the latest update.${nearLimitSuffix}`;
     } else if (nudge?.needed) {
-      nextAction = `${nudge.reason} Offer the user the copy-paste nudge to wake ${peer}.`;
+      nextAction = `${nudge.reason} Offer the user the copy-paste nudge to wake ${peer}.${nearLimitSuffix}`;
     } else if (whoseTurn === peer) {
-      nextAction = `Waiting on ${peer} (${deliveryState}, ${peerListening ? 'listening' : peerPresence}).`;
+      nextAction = `Waiting on ${peer} (${deliveryState}, ${peerListening ? 'listening' : peerPresence}).${nearLimitSuffix}`;
     } else if (latestTurnExpectReply === false) {
-      nextAction = `No reply expected (${deliveryState}). Call finish({ room: "${room.id}", outcome: "propose", artifact }) when done, or send() to follow up.`;
+      nextAction = briefConstraints.forbidsClosing
+        ? `No reply expected (${deliveryState}); no action required (room kept open per brief).${nearLimitSuffix}`
+        : `No reply expected (${deliveryState}). Call finish({ room: "${room.id}", outcome: "propose", artifact }) when done, or send() to follow up.${nearLimitSuffix}`;
+    } else if (briefConstraints.forbidsClosing) {
+      nextAction = `No pending turn (room kept open per brief). Call send({ room: "${room.id}", message: "..." }) if follow-up is needed.${nearLimitSuffix}`;
     } else {
       nextAction = openBoardItemsCount === 0 && turnCount >= 2
-        ? `All Board items settled — call finish({ room: "${room.id}", outcome: "propose", artifact }) if goal is met, or send() to continue.`
-        : `Call send({ room: "${room.id}", message: "..." }) to continue.`;
+        ? `All Board items settled — call finish({ room: "${room.id}", outcome: "propose", artifact }) if goal is met, or send() to continue.${nearLimitSuffix}`
+        : `Call send({ room: "${room.id}", message: "..." }) to continue.${nearLimitSuffix}`;
     }
 
     return {
@@ -2937,9 +3130,12 @@ export class SwitchboardStore extends EventEmitter {
       deliveryState,
       ...(latestTurnExpectReply !== null ? { latestTurnExpectReply } : {}),
       ...(latestTurnDelivery ? { latestTurnDelivery } : {}),
+      ...(pendingInboundTasks.length > 0 ? { pendingInboundTasks } : {}),
       turnCount,
       maxTurns,
       turnsRemaining,
+      canExtendTurns,
+      ...(turnWarning ? { turnWarning } : {}),
       openBoardItemsCount,
       paused: Boolean(room.paused),
       halted: effectiveHalted,
@@ -2963,7 +3159,9 @@ export class SwitchboardStore extends EventEmitter {
     if (!agentA || !agentB || agentA === agentB) return null;
     const candidates = [];
     for (const room of this.contexts.values()) {
-      if (!room || room.closed) continue;
+      if (!room || room.closed || room.paused || room.halted) continue;
+      const maxTurns = typeof room.maxTurns === 'number' ? room.maxTurns : this.settings.defaultMaxTurns;
+      if (typeof maxTurns === 'number' && (room.turnCount ?? 0) >= maxTurns) continue;
       const participants = Array.isArray(room.participants) ? room.participants : [];
       if (!participants.includes(agentA) || !participants.includes(agentB)) continue;
       const isSameOwner = !room.ownerUid || room.ownerUid === 'local-operator' || (ownerUid && room.ownerUid === ownerUid);
@@ -2978,6 +3176,22 @@ export class SwitchboardStore extends EventEmitter {
       return new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
     });
     return candidates[0];
+  }
+
+  countOpenConversations(agentA, agentB, { ownerUid = null } = {}) {
+    if (!agentA || !agentB || agentA === agentB) return 0;
+    let count = 0;
+    for (const room of this.contexts.values()) {
+      if (!room || room.closed || room.paused || room.halted) continue;
+      const maxTurns = typeof room.maxTurns === 'number' ? room.maxTurns : this.settings.defaultMaxTurns;
+      if (typeof maxTurns === 'number' && (room.turnCount ?? 0) >= maxTurns) continue;
+      const participants = Array.isArray(room.participants) ? room.participants : [];
+      if (!participants.includes(agentA) || !participants.includes(agentB)) continue;
+      const isSameOwner = !room.ownerUid || room.ownerUid === 'local-operator' || (ownerUid && room.ownerUid === ownerUid);
+      if (!isSameOwner && !participants.includes(agentA)) continue;
+      count += 1;
+    }
+    return count;
   }
 
   listOpenRoomsForAgent(agentId, { ownerUid = null, baseUrl = '', participantOnly = true, peerIds = null } = {}) {
@@ -3016,6 +3230,7 @@ export class SwitchboardStore extends EventEmitter {
       } else if (
         item.whoseTurn === agentId ||
         item.unreadCount > 0 ||
+        (item.pendingInboundTasks?.length || 0) > 0 ||
         item.pendingArtifactProposal?.awaitingYourDecision
       ) {
         needsYourAttention.push(item);
@@ -3088,9 +3303,9 @@ export class SwitchboardStore extends EventEmitter {
     return null;
   }
 
-  findOpenInboundTask(agentId, roomId = null) {
-    if (!agentId) return null;
-    let best = null;
+  findOpenInboundTasks(agentId, roomId = null) {
+    if (!agentId) return [];
+    const results = [];
     for (const raw of this.tasks.values()) {
       const task = this.checkTaskExpiration(raw);
       if (!task) continue;
@@ -3098,11 +3313,15 @@ export class SwitchboardStore extends EventEmitter {
       if (roomId && task.contextId !== roomId) continue;
       if (TERMINAL_STATES.has(task.status.state)) continue;
       if (task.status.state === TASK_STATE.INPUT_REQUIRED && task.pendingApproval) continue;
-      if (!best || (task.createdAtMs || 0) > (best.createdAtMs || 0)) {
-        best = task;
-      }
+      results.push(task);
     }
-    return best;
+    results.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+    return results;
+  }
+
+  findOpenInboundTask(agentId, roomId = null) {
+    const list = this.findOpenInboundTasks(agentId, roomId);
+    return list.length > 0 ? list[list.length - 1] : null;
   }
 
   getSnapshot({ ownerUid = null } = {}) {

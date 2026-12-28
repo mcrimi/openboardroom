@@ -1,6 +1,6 @@
 {
   "name": "openboardroom",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "description": "Pure-standards MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD) <-> A2A v1.0 cloud switchboard with Board-first Rooms and web-only human approvals.",
   "type": "module",
   "main": "server.js",

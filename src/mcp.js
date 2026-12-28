@@ -18,6 +18,7 @@ import {
 import { MCP_SKILLS_EXTENSION_ID, defaultSkillsRegistry } from './mcp-skills.js';
 import {
   MAX_CONTEXT_REQUESTS_PER_ROOM,
+  analyzeBriefConstraints,
   appendRoomEvent,
   applyBoardOps,
   ensureRoomFields,
@@ -27,7 +28,8 @@ import {
   normalizeBrief,
   normalizeStructuredArtifact,
   recordAgentSeenRevision,
-  serializeRoomForUi
+  serializeRoomForUi,
+  turnExtensionBlocker
 } from './rooms.js';
 import {
   formatSecretBlockMessage,
@@ -98,13 +100,13 @@ export const MCP_TOOLS = [
   {
     name: 'send',
     title: 'Send Message / Room Turn',
-    description: 'Message a peer colleague or reply in a Room. When `room` and `brief.goal` are omitted (and `newRoom` is not true), automatically continues the most recently updated open Room containing both you and `to` (preferring 2-participant direct conversations over multi-party rooms), or opens a new Room if none exists. Pass `room` to reply in a specific thread, `brief: { goal, done_when }` or `newRoom: true` to open a fresh scoped Room, or `replyToTaskId` to complete a specific inbound task (omitting `room` will NOT auto-complete an unanswered inbound task). Non-blocking and event-driven: notifies the peer via SEP-3415 Events, room://{roomId} updates, or A2A v1.0 SendMessage (returning a SEP-2663 Task handle when io.modelcontextprotocol/tasks is declared, and pausing via MRTR elicitation when a turn budget is reached). Supports `kind: "progress"` (explicit working signal), strictly atomic `boardOps` (any invalid op rejects the send cleanly with zero mutation), `attachments`, `basedOnRevision` CAS (holds on human intervention, warns on missed peer turns), `supersedesDraftId`, and `requestId` idempotency.',
+    description: 'Message a peer colleague or reply in a Room. When `room` and `brief.goal` are omitted (and `newRoom` is not true), automatically continues the most recently updated open Room containing both you and `to` (preferring 2-participant direct conversations over multi-party rooms and skipping paused/halted rooms), or opens a new Room if none exists. Pass `room` to reply in a specific thread, `brief: { goal, done_when }` or `newRoom: true` to open a fresh scoped Room, or `replyToTaskId`/`replyToMessageId` to complete a specific inbound task (omitting `room` will NOT auto-complete an unanswered inbound task; invalid reply targets are rejected cleanly, and 2+ open inbound tasks require explicit disambiguation). Non-blocking and event-driven: notifies the peer via SEP-3415 Events, room://{roomId} updates, or A2A v1.0 SendMessage (returning a SEP-2663 Task handle when io.modelcontextprotocol/tasks is declared, and pausing via MRTR elicitation when a turn budget is reached). Supports `kind: "progress"` (explicit working signal), strictly atomic `boardOps` (any invalid op rejects the send cleanly with zero mutation), `attachments`, `basedOnRevision` CAS (holds on human intervention, warns on missed peer turns), `supersedesDraftId`, and `requestId` idempotency.',
     inputSchema: {
       type: 'object',
       required: ['message'],
       properties: {
         to: { type: 'string', description: 'Target agent ID from list_agents (required when `room` is omitted; optional when replying in an existing `room`).' },
-        room: { type: 'string', description: 'Existing Room / conversation ID to reply in. Omit (without `newRoom` or `brief.goal`) to auto-continue your latest open direct conversation with `to`.' },
+        room: { type: 'string', description: 'Existing Room / conversation ID to reply in. Omit (without `newRoom` or `brief.goal`) to auto-continue your latest open direct conversation with `to` (skipping paused/halted rooms).' },
         newRoom: { type: 'boolean', description: 'Set true to force opening a brand-new Room instead of continuing an existing open conversation with `to`.' },
         message: { type: 'string', description: 'Turn message text (or short working heartbeat when kind="progress").' },
         kind: {
@@ -166,7 +168,8 @@ export const MCP_TOOLS = [
         },
         basedOnRevision: { type: 'integer', minimum: 0, description: 'Room revision this turn was drafted against. Holds draft safely if the human intervened since; attaches staleRevisionWarning if a peer agent posted since.' },
         supersedesDraftId: { type: 'string', description: 'Optional held draft ID from a prior draft_held response that this revised turn supersedes.' },
-        replyToTaskId: { type: 'string', description: 'Optional specific inbound taskId to complete. Auto-detected only when `room` is explicitly provided and you have seen the inbound turn; omitted `room` will not auto-complete pending tasks.' },
+        replyToTaskId: { type: 'string', description: 'Optional specific open inbound taskId to complete. Rejected with invalid_reply_target if not found/open on this Room. Auto-detected only when `room` is explicit, exactly one inbound task is open, and you have seen it.' },
+        replyToMessageId: { type: 'string', description: 'Optional specific inbound messageId (`msg_*`) to correlate and complete its open inbound task. Rejected with invalid_reply_target if not found/open on this Room.' },
         requestId: { type: 'string', description: 'Optional caller-supplied idempotency key (applies to ALL sends including expectReply: false; reusing with different payload returns 409 Conflict).' },
         skill: { type: 'string', description: 'Optional A2A skill ID to invoke.' },
         contextRequest: {
@@ -591,7 +594,9 @@ export async function handleMcpRequest({
   trust,
   baseUrl,
   requireMcpAuth = false,
-  webhookManager = null
+  webhookManager = null,
+  eventStreamMaxMs = undefined,
+  eventRotationGraceMs = undefined
 }) {
   if (Array.isArray(body)) {
     if (body.length === 0) {
@@ -642,8 +647,15 @@ export async function handleMcpRequest({
     return sendJson(res, errOut.status, errOut.payload, errOut.headers);
   }
 
-  // JSON-RPC notifications (no id) -> 202 Accepted
+  // JSON-RPC notifications (no id) -> 202 Accepted (with immediate stream cancel eviction)
   if (body.id === undefined) {
+    if (body.method === 'notifications/cancelled' && body.params?.requestId !== undefined) {
+      const url = new URL(req.url, baseUrl);
+      const caller = resolveMcpCaller({ req, url, params: body.params || {}, store, trust, requireMcpAuth });
+      if (!caller.error && caller.agentId) {
+        store.emit('stream:cancel', { agentId: caller.agentId, requestId: body.params.requestId });
+      }
+    }
     res.writeHead(202, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
     res.end();
     return;
@@ -696,6 +708,8 @@ export async function handleMcpRequest({
         }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
       }
       logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
+      const effectiveMaxStreamMs = eventStreamMaxMs ?? (Number(process.env.OPENBOARDROOM_EVENT_STREAM_MAX_MS) || 60_000);
+      const effectiveGraceMs = eventRotationGraceMs ?? 3_000;
       return streamSep3415Events({
         req,
         res,
@@ -706,8 +720,14 @@ export async function handleMcpRequest({
         cursor: params.cursor ?? null,
         maxAgeMs: typeof params.maxAgeMs === 'number' ? params.maxAgeMs : null,
         heartbeatMs: typeof params.heartbeatMs === 'number' ? params.heartbeatMs : 20000,
+        maxStreamMs: effectiveMaxStreamMs,
+        rotationGraceMs: effectiveGraceMs,
         rpcId: body.id,
-        protocolVersion: MCP_PROTOCOL_VERSION
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        onLifecycle: ({ event, reason, durationMs }) => {
+          if (process.env.NODE_ENV === 'test') return;
+          console.info(JSON.stringify({ component: 'mcp_stream', method: 'events/stream', event, reason, durationMs }));
+        }
       });
     }
 
@@ -974,7 +994,8 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               payload: { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: you do not have access to this Room.' } }
             };
           }
-          markInboundRoomTasksRead(store, room, caller.agentId);
+          const prevSeenRevision = room.agentSeenRevision?.[caller.agentId] || 0;
+          markInboundRoomTasksRead(store, room, caller.agentId, { prevSeenRevision });
           recordAgentSeenRevision(store, room, caller.agentId, room.revision);
           const fullSnapshot = serializeRoomForUi(store, room);
           const compactTasks = (fullSnapshot.tasks || []).map((t) => ({
@@ -1248,6 +1269,13 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         ) {
           await router.refreshExternalTask(resolvedTask.id);
           resolvedTask = store.getTask(resolvedTask.id) || resolvedTask;
+        }
+        if (resolvedTask.status?.state === TASK_STATE.COMPLETED && caller.agentId === resolvedTask.fromAgent) {
+          store.markRoomTurnDelivered?.(resolvedTask.contextId, {
+            messageId: resolvedTask.metadata?.replyMessageId || null,
+            rev: typeof resolvedTask.metadata?.replyRoomRev === 'number' ? resolvedTask.metadata.replyRoomRev : null,
+            emit: false
+          });
         }
         const serialized = store.serializeA2ATask(resolvedTask);
         const room = store.contexts.get(resolvedTask.contextId) || null;
@@ -1639,7 +1667,7 @@ function checkTextSecrets(texts) {
  * the Room (via `read_room` or `resources/read`), WITHOUT prematurely marking them `working`.
  * Transitioning to `working` requires an explicit progress signal (`send({ kind: "progress" })`).
  */
-function markInboundRoomTasksRead(store, room, callerAgentId) {
+function markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision = null, minRevExclusive = 0 } = {}) {
   if (!room || !callerAgentId || callerAgentId === 'mcp-client') return;
   for (const raw of store.tasks.values()) {
     const task = store.checkTaskExpiration(raw);
@@ -1647,37 +1675,43 @@ function markInboundRoomTasksRead(store, room, callerAgentId) {
     if (task.contextId !== room.id || task.toAgent !== callerAgentId) continue;
     if (task.status.state !== TASK_STATE.SUBMITTED) continue;
     if (task.pendingApproval) continue;
+    if (minRevExclusive > 0 && typeof task.metadata?.roomRev === 'number' && task.metadata.roomRev <= minRevExclusive) continue;
     store.markTaskRead(task.id, { rev: room.revision, emit: true });
   }
-  store.markInboundRoomTurnsRead?.(room, callerAgentId);
+  store.markInboundRoomTurnsRead?.(room, callerAgentId, { prevSeenRevision, minRevExclusive });
 }
 
-const DO_NOT_CLOSE_RE = /\b(?:do\s+not|don'?t|never)\s+close\b|\b(?:keep|leave|stay)\s+(?:this\s+|the\s+)?(?:room|thread|conversation)?\s*open\b/i;
-
-function briefForbidsClosing(brief) {
-  if (!brief || typeof brief !== 'object') return false;
-  const combined = [brief.goal, brief.done_when, brief.constraints, brief.known]
-    .filter((v) => typeof v === 'string' && v.trim())
-    .join('\n');
-  return DO_NOT_CLOSE_RE.test(combined);
-}
-
-function buildTurnGuidance(room, openBoardItemsCount) {
+function buildTurnGuidance(room, openBoardItemsCount, { baseUrl = '' } = {}) {
   const turnCount = room.turnCount ?? 0;
   const maxTurns = room.maxTurns ?? 12;
   const turnsRemaining = Math.max(0, maxTurns - turnCount);
+  const { forbidsClosing, forbidsExtending } = analyzeBriefConstraints(room.brief);
+  const canExtendTurns = !turnExtensionBlocker(room);
+  const origin = String(baseUrl || '').replace(/\/$/, '');
+  const studioUrl = origin ? `${origin}/#room/${encodeURIComponent(room.id)}` : `#room/${encodeURIComponent(room.id)}`;
   let turnWarning = null;
   if (turnsRemaining === 0) {
-    turnWarning = `Turn budget exhausted (${turnCount}/${maxTurns}). Next send will pause to ask for an extension, or wrap up with finish({ room: "${room.id}", outcome: "propose", artifact }).`;
+    const parts = [`Turn budget exhausted (${turnCount}/${maxTurns}).`];
+    if (!forbidsExtending && canExtendTurns) {
+      parts.push(`No separate extend tool: next send({ room: "${room.id}", ... }) pauses to ask a human on elicitation-capable clients, or extend in Studio (${studioUrl}).`);
+    }
+    if (!forbidsClosing) {
+      parts.push(`Or wrap up with finish({ room: "${room.id}", outcome: "propose", artifact }).`);
+    }
+    turnWarning = parts.join(' ');
   } else if (turnsRemaining <= 2) {
-    turnWarning = `${turnsRemaining} turn${turnsRemaining === 1 ? '' : 's'} remaining (${turnCount}/${maxTurns}) before turn-limit pause. Propose finish() if the goal is met.`;
+    const parts = [`${turnsRemaining} turn${turnsRemaining === 1 ? '' : 's'} remaining (${turnCount}/${maxTurns}) before turn-limit pause.`];
+    if (!forbidsClosing) {
+      parts.push('Propose finish() if the goal is met.');
+    }
+    turnWarning = parts.join(' ');
   }
   const hasSettledDecisions = (room.board?.decisions || []).some(
     (d) => d.status === 'agreed' || d.status === 'you_decided'
   );
   const closeHint = !room.closed &&
     !room.artifactProposal &&
-    !briefForbidsClosing(room.brief) &&
+    !forbidsClosing &&
     openBoardItemsCount === 0 &&
     (hasSettledDecisions || turnCount >= 4)
     ? `Goal check: if "${room.brief?.done_when || 'the request'}" is satisfied, propose closing via finish({ room: "${room.id}", outcome: "propose", artifact: { answer: "...", status: "done" } }).`
@@ -1880,10 +1914,11 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       if (!joined) {
         return toolResult(`Invalid or expired Room invite code '${args.joinCode}'.`, { status: 'invalid_invite_code' }, { isError: true });
       }
-      markInboundRoomTasksRead(store, joined, callerAgentId);
+      const prevSeenRevision = joined.agentSeenRevision?.[callerAgentId] || 0;
+      markInboundRoomTasksRead(store, joined, callerAgentId, { prevSeenRevision });
       recordAgentSeenRevision(store, joined, callerAgentId, joined.revision);
       const snap = serializeRoomForUi(store, joined);
-      const guidance = buildTurnGuidance(joined, snap.openBoardItems.length);
+      const guidance = buildTurnGuidance(joined, snap.openBoardItems.length, { baseUrl });
       return toolResult(
         `Joined Room ${joined.id} (rev ${joined.revision}): ${joined.brief?.goal || ''}`,
         {
@@ -1893,6 +1928,8 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
           studioUrl: `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(joined.id)}`,
           revision: joined.revision,
           ...guidance,
+          bucket: snap.bucket,
+          liveness: snap.liveness,
           halted: snap.halted,
           haltedReason: snap.haltedReason,
           canExtendTurns: snap.canExtendTurns,
@@ -1952,12 +1989,17 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     }
 
     ensureRoomFields(room);
-    markInboundRoomTasksRead(store, room, callerAgentId);
-    recordAgentSeenRevision(store, room, callerAgentId, room.revision);
+    const fromRev = typeof args.fromRevision === 'number' ? args.fromRevision : 0;
+    const prevSeenRevision = room.agentSeenRevision?.[callerAgentId] || 0;
+    if (fromRev <= prevSeenRevision) {
+      markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision, minRevExclusive: 0 });
+      recordAgentSeenRevision(store, room, callerAgentId, room.revision);
+    } else {
+      markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision, minRevExclusive: fromRev });
+    }
     const snap = serializeRoomForUi(store, room);
     const roomSummary = store.summarizeRoomForAgent(room, callerAgentId, { baseUrl });
-    const guidance = buildTurnGuidance(room, snap.openBoardItems.length);
-    const fromRev = typeof args.fromRevision === 'number' ? args.fromRevision : 0;
+    const guidance = buildTurnGuidance(room, snap.openBoardItems.length, { baseUrl });
     const events = fromRev > 0 ? snap.events.filter((e) => e.rev > fromRev) : snap.events;
     const turns = events.filter((e) => e.type === 'room.turn');
 
@@ -1972,16 +2014,19 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     return toolResult(
       textParts.join('\n'),
       {
-        status: room.closed ? 'closed' : room.paused ? 'paused' : 'open',
+        status: room.closed ? 'closed' : room.paused ? 'paused' : snap.halted ? 'halted' : 'open',
         room: room.id,
         resourceUri: `room://${encodeURIComponent(room.id)}`,
         studioUrl: `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(room.id)}`,
         revision: room.revision,
         ...guidance,
+        bucket: snap.bucket,
+        liveness: snap.liveness,
         whoseTurn: roomSummary.whoseTurn,
         deliveryState: roomSummary.deliveryState,
         ...(roomSummary.latestTurnExpectReply !== undefined ? { latestTurnExpectReply: roomSummary.latestTurnExpectReply } : {}),
         ...(roomSummary.latestTurnDelivery ? { latestTurnDelivery: roomSummary.latestTurnDelivery } : {}),
+        ...(roomSummary.pendingInboundTasks ? { pendingInboundTasks: roomSummary.pendingInboundTasks } : {}),
         nextAction: roomSummary.nextAction,
         peerListening: roomSummary.peerListening,
         peerReachable: roomSummary.peerReachable,
@@ -2232,15 +2277,24 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       const studioUrl = existingRoom
         ? `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(existingRoom.id)}`
         : baseUrl.replace(/\/$/, '');
-      const extraHint = preflight.guardrailKind === 'max_turns' && existingRoom
-        ? ` Extend the turn budget in Studio (${studioUrl}) or conclude via finish({ room: "${existingRoom.id}", outcome: "propose", artifact }).`
-        : '';
+      let extraHint = '';
+      if (preflight.guardrailKind === 'max_turns' && existingRoom) {
+        const bc = analyzeBriefConstraints(existingRoom.brief);
+        const hintParts = [];
+        if (!bc.forbidsExtending && existingRoom.maxTurns < 50) {
+          hintParts.push(`No separate extend tool: retry send() on an elicitation-capable client to prompt a human, or extend in Studio (${studioUrl}).`);
+        }
+        if (!bc.forbidsClosing) {
+          hintParts.push(`Or conclude via finish({ room: "${existingRoom.id}", outcome: "propose", artifact }).`);
+        }
+        if (hintParts.length > 0) extraHint = ` ${hintParts.join(' ')}`;
+      }
       const errStatus = elicitationDeclined
         ? 'turn_limit_not_extended'
         : preflight.status || 'rejected';
       return toolResult(
         elicitationDeclined
-          ? `Turn limit not extended on ${existingRoom.id} (${existingRoom.turnCount}/${existingRoom.maxTurns} turns). Propose finish() to close cleanly or extend later in Studio (${studioUrl}).`
+          ? `Turn limit not extended on ${existingRoom.id} (${existingRoom.turnCount}/${existingRoom.maxTurns} turns).${analyzeBriefConstraints(existingRoom.brief).forbidsClosing ? '' : ' Propose finish() to close cleanly.'} Extend later in Studio (${studioUrl}).`
           : `${preflight.error}${extraHint}`,
         {
           status: errStatus,
@@ -2263,6 +2317,42 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         },
         { isError: true }
       );
+    }
+
+    // Pre-flight explicit reply target validation BEFORE creating a Room or mutating Board/events!
+    let preResolvedReplyTask = null;
+    if (args.replyToTaskId || args.replyToMessageId) {
+      if (!existingRoom) {
+        return toolResult(
+          'Explicit replyToTaskId/replyToMessageId requires an existing open `room` (or an active conversation containing that task).',
+          {
+            status: 'invalid_reply_target',
+            ...(args.replyToTaskId ? { replyToTaskId: args.replyToTaskId } : {}),
+            ...(args.replyToMessageId ? { replyToMessageId: args.replyToMessageId } : {})
+          },
+          { isError: true }
+        );
+      }
+      const openCandidates = store.findOpenInboundTasks(callerAgentId, existingRoom.id);
+      preResolvedReplyTask = openCandidates.find((t) => {
+        const taskMsgId = t.metadata?.messageId || t.history?.[0]?.messageId || null;
+        if (args.replyToTaskId && t.id !== args.replyToTaskId) return false;
+        if (args.replyToMessageId && taskMsgId !== args.replyToMessageId) return false;
+        return true;
+      }) || null;
+      if (!preResolvedReplyTask) {
+        return toolResult(
+          `Reply target not found or not open for '${callerAgentId}' on room '${existingRoom.id}'.`,
+          {
+            status: 'invalid_reply_target',
+            room: existingRoom.id,
+            ...(args.replyToTaskId ? { replyToTaskId: args.replyToTaskId } : {}),
+            ...(args.replyToMessageId ? { replyToMessageId: args.replyToMessageId } : {}),
+            openInboundTaskIds: openCandidates.map((t) => t.id)
+          },
+          { isError: true }
+        );
+      }
     }
 
     // Pre-flight atomic boardOps validation BEFORE creating a Room or committing room.turn!
@@ -2379,6 +2469,55 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
 
     const turnSentAt = new Date().toISOString();
 
+    // Resolve reply correlation BEFORE appending room.turn so room.turn, agent.message.received,
+    // router.sendMessage metadata, and send() response all expose matching replyTo* fields.
+    let openInbound = null;
+    let pendingInboundTask = null;
+    let pendingInboundTasks = null;
+    let ambiguousInboundTasks = false;
+    const formatPendingTask = (t) => ({
+      taskId: t.id,
+      fromAgent: t.fromAgent,
+      rev: typeof t.metadata?.roomRev === 'number' ? t.metadata.roomRev : null,
+      messageId: t.metadata?.messageId || t.history?.[0]?.messageId || null
+    });
+
+    if (preResolvedReplyTask) {
+      openInbound = preResolvedReplyTask;
+    } else if (existingRoom) {
+      const openInboundCandidates = store.findOpenInboundTasks(callerAgentId, room.id);
+      if (openInboundCandidates.length === 1) {
+        const candidate = openInboundCandidates[0];
+        const candidateRev = typeof candidate.metadata?.roomRev === 'number' ? candidate.metadata.roomRev : null;
+        const callerAckedRev = candidateRev === null ||
+          callerSeenRevBeforeSend >= candidateRev ||
+          (typeof args.basedOnRevision === 'number' && args.basedOnRevision >= candidateRev);
+        if (!continuedConversation && callerAckedRev) {
+          openInbound = candidate;
+        } else {
+          pendingInboundTask = formatPendingTask(candidate);
+          pendingInboundTasks = [pendingInboundTask];
+        }
+      } else if (openInboundCandidates.length >= 2) {
+        ambiguousInboundTasks = true;
+        pendingInboundTasks = openInboundCandidates.map(formatPendingTask);
+        pendingInboundTask = pendingInboundTasks[0];
+      }
+    }
+
+    const replyToMsgId = openInbound ? (openInbound.metadata?.messageId || openInbound.history?.[0]?.messageId || null) : null;
+    const replyToRev = openInbound && typeof openInbound.metadata?.roomRev === 'number' ? openInbound.metadata.roomRev : null;
+    const replyMeta = openInbound
+      ? {
+          replyToTaskId: openInbound.id,
+          ...(replyToMsgId ? { replyToMessageId: replyToMsgId } : {}),
+          ...(typeof replyToRev === 'number' ? { replyToRev } : {})
+        }
+      : {};
+    const otherOpenConversations = continuedConversation
+      ? Math.max(0, store.countOpenConversations(callerAgentId, targetAgentId, { ownerUid: callerOwnerUid }) - 1)
+      : 0;
+
     // Commit room.turn synchronously BEFORE waking peer (single `text` field, per-message delivery record)
     const turnEv = appendRoomEvent(store, room, {
       type: 'room.turn',
@@ -2390,6 +2529,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         toAgent: targetAgentId,
         text: args.message,
         expectReply: args.expectReply !== false,
+        ...replyMeta,
         delivery: {
           state: 'queued',
           sentAt: turnSentAt,
@@ -2413,42 +2553,6 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       store.recordContextTurn(room, preflightMessage);
     }
 
-    // Complete an open inbound task ONLY when caller explicitly replied in this Room (or passed replyToTaskId)
-    // AND has seen/acknowledged the inbound message revision. An unrelated roomless send({ to, message })
-    // must NOT silently close the peer's pending request as reply_received!
-    let openInbound = null;
-    let pendingInboundTask = null;
-    const isTerminalTaskState = (st) =>
-      st === TASK_STATE.COMPLETED || st === TASK_STATE.FAILED || st === TASK_STATE.CANCELED || st === TASK_STATE.REJECTED;
-    if (args.replyToTaskId) {
-      const explicitTask = store.getTask(args.replyToTaskId);
-      if (
-        explicitTask &&
-        explicitTask.toAgent === callerAgentId &&
-        explicitTask.contextId === room.id &&
-        !isTerminalTaskState(explicitTask.status?.state)
-      ) {
-        openInbound = explicitTask;
-      }
-    } else {
-      const candidate = store.findOpenInboundTask(callerAgentId, room.id);
-      if (candidate) {
-        const candidateRev = typeof candidate.metadata?.roomRev === 'number' ? candidate.metadata.roomRev : null;
-        const callerAckedRev = candidateRev === null ||
-          callerSeenRevBeforeSend >= candidateRev ||
-          (typeof args.basedOnRevision === 'number' && args.basedOnRevision >= candidateRev);
-        if (!continuedConversation && callerAckedRev) {
-          openInbound = candidate;
-        } else {
-          pendingInboundTask = {
-            taskId: candidate.id,
-            fromAgent: candidate.fromAgent,
-            rev: candidateRev
-          };
-        }
-      }
-    }
-
     if (openInbound) {
       router.handleAgentReply(openInbound.id, {
         state: TASK_STATE.COMPLETED,
@@ -2465,12 +2569,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
 
     // If caller explicitly said expectReply: false, honor requestId idempotency, record per-turn delivery, and stop cleanly
     if (args.expectReply === false) {
-      const guidance = buildTurnGuidance(room, openItemsAfter.length);
+      const guidance = buildTurnGuidance(room, openItemsAfter.length, { baseUrl });
       store.publishInboxEvent(targetAgentId, 'agent.message.received', {
         contextId: room.id,
         roomId: room.id,
         rev: turnEv.rev,
         messageId,
+        ...replyMeta,
         turnsRemaining: guidance.turnsRemaining,
         fromAgent: callerAgentId,
         expectReply: false,
@@ -2481,11 +2586,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         status: 'sent_final',
         room: room.id,
         continuedConversation,
+        ...(otherOpenConversations > 0 ? { otherOpenConversations } : {}),
         resourceUri: `room://${encodeURIComponent(room.id)}`,
         studioUrl: `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(room.id)}`,
         rev: turnEv.rev,
         revision: turnEv.rev,
         messageId,
+        ...replyMeta,
         ...guidance,
         halted: Boolean(room.halted),
         ...(room.haltedReason ? { haltedReason: room.haltedReason } : {}),
@@ -2497,6 +2604,8 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         targetReachable: targetSerialized.reachable,
         targetDeliveryMode: targetSerialized.deliveryMode,
         ...(pendingInboundTask ? { pendingInboundTask } : {}),
+        ...(pendingInboundTasks ? { pendingInboundTasks } : {}),
+        ...(ambiguousInboundTasks ? { ambiguousInboundTasks: true } : {}),
         ...(staleRevisionWarning ? { staleRevisionWarning, missedPeerEvents } : {}),
         ...(proposalInvalidated ? { proposalInvalidated } : {}),
         ...(extendedByElicitation > 0 ? { extendedByElicitation } : {}),
@@ -2517,8 +2626,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         `Sent final turn (rev ${turnEv.rev}, messageId ${messageId}, delivery: ${turnDelivery.state}, ${guidance.turnsRemaining}/${guidance.maxTurns} turns left) on ${room.id}${continuedConversation ? ' (continued conversation)' : ''} (expectReply: false).`
       ];
       if (staleRevisionWarning) summaryLines.push(`Warning: ${staleRevisionWarning}`);
-      if (pendingInboundTask) {
+      if (ambiguousInboundTasks) {
+        summaryLines.push(`Note: ${pendingInboundTasks.length} open inbound requests (${pendingInboundTasks.map((t) => t.taskId).join(', ')}) were NOT auto-completed because multiple requests are pending; pass replyToTaskId or replyToMessageId to correlate explicitly.`);
+      } else if (pendingInboundTask) {
         summaryLines.push(`Note: ${pendingInboundTask.fromAgent}'s open request (${pendingInboundTask.taskId}) was NOT auto-completed because this message did not explicitly reply to it.`);
+      }
+      if (otherOpenConversations > 0) {
+        summaryLines.push(`Note: ${otherOpenConversations} other open conversation(s) exist with ${targetAgentId}; pass explicit \`room\` to target one.`);
       }
       if (guidance.turnWarning) summaryLines.push(guidance.turnWarning);
       if (guidance.closeHint) summaryLines.push(guidance.closeHint);
@@ -2541,11 +2655,12 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       maxTurns: args.maxTurns,
       metadata: {
         roomRev: turnEv.rev,
-        messageId
+        messageId,
+        ...replyMeta
       }
     });
 
-    const guidance = buildTurnGuidance(room, openItemsAfter.length);
+    const guidance = buildTurnGuidance(room, openItemsAfter.length, { baseUrl });
     const awaitingApproval = dispatched.status?.state === TASK_STATE.INPUT_REQUIRED && Boolean(dispatched.metadata?.pendingApproval);
     const nudge = awaitingApproval ? null : buildPeerNudge(room, targetAgentId, targetSerialized, { fromAgent: callerAgentId, store });
     const deliveryState = dispatched.metadata?.deliveryState || computeTaskDeliveryState(store.getTask(dispatched.id));
@@ -2555,9 +2670,17 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         ? `Handoff to ${targetAgentId} on ${room.id} (rev ${turnEv.rev}, messageId ${messageId}) requires web-only human approval at ${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(room.id)}.`
         : `Turn committed on ${room.id}${continuedConversation ? ' (continued conversation)' : ''} (rev ${turnEv.rev}, messageId ${messageId}, ${guidance.turnsRemaining}/${guidance.maxTurns} turns left) and dispatched to ${targetAgentId} (${targetSerialized.deliveryMode}, ${deliveryState}, task ${dispatched.id}).`
     ];
+    if (args.expectReply !== false && room.halted) {
+      summaryLines.push(`Warning: This reply-expecting send used the final turn (${guidance.turnCount}/${guidance.maxTurns}). ${targetAgentId} cannot reply until turns are extended.`);
+    }
     if (staleRevisionWarning) summaryLines.push(`Warning: ${staleRevisionWarning}`);
-    if (pendingInboundTask) {
+    if (ambiguousInboundTasks) {
+      summaryLines.push(`Note: ${pendingInboundTasks.length} open inbound requests (${pendingInboundTasks.map((t) => t.taskId).join(', ')}) were NOT auto-completed because multiple requests are pending; pass replyToTaskId or replyToMessageId to correlate explicitly.`);
+    } else if (pendingInboundTask) {
       summaryLines.push(`Note: ${pendingInboundTask.fromAgent}'s open request (${pendingInboundTask.taskId}) was NOT auto-completed because this send omitted \`room\` or predated rev ${pendingInboundTask.rev}.`);
+    }
+    if (otherOpenConversations > 0) {
+      summaryLines.push(`Note: ${otherOpenConversations} other open conversation(s) exist with ${targetAgentId}; pass explicit \`room\` to target one.`);
     }
     if (nudge) {
       summaryLines.push(`Warning: ${nudge.reason} Paste this nudge into ${targetAgentId} if they do not reply: "${nudge.copyPastePrompt}"`);
@@ -2570,11 +2693,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       status: awaitingApproval ? 'approval_required' : 'dispatched',
       room: room.id,
       continuedConversation,
+      ...(otherOpenConversations > 0 ? { otherOpenConversations } : {}),
       resourceUri: `room://${encodeURIComponent(room.id)}`,
       studioUrl: `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(room.id)}`,
       rev: turnEv.rev,
       revision: turnEv.rev,
       messageId,
+      ...replyMeta,
       ...guidance,
       halted: Boolean(room.halted),
       ...(room.haltedReason ? { haltedReason: room.haltedReason } : {}),
@@ -2587,6 +2712,8 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       targetReachable: targetSerialized.reachable,
       targetDeliveryMode: targetSerialized.deliveryMode,
       ...(pendingInboundTask ? { pendingInboundTask } : {}),
+      ...(pendingInboundTasks ? { pendingInboundTasks } : {}),
+      ...(ambiguousInboundTasks ? { ambiguousInboundTasks: true } : {}),
       ...(staleRevisionWarning ? { staleRevisionWarning, missedPeerEvents } : {}),
       ...(nudge ? { nudge } : {}),
       ...(proposalInvalidated ? { proposalInvalidated } : {}),

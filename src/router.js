@@ -605,6 +605,9 @@ export class SwitchboardRouter {
       roomId: task.contextId,
       ...(typeof task.metadata?.roomRev === 'number' ? { rev: task.metadata.roomRev } : (room ? { rev: room.revision } : {})),
       ...(task.metadata?.messageId ? { messageId: task.metadata.messageId } : {}),
+      ...(task.metadata?.replyToTaskId ? { replyToTaskId: task.metadata.replyToTaskId } : {}),
+      ...(task.metadata?.replyToMessageId ? { replyToMessageId: task.metadata.replyToMessageId } : {}),
+      ...(typeof task.metadata?.replyToRev === 'number' ? { replyToRev: task.metadata.replyToRev } : {}),
       ...(typeof turnsRemaining === 'number' ? { turnsRemaining } : {}),
       ...(task.approvalReceipt?.decision === 'approved' ? { approvedByHuman: true } : {}),
       fromAgent: task.fromAgent,
@@ -1137,6 +1140,8 @@ export class SwitchboardRouter {
         lastHist.messageId = msgId;
       }
     }
+    const replyToMessageId = task.metadata?.messageId || task.history?.[0]?.messageId || null;
+    const replyToRev = typeof task.metadata?.roomRev === 'number' ? task.metadata.roomRev : null;
     const turnEv = appendRoomEvent(this.store, room, {
       type: 'room.turn',
       authorId: task.toAgent,
@@ -1144,6 +1149,9 @@ export class SwitchboardRouter {
       payload: {
         messageId: msgId,
         taskId: task.id,
+        replyToTaskId: task.id,
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(replyToRev !== null ? { replyToRev } : {}),
         toAgent: task.fromAgent,
         text,
         expectReply: false,
@@ -1448,6 +1456,13 @@ export class SwitchboardRouter {
     const rev = typeof extra.rev === 'number'
       ? extra.rev
       : (typeof task.metadata?.replyRoomRev === 'number' ? task.metadata.replyRoomRev : (room ? room.revision : undefined));
+    const replyCorrelation = eventType === 'task.completed'
+      ? {
+          replyToTaskId: task.id,
+          ...(task.metadata?.messageId ? { replyToMessageId: task.metadata.messageId } : {}),
+          ...(typeof task.metadata?.roomRev === 'number' ? { replyToRev: task.metadata.roomRev } : {})
+        }
+      : {};
     this.store.publishInboxEvent(task.fromAgent, eventType, {
       taskId: task.id,
       contextId: task.contextId,
@@ -1458,6 +1473,7 @@ export class SwitchboardRouter {
       ...(typeof rev === 'number' ? { rev } : {}),
       ...(typeof turnsRemaining === 'number' ? { turnsRemaining } : {}),
       ...(task.approvalReceipt?.decision === 'approved' ? { approvedByHuman: true } : {}),
+      ...replyCorrelation,
       ...extra
     });
   }
@@ -1465,9 +1481,19 @@ export class SwitchboardRouter {
   waitForTask(taskId, opts = {}) {
     const { timeoutMs = 25000, historyLength = undefined } =
       typeof opts === 'number' ? { timeoutMs: opts } : (opts || {});
+    const markCompletedDelivered = (t) => {
+      if (t && t.status?.state === TASK_STATE.COMPLETED) {
+        this.store.markRoomTurnDelivered?.(t.contextId, {
+          messageId: t.metadata?.replyMessageId || null,
+          rev: typeof t.metadata?.replyRoomRev === 'number' ? t.metadata.replyRoomRev : null,
+          emit: false
+        });
+      }
+    };
     const existing = this.store.getTask(taskId);
     if (!existing) return Promise.reject(new Error(`Task '${taskId}' not found.`));
     if (TERMINAL_STATES.has(existing.status.state) || INTERRUPTED_STATES.has(existing.status.state)) {
+      markCompletedDelivered(existing);
       return Promise.resolve({
         ...this.store.serializeA2ATask(existing, { historyLength }),
         _timedOut: false
@@ -1479,8 +1505,10 @@ export class SwitchboardRouter {
         const st = evt?.statusUpdate?.status?.state;
         if (st && (TERMINAL_STATES.has(st) || INTERRUPTED_STATES.has(st))) {
           cleanup();
+          const finalTask = this.store.getTask(taskId);
+          markCompletedDelivered(finalTask);
           resolve({
-            ...this.store.serializeA2ATask(this.store.getTask(taskId), { historyLength }),
+            ...this.store.serializeA2ATask(finalTask, { historyLength }),
             _timedOut: false
           });
         }
