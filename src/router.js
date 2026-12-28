@@ -83,6 +83,115 @@ export class SwitchboardRouter {
     this.activeExternalPolls = new Set(); // taskIds currently executing an external GetTask poll
   }
 
+  /**
+   * Non-mutating pre-flight validation used by MCP `send()` so rejected messages
+   * (idempotency conflicts, turn limits, loop breakers, policy denies, secrets)
+   * NEVER pollute `room.events`, `room.board`, or `room.turnCount`.
+   */
+  preflightSend({
+    fromAgent = 'external-client',
+    callerOwnerUid = null,
+    toAgentId,
+    message,
+    contextId = null,
+    skill = null,
+    clientRequestId = null
+  }) {
+    const toAgent = this.store.getAgent(toAgentId);
+    if (!toAgent) {
+      return { ok: false, status: 'unknown_target', code: -32001, httpStatus: 404, error: `Target agent '${toAgentId}' not found.` };
+    }
+
+    const effectiveContextId = contextId || message?.contextId || null;
+
+    if (this.enforceOwnerIsolation || (callerOwnerUid && callerOwnerUid !== 'local-operator')) {
+      const allowed = this.store.canAgentAccessPeer(fromAgent, toAgent.id, {
+        callerOwnerUid,
+        roomId: effectiveContextId
+      });
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 'forbidden',
+          code: -32003,
+          httpStatus: 403,
+          error: `Forbidden: '${toAgent.id}' belongs to a different owner. Use a Room invite code to collaborate across owners.`
+        };
+      }
+    }
+
+    const rawText = extractMessageText(message);
+    const secretScan = scanTextForSecrets(rawText);
+    if (secretScan.blocked) {
+      return {
+        ok: false,
+        status: 'secret_blocked',
+        code: -32022,
+        httpStatus: 422,
+        error: formatSecretBlockMessage(secretScan.matches, toAgent.id),
+        secretMatches: secretScan.matches
+      };
+    }
+
+    const payloadHash = computePayloadHash({
+      toAgentId: toAgent.id,
+      skill,
+      contextId: effectiveContextId,
+      message
+    });
+
+    if (clientRequestId) {
+      const idem = this.store.lookupIdempotency(fromAgent, clientRequestId, payloadHash);
+      if (idem.status === 'conflict') {
+        return {
+          ok: false,
+          status: 'idempotency_conflict',
+          code: -32009,
+          httpStatus: 409,
+          existingTaskId: idem.existingTaskId,
+          error: `IdempotencyConflict: clientRequestId '${clientRequestId}' was already used for '${idem.existingTaskId}' with a different payload.`
+        };
+      }
+      if (idem.status === 'hit') {
+        return {
+          ok: true,
+          idempotentHit: idem,
+          payloadHash
+        };
+      }
+    }
+
+    const existingContext = effectiveContextId ? this.store.contexts.get(effectiveContextId) : null;
+    const check = this.store.evaluateGuardrails({
+      fromAgentId: fromAgent,
+      toAgent,
+      message,
+      context: existingContext,
+      skill,
+      dryRun: true
+    });
+
+    if (check.decision === 'deny' || check.decision === 'halt') {
+      return {
+        ok: false,
+        status: check.guardrailKind === 'max_turns'
+          ? 'turn_limit_reached'
+          : check.guardrailKind === 'loop_detected'
+            ? 'loop_detected'
+            : check.decision === 'deny'
+              ? 'policy_denied'
+              : 'halted',
+        guardrailKind: check.guardrailKind || null,
+        decision: check.decision,
+        code: check.code,
+        httpStatus: check.decision === 'deny' ? 403 : 429,
+        error: check.reason
+      };
+    }
+
+    return { ok: true, payloadHash, guardrail: check };
+  }
+
   async sendMessage({
     fromAgent = 'external-client',
     callerAuth = 'anonymous',
@@ -158,7 +267,7 @@ export class SwitchboardRouter {
         err.existingTaskId = idem.existingTaskId;
         throw err;
       }
-      if (idem.status === 'hit') {
+      if (idem.status === 'hit' && idem.task) {
         const existing = idem.task;
         if (!returnImmediately && !TERMINAL_STATES.has(existing.status.state) && !INTERRUPTED_STATES.has(existing.status.state)) {
           const waited = await this.waitForTask(existing.id, { timeoutMs, historyLength });
@@ -429,6 +538,17 @@ export class SwitchboardRouter {
 
     const room = this.store.contexts.get(task.contextId);
     if (room) {
+      const originTurn = (room.events || []).find((ev) =>
+        ev.type === 'room.turn' &&
+        (
+          (task.metadata?.messageId && ev.payload?.messageId === task.metadata.messageId) ||
+          (typeof task.metadata?.roomRev === 'number' && ev.rev === task.metadata.roomRev)
+        )
+      );
+      if (originTurn && originTurn.payload) {
+        originTurn.payload.approvedByHuman = true;
+        originTurn.payload.approvedBy = approver;
+      }
       appendRoomEvent(this.store, room, {
         type: 'human.approval_resolved',
         authorId: approver,
@@ -475,9 +595,18 @@ export class SwitchboardRouter {
       return;
     }
 
+    const room = this.store.contexts.get(task.contextId) || null;
+    const turnsRemaining = room
+      ? Math.max(0, (room.maxTurns ?? this.store.settings.defaultMaxTurns) - (room.turnCount ?? 0))
+      : undefined;
     this.store.publishInboxEvent(toAgent.id, 'agent.message.received', {
       taskId: task.id,
       contextId: task.contextId,
+      roomId: task.contextId,
+      ...(typeof task.metadata?.roomRev === 'number' ? { rev: task.metadata.roomRev } : (room ? { rev: room.revision } : {})),
+      ...(task.metadata?.messageId ? { messageId: task.metadata.messageId } : {}),
+      ...(typeof turnsRemaining === 'number' ? { turnsRemaining } : {}),
+      ...(task.approvalReceipt?.decision === 'approved' ? { approvedByHuman: true } : {}),
       fromAgent: task.fromAgent,
       skill: task.skill,
       expectReply: task.metadata?.expectReply !== false,
@@ -632,11 +761,15 @@ export class SwitchboardRouter {
 
       const updated = this.store.getTask(taskId);
       if (settled && updated) {
+        const replyMeta = updated.status.state === TASK_STATE.COMPLETED
+          ? this.recordReplyTurnToRoom(updated)
+          : null;
         this.notifyCallerInbox(updated, eventTypeForTaskState(updated.status.state), {
           state: updated.status.state,
           message: updated.status.message,
           artifact: updated.artifacts.length > 0 ? updated.artifacts[updated.artifacts.length - 1] : null,
-          artifacts: updated.artifacts
+          artifacts: updated.artifacts,
+          ...(replyMeta || {})
         });
         this.deliverPushNotifications(taskId);
       }
@@ -954,13 +1087,64 @@ export class SwitchboardRouter {
     const finalTask = this.store.getTask(task.id);
     if (!finalTask || finalTask.status.state !== currentDecoded.state) return;
     const finalState = finalTask.status.state;
+    const replyMeta = finalState === TASK_STATE.COMPLETED
+      ? this.recordReplyTurnToRoom(finalTask)
+      : null;
     this.notifyCallerInbox(finalTask, eventTypeForTaskState(finalState), {
       state: finalState,
       message: finalTask.status.message,
       artifact: finalTask.artifacts.length > 0 ? finalTask.artifacts[finalTask.artifacts.length - 1] : null,
-      artifacts: finalTask.artifacts
+      artifacts: finalTask.artifacts,
+      ...(replyMeta || {})
     });
     this.deliverPushNotifications(task.id);
+  }
+
+  /**
+   * Persists a completed reply from a demo or external A2A peer into the Room's
+   * authoritative `room.events` timeline (deduplicated via `metadata.replyTurnRecorded`).
+   * Skipped when RoomRunner manages the turn (`metadata.liveRoomRelay`) or when MCP `send()`
+   * already committed the turn synchronously.
+   */
+  recordReplyTurnToRoom(task, { replyText = null, messageId = null } = {}) {
+    if (!task || !task.contextId) return null;
+    if (task.metadata?.liveRoomRelay || task.metadata?.replyTurnRecorded) {
+      return {
+        ...(task.metadata?.replyMessageId ? { messageId: task.metadata.replyMessageId } : {}),
+        ...(typeof task.metadata?.replyRoomRev === 'number' ? { rev: task.metadata.replyRoomRev } : {})
+      };
+    }
+    const room = this.store.contexts.get(task.contextId);
+    if (!room) return null;
+    const text = String(
+      replyText ||
+      extractMessageText(task.artifacts?.[task.artifacts.length - 1]) ||
+      extractMessageText(task.status?.message) ||
+      ''
+    ).trim();
+    if (!text) return null;
+
+    const msgId = messageId || task.metadata?.replyMessageId || `msg_${crypto.randomBytes(6).toString('hex')}`;
+    const turnEv = appendRoomEvent(this.store, room, {
+      type: 'room.turn',
+      authorId: task.toAgent,
+      authorRole: 'agent',
+      payload: {
+        messageId: msgId,
+        taskId: task.id,
+        toAgent: task.fromAgent,
+        text,
+        expectReply: false
+      }
+    });
+    task.metadata = {
+      ...(task.metadata || {}),
+      replyTurnRecorded: true,
+      replyMessageId: msgId,
+      replyRoomRev: turnEv.rev
+    };
+    this.store.persistTask(task);
+    return { messageId: msgId, rev: turnEv.rev };
   }
 
   async fireSignedWebhook(url, bodyObj, extraHeaders = {}) {
@@ -999,7 +1183,10 @@ export class SwitchboardRouter {
     }
   }
 
-  handleAgentReply(taskId, { state = TASK_STATE.COMPLETED, message = null, artifact = null, artifacts = null } = {}) {
+  handleAgentReply(
+    taskId,
+    { state = TASK_STATE.COMPLETED, message = null, artifact = null, artifacts = null, skipRoomTurn = false, messageId = null, roomRev = null } = {}
+  ) {
     const task = this.store.getTask(taskId);
     if (!task) {
       const err = new Error(`Task '${taskId}' not found.`);
@@ -1026,14 +1213,33 @@ export class SwitchboardRouter {
     }
 
     const normalizedState = normalizeTaskState(state);
-    const updated = this.store.updateTaskStatus(taskId, normalizedState, { message, artifact, artifacts });
+    const metadataPatch = skipRoomTurn
+      ? {
+          replyTurnRecorded: true,
+          ...(messageId ? { replyMessageId: messageId } : {}),
+          ...(typeof roomRev === 'number' ? { replyRoomRev: roomRev } : {})
+        }
+      : (messageId ? { replyMessageId: messageId } : null);
+    const updated = this.store.updateTaskStatus(taskId, normalizedState, {
+      message,
+      artifact,
+      artifacts,
+      metadataPatch
+    });
+    const replyMeta = !skipRoomTurn && normalizedState === TASK_STATE.COMPLETED
+      ? this.recordReplyTurnToRoom(updated, { messageId })
+      : {
+          ...(messageId ? { messageId } : {}),
+          ...(typeof roomRev === 'number' ? { rev: roomRev } : {})
+        };
     const eventType = eventTypeForTaskState(normalizedState);
 
     this.notifyCallerInbox(updated, eventType, {
       state: normalizedState,
       message: updated.status.message,
       artifact: artifact || (updated.artifacts.length ? updated.artifacts[updated.artifacts.length - 1] : null),
-      artifacts: updated.artifacts
+      artifacts: updated.artifacts,
+      ...(replyMeta || {})
     });
     this.deliverPushNotifications(taskId);
     return this.store.serializeA2ATask(updated);
@@ -1134,11 +1340,15 @@ export class SwitchboardRouter {
               });
               const terminalTask = this.store.getTask(taskId);
               if (terminalTask) {
+                const replyMeta = terminalTask.status.state === TASK_STATE.COMPLETED
+                  ? this.recordReplyTurnToRoom(terminalTask)
+                  : null;
                 this.notifyCallerInbox(terminalTask, eventTypeForTaskState(terminalTask.status.state), {
                   state: terminalTask.status.state,
                   message: terminalTask.status.message,
                   artifact: terminalTask.artifacts.length > 0 ? terminalTask.artifacts[terminalTask.artifacts.length - 1] : null,
-                  artifacts: terminalTask.artifacts
+                  artifacts: terminalTask.artifacts,
+                  ...(replyMeta || {})
                 });
                 this.deliverPushNotifications(taskId);
               }
@@ -1206,13 +1416,26 @@ export class SwitchboardRouter {
     };
   }
 
-  notifyCallerInbox(task, eventType, extra) {
+  notifyCallerInbox(task, eventType, extra = {}) {
     if (!task.fromAgent) return;
+    const room = this.store.contexts.get(task.contextId) || null;
+    const turnsRemaining = room
+      ? Math.max(0, (room.maxTurns ?? this.store.settings.defaultMaxTurns) - (room.turnCount ?? 0))
+      : undefined;
+    const messageId = extra.messageId || task.metadata?.replyMessageId || task.metadata?.messageId || null;
+    const rev = typeof extra.rev === 'number'
+      ? extra.rev
+      : (typeof task.metadata?.replyRoomRev === 'number' ? task.metadata.replyRoomRev : (room ? room.revision : undefined));
     this.store.publishInboxEvent(task.fromAgent, eventType, {
       taskId: task.id,
       contextId: task.contextId,
+      roomId: task.contextId,
       fromAgent: task.toAgent,
       toAgent: task.fromAgent,
+      ...(messageId ? { messageId } : {}),
+      ...(typeof rev === 'number' ? { rev } : {}),
+      ...(typeof turnsRemaining === 'number' ? { turnsRemaining } : {}),
+      ...(task.approvalReceipt?.decision === 'approved' ? { approvedByHuman: true } : {}),
       ...extra
     });
   }

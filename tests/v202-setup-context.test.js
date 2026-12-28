@@ -78,7 +78,7 @@ test('OpenBoardroom v2.0.2 Setup Instructions & Shared Context Auto-Injection', 
     const disc = await rpc('agent-setup-a', 'server/discover', {});
     assert.equal(disc.status, 200);
     assert.deepEqual(disc.json.result.supportedVersions, ['2026-07-28']);
-    assert.equal(disc.json.result._meta['io.modelcontextprotocol/serverInfo'].version, '3.0.0');
+    assert.equal(disc.json.result._meta['io.modelcontextprotocol/serverInfo'].version, '3.1.0');
     assert.equal(typeof disc.json.result.ttlMs, 'number');
     assert.ok(['public', 'private'].includes(disc.json.result.cacheScope));
     assert.match(disc.json.result.instructions, /Workspace instructions:/);

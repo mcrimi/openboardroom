@@ -881,19 +881,28 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       assert.ok(wakeEvent?.data?.roomId, 'SEP-3415 events/poll must deliver thin wake event with roomId');
       const roomId = wakeEvent.data.roomId;
 
+      // MCP peer calls read_room({ room }) -> task is truthfully `read` (still SUBMITTED, not prematurely WORKING!)
       const picked = await mcpCall(authBase, targetATok, 'tools/call', {
         name: 'read_room',
         arguments: { room: roomId }
       }, 60);
       assert.equal(picked.json.result.structuredContent.status, 'open');
 
+      const readTask = await v1Client.getTask({ id: revTaskId });
+      assert.equal(readTask.status.state, 1 /* TASK_STATE_SUBMITTED */);
+
+      // Explicit progress heartbeat promotes the task truthfully to WORKING
+      await mcpCall(authBase, targetATok, 'tools/call', {
+        name: 'send',
+        arguments: { room: roomId, kind: 'progress', message: 'Working on reverse A2A check...' }
+      }, 61);
       const workingTask = await v1Client.getTask({ id: revTaskId });
       assert.equal(workingTask.status.state, 2 /* TASK_STATE_WORKING */);
 
       await mcpCall(authBase, targetATok, 'tools/call', {
         name: 'send',
         arguments: { room: roomId, basedOnRevision: picked.json.result.structuredContent.revision, message: 'MCP peer completed reverse request!', expectReply: false }
-      }, 61);
+      }, 62);
 
       const completedTask = await v1Client.getTask({ id: revTaskId });
       assert.equal(completedTask.status.state, 3 /* TASK_STATE_COMPLETED */);

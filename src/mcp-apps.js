@@ -18,8 +18,8 @@ export function listMcpAppResources() {
     {
       uri: MCP_APP_URIS.ROOM_CARD,
       name: 'openboardroom-room-card',
-      title: 'OpenBoardroom Room Studio Card',
-      description: 'Warm Modern Studio inline Room Launcher (on list_agents) and Live Room / 1-Click Invite Card (on send/wait/finish) with peer presence, progress heartbeats, latest settled decision, and web cockpit link.',
+      title: 'OpenBoardroom Studio Card',
+      description: 'Warm Modern Studio inline Inbox, Conversation Composer, and Live Room Card (on inbox/list_agents/send/read_room/finish) with truthful delivery states, compact transcript, inline quick reply, peer nudges, human-approval badges, and web cockpit link.',
       mimeType: MCP_APP_MIME_TYPE,
       _meta: RESOURCE_META
     }
@@ -51,7 +51,7 @@ function buildRoomCardHtml(controlPlaneUrl) {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="light dark" />
-<title>OpenBoardroom Room Studio</title>
+<title>OpenBoardroom Studio</title>
 <style>
 :root {
   color-scheme: light dark;
@@ -59,15 +59,17 @@ function buildRoomCardHtml(controlPlaneUrl) {
   --ob-surface: var(--color-background-secondary, light-dark(#faf9f7, #111113));
   --ob-surface-hover: light-dark(#f3f1ec, #202024);
   --ob-text: var(--color-text-primary, light-dark(#18181b, #f4f4f5));
-  --ob-muted: var(--color-text-secondary, light-dark(#71717a, #a1a1aa));
-  --ob-border: var(--color-border-tertiary, light-dark(rgba(24, 24, 27, 0.11), rgba(244, 244, 245, 0.13)));
-  --ob-border-strong: light-dark(rgba(24, 24, 27, 0.2), rgba(244, 244, 245, 0.22));
-  --ob-ok: var(--color-text-success, light-dark(#059669, #34d399));
-  --ob-ok-bg: var(--color-background-success, light-dark(#ecfdf5, rgba(16, 185, 129, 0.14)));
-  --ob-warn: var(--color-text-warning, light-dark(#d97706, #fbbf24));
-  --ob-warn-bg: var(--color-background-warning, light-dark(#fffbeb, rgba(245, 158, 11, 0.14)));
-  --ob-danger: light-dark(#dc2626, #f87171);
-  --ob-danger-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.14));
+  --ob-muted: var(--color-text-secondary, light-dark(#52525b, #a1a1aa));
+  --ob-border: var(--color-border-tertiary, light-dark(rgba(24, 24, 27, 0.12), rgba(244, 244, 245, 0.14)));
+  --ob-border-strong: light-dark(rgba(24, 24, 27, 0.24), rgba(244, 244, 245, 0.26));
+  --ob-ok: var(--color-text-success, light-dark(#047857, #34d399));
+  --ob-ok-bg: var(--color-background-success, light-dark(#ecfdf5, rgba(16, 185, 129, 0.16)));
+  --ob-warn: var(--color-text-warning, light-dark(#b45309, #fbbf24));
+  --ob-warn-bg: var(--color-background-warning, light-dark(#fffbeb, rgba(245, 158, 11, 0.16)));
+  --ob-info: light-dark(#1d4ed8, #60a5fa);
+  --ob-info-bg: light-dark(#eff6ff, rgba(59, 130, 246, 0.16));
+  --ob-danger: light-dark(#b91c1c, #f87171);
+  --ob-danger-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
   --ob-primary-bg: light-dark(#18181b, #f4f4f5);
   --ob-primary-fg: light-dark(#ffffff, #111113);
   --ob-font: var(--font-sans, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
@@ -126,6 +128,51 @@ html, body {
   color: var(--ob-text);
 }
 .muted { color: var(--ob-muted); margin: 0; font-size: 12px; }
+
+/* Accessible Tabs (bottom-border indicator, focusgroup + arrow-key fallback) */
+.tablist {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--ob-border);
+  margin: 0;
+}
+.tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-block-size: 30px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ob-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tab:hover { color: var(--ob-text); }
+.tab[aria-selected="true"] {
+  color: var(--ob-text);
+  font-weight: 600;
+}
+.tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--ob-text);
+  border-radius: 2px 2px 0 0;
+}
+.tab:focus-visible {
+  outline: 2px solid var(--ob-ok);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -142,6 +189,11 @@ html, body {
 .pill-ok {
   background: var(--ob-ok-bg);
   color: var(--ob-ok);
+  border-color: transparent;
+}
+.pill-info {
+  background: var(--ob-info-bg);
+  color: var(--ob-info);
   border-color: transparent;
 }
 .pill-warn {
@@ -170,6 +222,10 @@ html, body {
   background: var(--ob-warn-bg);
   border-color: transparent;
 }
+.panel-ok {
+  background: var(--ob-ok-bg);
+  border-color: transparent;
+}
 .panel-label {
   font-size: 11px;
   font-weight: 600;
@@ -178,6 +234,7 @@ html, body {
   letter-spacing: 0.04em;
 }
 .panel-warn .panel-label { color: var(--ob-warn); }
+.panel-ok .panel-label { color: var(--ob-ok); }
 .invite-code {
   margin: 0;
   padding: 8px 10px;
@@ -195,6 +252,12 @@ html, body {
   flex-direction: column;
   gap: 10px;
 }
+.quick-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.quick-reply .input { flex: 1; }
 .field {
   display: flex;
   flex-direction: column;
@@ -205,9 +268,21 @@ html, body {
   font-weight: 500;
   color: var(--ob-muted);
 }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 .input, .select {
   width: 100%;
-  padding: 7px 10px;
+  min-block-size: 32px;
+  padding: 6px 10px;
   border-radius: 8px;
   border: 1px solid var(--ob-border);
   background: var(--ob-surface);
@@ -228,7 +303,7 @@ html, body {
   color: var(--ob-muted);
   cursor: pointer;
 }
-.rooms-list {
+.rooms-list, .turns-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -239,10 +314,11 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-block-size: 34px;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--ob-border);
-  background: var(--ob-surface);
+  background: var(--ob-bg);
   color: var(--ob-text);
   font: inherit;
   text-align: left;
@@ -250,12 +326,47 @@ html, body {
 }
 .room-chip:hover { background: var(--ob-surface-hover); }
 .room-chip:focus-visible { outline: 2px solid var(--ob-ok); outline-offset: 1px; }
+.room-chip-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
 .room-chip-title {
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.room-chip-meta {
+  font-size: 11px;
+  color: var(--ob-muted);
+}
+.turn-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--ob-bg);
+  border: 1px solid var(--ob-border);
+}
+.turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ob-muted);
+}
+.turn-author { font-weight: 600; color: var(--ob-text); }
+.turn-text {
+  font-size: 12px;
+  color: var(--ob-text);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .actions {
   display: flex;
@@ -269,7 +380,8 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 12px;
+  min-block-size: 28px;
+  padding: 6px 11px;
   border-radius: 8px;
   border: 1px solid var(--ob-border);
   background: var(--ob-surface);
@@ -305,22 +417,61 @@ html, body {
   font-size: 12px;
   margin: 0;
 }
+@media (prefers-reduced-motion: reduce) {
+  .btn { transition: none; }
+}
 @container (max-width: 340px) {
   #root { padding: 12px; }
   .actions { flex-direction: column; align-items: stretch; }
+  .quick-reply { flex-direction: column; align-items: stretch; }
 }
 </style>
 </head>
 <body>
 <main id="root" aria-live="polite">
-  <section id="launcher-view" hidden>
+  <div class="tablist" id="studio-tabs" role="tablist" aria-label="OpenBoardroom views" focusgroup="tablist nomemory" hidden>
+    <button type="button" class="tab" id="tab-inbox" role="tab" aria-selected="false" aria-controls="inbox-view">Inbox</button>
+    <button type="button" class="tab" id="tab-compose" role="tab" aria-selected="true" aria-controls="launcher-view">Message peer</button>
+  </div>
+
+  <section id="inbox-view" role="tabpanel" aria-labelledby="tab-inbox" hidden>
+    <div class="row">
+      <span class="eyebrow">OpenBoardroom Inbox</span>
+      <span class="pill" id="inbox-you-badge">Checking…</span>
+    </div>
+    <h1 class="title" id="inbox-title">Your conversations</h1>
+    <div class="panel panel-warn" id="inbox-tip" hidden>
+      <span class="panel-label">Push wake-up recommended</span>
+      <span id="inbox-tip-text"></span>
+    </div>
+    <div class="panel" id="inbox-attention-wrap" hidden>
+      <span class="panel-label" id="inbox-attention-label">Needs your attention</span>
+      <div class="rooms-list" id="inbox-attention-list"></div>
+    </div>
+    <div class="panel" id="inbox-waiting-wrap" hidden>
+      <span class="panel-label" id="inbox-waiting-label">Waiting on peer</span>
+      <div class="rooms-list" id="inbox-waiting-list"></div>
+    </div>
+    <div class="panel panel-warn" id="inbox-human-wrap" hidden>
+      <span class="panel-label" id="inbox-human-label">Waiting on human</span>
+      <div class="rooms-list" id="inbox-human-list"></div>
+    </div>
+    <p class="muted" id="inbox-empty" hidden>All caught up. Message any peer to start or continue a conversation.</p>
+    <div class="actions">
+      <button type="button" class="btn btn-primary" id="inbox-compose-btn">New message</button>
+      <button type="button" class="btn" id="inbox-refresh-btn">Refresh inbox</button>
+      <button type="button" class="btn" id="inbox-studio-btn" hidden>Open Cockpit</button>
+    </div>
+  </section>
+
+  <section id="launcher-view" role="tabpanel" aria-labelledby="tab-compose" hidden>
     <div class="row">
       <span class="eyebrow">OpenBoardroom Studio</span>
       <span class="pill pill-ok" id="launcher-count">0 peers</span>
     </div>
-    <h1 class="title">Start a cross-agent Room</h1>
+    <h1 class="title">Message a peer agent</h1>
     <div id="open-rooms-wrap" class="panel" hidden>
-      <span class="panel-label">Active Rooms</span>
+      <span class="panel-label">Active Conversations</span>
       <div class="rooms-list" id="open-rooms-list"></div>
     </div>
     <form class="form" id="launcher-form">
@@ -336,16 +487,20 @@ html, body {
         </label>
       </div>
       <div class="field">
-        <label for="goal-input">Room goal</label>
-        <input id="goal-input" class="input" type="text" placeholder="e.g. Review PR #42 and agree on API changes" required />
+        <label for="goal-input">Message or task goal</label>
+        <input id="goal-input" class="input" type="text" placeholder="e.g. Review PR #42 and confirm the API contract" required />
       </div>
       <div class="field">
-        <label for="done-input">Done when (optional)</label>
-        <input id="done-input" class="input" type="text" placeholder="Both agents agree on the final artifact and settle all open Board items." />
+        <label for="done-input">Done when (optional — opens a scoped Room)</label>
+        <input id="done-input" class="input" type="text" placeholder="Leave blank to continue your existing thread with this peer." />
       </div>
+      <label class="check-row">
+        <input type="checkbox" id="new-room-check" />
+        <span>Start a fresh Room instead of continuing the active conversation</span>
+      </label>
       <p class="alert" id="launcher-error" role="alert" hidden></p>
       <div class="actions">
-        <button type="submit" class="btn btn-primary" id="launch-btn">Open Room</button>
+        <button type="submit" class="btn btn-primary" id="launch-btn">Send message</button>
         <button type="button" class="btn" id="refresh-peers-btn">Refresh</button>
         <button type="button" class="btn" id="open-studio-btn" hidden>Open Cockpit</button>
       </div>
@@ -357,6 +512,8 @@ html, body {
       <div class="cluster">
         <span class="pill pill-mono" id="room-id">Room</span>
         <span class="pill pill-mono" id="rev-badge">rev 0</span>
+        <span class="pill pill-mono" id="turns-badge" hidden></span>
+        <span class="pill pill-ok" id="human-approved-badge" hidden>Human approved</span>
       </div>
       <span class="pill" id="room-state-pill">Ready</span>
     </div>
@@ -373,10 +530,26 @@ html, body {
       </div>
       <p class="invite-code" id="invite-text"></p>
     </div>
+    <div class="panel" id="turns-box" hidden>
+      <span class="panel-label" id="turns-label">Recent turns</span>
+      <div class="turns-list" id="turns-list"></div>
+    </div>
+    <div class="panel panel-ok" id="proposal-box" hidden>
+      <div class="row">
+        <span class="panel-label" id="proposal-label">Closing proposal</span>
+        <button type="button" class="btn btn-primary" id="accept-proposal-btn">Accept &amp; Close</button>
+      </div>
+      <span id="proposal-text"></span>
+    </div>
     <div class="panel" id="decision-box" hidden>
       <span class="panel-label" id="decision-label">Latest decision</span>
       <span id="decision-text"></span>
     </div>
+    <form class="quick-reply" id="quick-reply-form" hidden>
+      <label class="sr-only" for="quick-reply-input">Quick reply</label>
+      <input id="quick-reply-input" class="input" type="text" placeholder="Reply inline in this conversation..." />
+      <button type="submit" class="btn btn-primary" id="quick-reply-btn">Send</button>
+    </form>
     <p class="muted" id="status-line"></p>
     <div class="actions" id="actions"></div>
   </section>
@@ -387,8 +560,12 @@ html, body {
   let rpcId = 1;
   const pending = new Map();
   let state = null;
+  let activeTopTab = 'compose';
   let showDemos = false;
   let copiedTimer = null;
+
+  function getEl(id) { return document.getElementById(id); }
+  function setAttr(el, k, v) { if (el && typeof el.setAttribute === 'function') el.setAttribute(k, String(v)); }
 
   function postRpc(msg) {
     if (window.parent && window.parent !== window) {
@@ -409,16 +586,16 @@ html, body {
     });
   }
   function reportSize() {
-    const h = document.getElementById('root')?.offsetHeight || 180;
+    const h = getEl('root')?.offsetHeight || 180;
     postRpc({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h + 10 } });
   }
   function applyHostContext(ctx) {
     if (!ctx) return;
-    if (ctx.theme === 'dark' || ctx.theme === 'light') {
-      document.documentElement.setAttribute('data-theme', ctx.theme);
+    if ((ctx.theme === 'dark' || ctx.theme === 'light') && document.documentElement) {
+      setAttr(document.documentElement, 'data-theme', ctx.theme);
     }
     const vars = ctx.styles && ctx.styles.variables;
-    if (vars && typeof vars === 'object') {
+    if (vars && typeof vars === 'object' && document.documentElement?.style?.setProperty) {
       for (const [k, v] of Object.entries(vars)) {
         if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
       }
@@ -427,7 +604,7 @@ html, body {
   function openWebLink(url) {
     if (!url) return;
     requestHost('ui/open-link', { url }).catch(() => {
-      window.open(url, '_blank', 'noopener,noreferrer');
+      if (typeof window.open === 'function') window.open(url, '_blank', 'noopener,noreferrer');
     });
   }
   function copyText(text, btn, defaultLabel) {
@@ -446,15 +623,15 @@ html, body {
     }
   }
   function fallbackCopy(text, onDone) {
+    if (!document.body || typeof document.body.appendChild !== 'function') { onDone(); return; }
     const ta = document.createElement('textarea');
     ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
+    setAttr(ta, 'readonly', '');
+    if (ta.style) { ta.style.position = 'fixed'; ta.style.opacity = '0'; }
     document.body.appendChild(ta);
-    ta.select();
+    if (typeof ta.select === 'function') ta.select();
     try { document.execCommand('copy'); } catch {}
-    document.body.removeChild(ta);
+    if (typeof document.body.removeChild === 'function') document.body.removeChild(ta);
     onDone();
   }
   function normalizeData(raw) {
@@ -469,25 +646,185 @@ html, body {
     return raw;
   }
   function presenceLabel(pres) {
-    if (pres === 'listening') return 'Listening';
+    if (pres === 'listening' || pres === 'subscribed') return 'Listening';
     if (pres === 'working') return 'Working';
+    if (pres === 'read') return 'Read';
+    if (pres === 'delivered') return 'Delivered';
     if (pres === 'queued') return 'Queued';
+    if (pres === 'waiting_for_approval') return 'Needs approval';
+    if (pres === 'waiting_for_human') return 'Waiting on human';
+    if (pres === 'replied') return 'Replied';
     if (pres === 'connected') return 'Connected';
     if (pres === 'offline') return 'Offline';
     return 'Unknown';
   }
+  function openRoomById(roomId, triggerBtn) {
+    if (!roomId) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    requestHost('tools/call', { name: 'read_room', arguments: { room: roomId, fromRevision: 0 } })
+      .then((res) => {
+        const next = normalizeData(res);
+        if (next) {
+          state = { ...next, room: next.room || roomId };
+          render();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (triggerBtn) triggerBtn.disabled = false; });
+  }
+  function loadInbox(triggerBtn) {
+    if (triggerBtn) triggerBtn.disabled = true;
+    activeTopTab = 'inbox';
+    requestHost('tools/call', { name: 'inbox', arguments: { includeAll: true } })
+      .then((res) => {
+        const next = normalizeData(res);
+        if (next) {
+          state = next;
+          render();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (triggerBtn) triggerBtn.disabled = false; });
+  }
+  function loadAgents(triggerBtn) {
+    if (triggerBtn) triggerBtn.disabled = true;
+    activeTopTab = 'compose';
+    requestHost('tools/call', { name: 'list_agents', arguments: {} })
+      .then((res) => {
+        const next = normalizeData(res);
+        if (next) {
+          state = next;
+          render();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (triggerBtn) triggerBtn.disabled = false; });
+  }
+  function syncTabs(visible, selected) {
+    const tabsEl = getEl('studio-tabs');
+    const tabInbox = getEl('tab-inbox');
+    const tabCompose = getEl('tab-compose');
+    tabsEl.hidden = !visible;
+    setAttr(tabInbox, 'aria-selected', selected === 'inbox' ? 'true' : 'false');
+    setAttr(tabCompose, 'aria-selected', selected === 'compose' ? 'true' : 'false');
+    tabInbox.tabIndex = selected === 'inbox' ? 0 : -1;
+    tabCompose.tabIndex = selected === 'compose' ? 0 : -1;
+  }
+
+  function renderInboxRow(r) {
+    const row = document.createElement('div');
+    row.className = 'cluster';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'room-chip';
+    const main = document.createElement('span');
+    main.className = 'room-chip-main';
+    const title = document.createElement('span');
+    title.className = 'room-chip-title';
+    title.textContent = (r.peer ? r.peer + ' · ' : '') + (r.goal || r.room);
+    const meta = document.createElement('span');
+    meta.className = 'room-chip-meta';
+    const waitText = Number.isFinite(r.waitingSeconds) ? r.waitingSeconds + 's' : '';
+    const turnsText = Number.isFinite(r.turnsRemaining) ? r.turnsRemaining + '/' + (r.maxTurns || 12) + ' turns' : '';
+    meta.textContent = [presenceLabel(r.deliveryState || 'open'), waitText, turnsText, r.nextAction || ''].filter(Boolean).join(' · ');
+    main.appendChild(title);
+    main.appendChild(meta);
+    btn.appendChild(main);
+
+    const badge = document.createElement('span');
+    badge.className = 'pill pill-mono ' + ((r.unreadCount || 0) > 0 ? 'pill-warn' : '');
+    badge.textContent = (r.unreadCount || 0) > 0 ? r.unreadCount + ' unread' : 'rev ' + (r.revision ?? 0);
+    btn.appendChild(badge);
+    btn.addEventListener('click', () => openRoomById(r.room, btn));
+    row.appendChild(btn);
+
+    if (r.nudge && r.nudge.needed && r.nudge.copyPastePrompt) {
+      const nudgeBtn = document.createElement('button');
+      nudgeBtn.type = 'button';
+      nudgeBtn.className = 'btn';
+      nudgeBtn.textContent = 'Copy nudge';
+      nudgeBtn.addEventListener('click', () => copyText(r.nudge.copyPastePrompt, nudgeBtn, 'Copy nudge'));
+      row.appendChild(nudgeBtn);
+    }
+    return row;
+  }
+
+  function renderInbox() {
+    syncTabs(true, 'inbox');
+    getEl('inbox-view').hidden = false;
+    getEl('launcher-view').hidden = true;
+    getEl('room-view').hidden = true;
+
+    const you = state.you || {};
+    const youBadge = getEl('inbox-you-badge');
+    const listening = Boolean(you.listening || you.subscribed);
+    youBadge.className = 'pill ' + (listening ? 'pill-ok' : 'pill-warn');
+    youBadge.textContent = (you.id || state.callerIdentity || 'agent') + ' · ' + (listening ? 'Listening (' + (you.subscriptionScope || 'inbox') + ')' : 'Not subscribed');
+
+    const tipWrap = getEl('inbox-tip');
+    if (state.recommendedSubscription && state.recommendedSubscription.recommended && state.recommendedSubscription.reason) {
+      tipWrap.hidden = false;
+      getEl('inbox-tip-text').textContent = state.recommendedSubscription.reason;
+    } else {
+      tipWrap.hidden = true;
+    }
+
+    const attn = Array.isArray(state.needsYourAttention) ? state.needsYourAttention : [];
+    const waiting = Array.isArray(state.waitingOnPeer) ? state.waitingOnPeer : [];
+    const human = Array.isArray(state.waitingOnHuman) ? state.waitingOnHuman : [];
+    const fallbackRooms = (attn.length + waiting.length + human.length === 0 && Array.isArray(state.openRooms)) ? state.openRooms : [];
+    const displayAttn = attn.length > 0 ? attn : fallbackRooms;
+
+    const attnWrap = getEl('inbox-attention-wrap');
+    const attnList = getEl('inbox-attention-list');
+    attnList.innerHTML = '';
+    if (displayAttn.length > 0) {
+      attnWrap.hidden = false;
+      getEl('inbox-attention-label').textContent = (attn.length > 0 ? 'Needs your attention' : 'Open conversations') + ' (' + displayAttn.length + ')';
+      for (const r of displayAttn.slice(0, 6)) attnList.appendChild(renderInboxRow(r));
+    } else {
+      attnWrap.hidden = true;
+    }
+
+    const waitWrap = getEl('inbox-waiting-wrap');
+    const waitList = getEl('inbox-waiting-list');
+    waitList.innerHTML = '';
+    if (waiting.length > 0) {
+      waitWrap.hidden = false;
+      getEl('inbox-waiting-label').textContent = 'Waiting on peer (' + waiting.length + ')';
+      for (const r of waiting.slice(0, 6)) waitList.appendChild(renderInboxRow(r));
+    } else {
+      waitWrap.hidden = true;
+    }
+
+    const humWrap = getEl('inbox-human-wrap');
+    const humList = getEl('inbox-human-list');
+    humList.innerHTML = '';
+    if (human.length > 0) {
+      humWrap.hidden = false;
+      getEl('inbox-human-label').textContent = 'Waiting on human (' + human.length + ')';
+      for (const r of human.slice(0, 4)) humList.appendChild(renderInboxRow(r));
+    } else {
+      humWrap.hidden = true;
+    }
+
+    getEl('inbox-empty').hidden = (displayAttn.length + waiting.length + human.length) > 0;
+    getEl('inbox-studio-btn').hidden = !CONTROL_PLANE_URL;
+    reportSize();
+  }
+
   function getSelectablePeers() {
     const agents = Array.isArray(state?.agents) ? state.agents : [];
     const me = state?.callerIdentity || '';
-    const others = agents.filter((a) => a && a.id && a.id !== me);
+    const others = agents.filter((a) => a && a.id && a.id !== me && !a.isSelf);
     const real = others.filter((a) => !a.simulated);
     const demos = others.filter((a) => a.simulated);
     const visible = showDemos || real.length === 0 ? others : real;
     return { visible, real, demos };
   }
   function updateSelectedPeerBadge() {
-    const sel = document.getElementById('peer-select');
-    const badge = document.getElementById('selected-peer-badge');
+    const sel = getEl('peer-select');
+    const badge = getEl('selected-peer-badge');
     const { visible } = getSelectablePeers();
     const chosen = visible.find((a) => a.id === sel.value);
     if (!chosen) {
@@ -505,18 +842,20 @@ html, body {
   }
 
   function renderLauncher() {
-    document.getElementById('launcher-view').hidden = false;
-    document.getElementById('room-view').hidden = true;
+    syncTabs(true, 'compose');
+    getEl('inbox-view').hidden = true;
+    getEl('launcher-view').hidden = false;
+    getEl('room-view').hidden = true;
 
     const { visible, real, demos } = getSelectablePeers();
-    const countEl = document.getElementById('launcher-count');
+    const countEl = getEl('launcher-count');
     countEl.textContent = real.length + (real.length === 1 ? ' peer' : ' peers');
 
-    const demoWrap = document.getElementById('demo-toggle-wrap');
+    const demoWrap = getEl('demo-toggle-wrap');
     demoWrap.hidden = demos.length === 0 || real.length === 0;
-    document.getElementById('show-demos').checked = showDemos;
+    getEl('show-demos').checked = showDemos;
 
-    const sel = document.getElementById('peer-select');
+    const sel = getEl('peer-select');
     const prevVal = sel.value;
     sel.innerHTML = '';
     if (visible.length === 0) {
@@ -524,9 +863,9 @@ html, body {
       opt.value = '';
       opt.textContent = 'No connected peers yet — register one in the Cockpit';
       sel.appendChild(opt);
-      document.getElementById('launch-btn').disabled = true;
+      getEl('launch-btn').disabled = true;
     } else {
-      document.getElementById('launch-btn').disabled = false;
+      getEl('launch-btn').disabled = false;
       for (const a of visible) {
         const opt = document.createElement('option');
         opt.value = a.id;
@@ -541,8 +880,8 @@ html, body {
     updateSelectedPeerBadge();
 
     const openRooms = Array.isArray(state?.openRooms) ? state.openRooms : [];
-    const roomsWrap = document.getElementById('open-rooms-wrap');
-    const roomsList = document.getElementById('open-rooms-list');
+    const roomsWrap = getEl('open-rooms-wrap');
+    const roomsList = getEl('open-rooms-list');
     roomsList.innerHTML = '';
     if (openRooms.length > 0) {
       roomsWrap.hidden = false;
@@ -554,36 +893,20 @@ html, body {
         left.className = 'room-chip-title';
         left.textContent = r.goal || r.room;
         const right = document.createElement('span');
-        right.className = 'pill pill-mono';
-        right.textContent = 'rev ' + (r.revision ?? 0) + (r.waitingOn ? ' · ' + r.waitingOn : '');
+        right.className = 'pill pill-mono ' + ((r.unreadCount || 0) > 0 ? 'pill-warn' : '');
+        right.textContent = (r.unreadCount || 0) > 0
+          ? r.unreadCount + ' unread · rev ' + (r.revision ?? 0)
+          : 'rev ' + (r.revision ?? 0) + (r.whoseTurn ? ' · ' + r.whoseTurn : (r.waitingOn ? ' · ' + r.waitingOn : ''));
         btn.appendChild(left);
         btn.appendChild(right);
-        btn.addEventListener('click', () => {
-          btn.disabled = true;
-          requestHost('tools/call', { name: 'wait', arguments: { room: r.room, waitMs: 0, fromRevision: 0 } })
-            .then((res) => {
-              const next = normalizeData(res);
-              if (next) {
-                state = { ...next, room: next.room || r.room };
-                render();
-              }
-            })
-            .catch(() => {})
-            .finally(() => { btn.disabled = false; });
-        });
+        btn.addEventListener('click', () => openRoomById(r.room, btn));
         roomsList.appendChild(btn);
       }
     } else {
       roomsWrap.hidden = true;
     }
 
-    const studioBtn = document.getElementById('open-studio-btn');
-    if (CONTROL_PLANE_URL) {
-      studioBtn.hidden = false;
-    } else {
-      studioBtn.hidden = true;
-    }
-
+    getEl('open-studio-btn').hidden = !CONTROL_PLANE_URL;
     reportSize();
   }
 
@@ -593,11 +916,11 @@ html, body {
     if (next.room && prev.room && next.room !== prev.room) return next;
     const merged = { ...prev, ...next };
     if (next.targetProtocol && next.pushOnly === undefined) delete merged.pushOnly;
-    // A fresh handoff snapshot replaces transient state, including fields now absent.
-    if (next.error || next.state || next.taskState || next.handoffPhase || (next.status && next.status !== 'progress_recorded')) {
-      for (const key of ['status', 'taskState', 'state', 'peerStatus', 'peerPresence', 'peerProgress',
-        'staleWorking', 'gentleNudge', 'silenceSeconds', 'handoffPhase', 'pendingApproval', 'paused',
-        'error', 'reason', 'message', 'statusMessage', 'reply', 'cancelState', 'invitePrompt', 'collaborationPrompt', 'expectReply']) {
+    if (next.error || next.state || next.taskState || next.handoffPhase || next.deliveryState || (next.status && next.status !== 'progress_recorded')) {
+      for (const key of ['status', 'taskState', 'state', 'deliveryState', 'peerStatus', 'peerPresence', 'peerProgress',
+        'staleWorking', 'gentleNudge', 'silenceSeconds', 'handoffPhase', 'pendingApproval', 'paused', 'nudge',
+        'error', 'reason', 'message', 'statusMessage', 'reply', 'cancelState', 'invitePrompt', 'collaborationPrompt',
+        'expectReply', 'turnWarning', 'closeHint']) {
         if (!(key in next)) delete merged[key];
       }
     }
@@ -605,21 +928,24 @@ html, body {
   }
 
   function renderRoom() {
-    document.getElementById('launcher-view').hidden = true;
-    document.getElementById('room-view').hidden = false;
+    syncTabs(false, activeTopTab);
+    getEl('inbox-view').hidden = true;
+    getEl('launcher-view').hidden = true;
+    getEl('room-view').hidden = false;
 
     const roomId = state.room || state.contextId || 'room';
     const rev = typeof state.revision === 'number' ? state.revision : 0;
-    const goal = state.brief?.goal || state.goal || state.reply?.slice(0, 120) || 'Active collaboration room';
-    const roomUrl = state.roomUrl || (CONTROL_PLANE_URL ? CONTROL_PLANE_URL + '/#room/' + encodeURIComponent(roomId) : '');
+    const goal = state.brief?.goal || state.goal || state.reply?.slice(0, 120) || 'Active conversation';
+    const roomUrl = state.roomUrl || state.studioUrl || (CONTROL_PLANE_URL ? CONTROL_PLANE_URL + '/#room/' + encodeURIComponent(roomId) : '');
     const peerName = state.peerProgress?.agentId || state.toAgent || state.fromAgent || 'peer';
     const effectiveTaskState = state.state || state.taskState || null;
     const effectivePeerStatus = state.peerStatus || state.peerPresence || null;
+    const deliveryState = state.deliveryState || null;
     const phase = state.handoffPhase;
-    const isClosed = ['room_closed', 'conversation_ended', 'room_canceled', 'room_deleted'].includes(state.status);
+    const isClosed = Boolean(state.closed) || ['room_closed', 'conversation_ended', 'room_canceled', 'room_deleted', 'closed'].includes(state.status);
     const taskKind = effectiveTaskState?.replace(/^TASK_STATE_/, '').toLowerCase()
       || (state.status?.startsWith('task.') ? state.status.slice(5) : phase);
-    const needsApproval = !isClosed && taskKind === 'input_required' && Boolean(state.pendingApproval);
+    const needsApproval = !isClosed && ((taskKind === 'input_required' && Boolean(state.pendingApproval)) || deliveryState === 'waiting_for_approval');
     const issue = state.error ? 'Request failed' : {
       input_required: needsApproval ? 'Needs approval' : 'Input required',
       auth_required: 'Authentication required',
@@ -629,25 +955,39 @@ html, body {
       stopped: 'Task stopped',
       expired: 'Task expired'
     }[taskKind];
-    const paused = state.paused || state.status === 'room_paused';
+    const paused = state.paused || state.status === 'room_paused' || state.status === 'paused';
     const budgetReached = state.status === 'wait_budget_reached';
-    const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && phase === 'replied');
+    const completed = effectiveTaskState === 'TASK_STATE_COMPLETED' || (!effectiveTaskState && (phase === 'replied' || deliveryState === 'replied'));
     const active = !isClosed && !issue && !paused && !completed;
-    const working = phase === 'picked_up' || phase === 'progress' || (!phase && effectivePeerStatus === 'working');
+    const working = phase === 'picked_up' || phase === 'progress' || (!phase && (deliveryState === 'working' || effectivePeerStatus === 'working'));
     const pushOnly = state.pushOnly ?? (state.targetProtocol === 'a2a-http');
     const awaitingPeer = !pushOnly && active && !working && !budgetReached && (
       state.status === 'awaiting_peer_join'
+      || Boolean(state.nudge && state.nudge.needed)
       || (state.targetProtocol === 'mcp' && effectivePeerStatus === 'queued')
     );
     const quiet = active && working && state.expectReply !== false && (state.staleWorking || state.gentleNudge);
     const silence = Number.isFinite(state.silenceSeconds) ? ' for ' + state.silenceSeconds + 's' : '';
 
-    document.getElementById('room-id').textContent = roomId;
-    document.getElementById('rev-badge').textContent = 'rev ' + rev;
-    document.getElementById('room-goal').textContent = goal;
+    getEl('room-id').textContent = roomId;
+    getEl('rev-badge').textContent = 'rev ' + rev;
+    getEl('room-goal').textContent = goal;
 
-    const pillEl = document.getElementById('room-state-pill');
-    pillEl.className = 'pill' + (issue || paused || awaitingPeer || quiet || budgetReached ? ' pill-warn' : '');
+    const turnsBadge = getEl('turns-badge');
+    if (typeof state.turnsRemaining === 'number' && typeof state.maxTurns === 'number') {
+      turnsBadge.hidden = false;
+      turnsBadge.className = 'pill pill-mono ' + (state.turnsRemaining <= 2 ? 'pill-warn' : '');
+      turnsBadge.textContent = state.turnsRemaining + '/' + state.maxTurns + ' left';
+    } else {
+      turnsBadge.hidden = true;
+    }
+
+    const humanBadge = getEl('human-approved-badge');
+    const hasHumanApproval = Boolean(state.approvedByHuman || (Array.isArray(state.humanApprovals) && state.humanApprovals.length > 0));
+    humanBadge.hidden = !hasHumanApproval;
+
+    const pillEl = getEl('room-state-pill');
+    pillEl.className = 'pill' + (issue || paused || awaitingPeer || quiet || budgetReached ? ' pill-warn' : (deliveryState === 'read' || deliveryState === 'delivered' ? ' pill-info' : (completed ? ' pill-ok' : '')));
     if (isClosed) pillEl.textContent = state.status === 'room_canceled' ? 'Room canceled' : state.status === 'room_deleted' ? 'Room deleted' : 'Room closed';
     else if (issue) pillEl.textContent = issue;
     else if (paused) pillEl.textContent = 'Paused';
@@ -656,16 +996,19 @@ html, body {
     else if (state.status === 'message_received') pillEl.textContent = 'Message received';
     else if (phase === 'continued') pillEl.textContent = 'Continued in another turn';
     else if (completed) pillEl.textContent = 'Reply received';
-    else if (awaitingPeer) pillEl.textContent = 'Awaiting peer join';
+    else if (awaitingPeer && !deliveryState) pillEl.textContent = 'Awaiting peer join';
     else if (quiet) pillEl.textContent = state.staleWorking ? 'Peer may be stalled' : 'Peer quiet';
     else if (phase === 'picked_up') pillEl.textContent = 'Picked up';
     else if (phase === 'progress') pillEl.textContent = 'Progress reported';
     else if (working) pillEl.textContent = 'Peer working';
-    else if (phase === 'queued' || taskKind === 'submitted' || effectivePeerStatus === 'queued') pillEl.textContent = 'Queued';
+    else if (deliveryState === 'read') pillEl.textContent = 'Read by peer';
+    else if (deliveryState === 'delivered') pillEl.textContent = 'Delivered';
+    else if (deliveryState === 'waiting_for_human') pillEl.textContent = 'Waiting on human';
+    else if (phase === 'queued' || deliveryState === 'queued' || taskKind === 'submitted' || effectivePeerStatus === 'queued') pillEl.textContent = 'Queued';
     else if (taskKind === 'working') pillEl.textContent = 'Working';
     else pillEl.textContent = 'Room open';
 
-    const presRow = document.getElementById('presence-row');
+    const presRow = getEl('presence-row');
     presRow.innerHTML = '';
     const participants = Array.isArray(state.participants) ? state.participants : [];
     const displayPeers = participants.length > 0
@@ -685,52 +1028,114 @@ html, body {
       presRow.appendChild(span);
     }
 
-    const progBox = document.getElementById('progress-box');
+    const progBox = getEl('progress-box');
     if (active && (working || !phase) && state.peerProgress?.text) {
       progBox.hidden = false;
       progBox.className = quiet ? 'panel panel-warn' : 'panel';
-      document.getElementById('progress-label').textContent = peerName + (state.staleWorking ? ' · Stale progress' : ' · Last progress');
-      document.getElementById('progress-text').textContent = state.peerProgress.text;
+      getEl('progress-label').textContent = peerName + (state.staleWorking ? ' · Stale progress' : ' · Last progress');
+      getEl('progress-text').textContent = state.peerProgress.text;
     } else if (active && working) {
       progBox.hidden = false;
       progBox.className = quiet ? 'panel panel-warn' : 'panel';
-      document.getElementById('progress-label').textContent = 'Handoff';
-      document.getElementById('progress-text').textContent = phase === 'progress' ? 'Progress reported.' : 'No progress update yet.';
+      getEl('progress-label').textContent = 'Handoff';
+      getEl('progress-text').textContent = phase === 'progress' ? 'Progress reported.' : 'No progress update yet.';
     } else {
       progBox.hidden = true;
     }
 
-    const inviteBox = document.getElementById('invite-box');
-    const invitePrompt = [state.collaborationPrompt, state.invitePrompt].find((text) => typeof text === 'string' && text.trim());
+    const inviteBox = getEl('invite-box');
+    const nudgePrompt = state.nudge && state.nudge.needed ? state.nudge.copyPastePrompt : null;
+    const invitePrompt = [nudgePrompt, state.collaborationPrompt, state.invitePrompt].find((text) => typeof text === 'string' && text.trim());
     if (awaitingPeer && invitePrompt) {
       inviteBox.hidden = false;
-      document.getElementById('invite-label').textContent = 'Paste into ' + peerName + ' to join';
-      document.getElementById('invite-text').textContent = invitePrompt;
-      const inlineBtn = document.getElementById('copy-invite-inline-btn');
-      const copyLabel = 'Copy join prompt for ' + peerName;
+      getEl('invite-label').textContent = nudgePrompt
+        ? (state.nudge.reason || ('Nudge ' + peerName))
+        : ('Paste into ' + peerName + ' to join');
+      getEl('invite-text').textContent = invitePrompt;
+      const inlineBtn = getEl('copy-invite-inline-btn');
+      const copyLabel = nudgePrompt ? 'Copy nudge prompt' : ('Copy join prompt for ' + peerName);
       inlineBtn.textContent = copyLabel;
       inlineBtn.onclick = () => copyText(invitePrompt, inlineBtn, copyLabel);
     } else {
       inviteBox.hidden = true;
     }
 
+    // Compact recent turns (last 3 room.turn events)
+    const turnsBox = getEl('turns-box');
+    const turnsList = getEl('turns-list');
+    turnsList.innerHTML = '';
+    const recentTurns = (Array.isArray(state.events) ? state.events : [])
+      .filter((e) => e && (e.type === 'room.turn' || e.type === 'human.steer') && (e.payload?.text || e.payload?.message))
+      .slice(-3);
+    if (recentTurns.length > 0) {
+      turnsBox.hidden = false;
+      for (const ev of recentTurns) {
+        const item = document.createElement('div');
+        item.className = 'turn-row';
+        const head = document.createElement('div');
+        head.className = 'turn-head';
+        const author = document.createElement('span');
+        author.className = 'turn-author';
+        author.textContent = (ev.authorRole === 'human_operator' ? 'You (human)' : (ev.authorId || 'agent'))
+          + (ev.payload?.approvedByHuman ? ' · Human approved' : '');
+        const revTag = document.createElement('span');
+        revTag.textContent = 'rev ' + (ev.rev ?? '');
+        head.appendChild(author);
+        head.appendChild(revTag);
+        const body = document.createElement('div');
+        body.className = 'turn-text';
+        const txt = String(ev.payload?.text || ev.payload?.message || '');
+        body.textContent = txt.length > 240 ? txt.slice(0, 237) + '…' : txt;
+        item.appendChild(head);
+        item.appendChild(body);
+        turnsList.appendChild(item);
+      }
+    } else {
+      turnsBox.hidden = true;
+    }
+
+    // Pending finish proposal with inline Accept & Close
+    const propBox = getEl('proposal-box');
+    if (!isClosed && state.artifactProposal && state.artifactProposal.artifact) {
+      propBox.hidden = false;
+      getEl('proposal-label').textContent = 'Closing proposal by ' + (state.artifactProposal.proposedBy || 'peer') + ' (' + (state.artifactProposal.artifact.status || 'done') + ')';
+      getEl('proposal-text').textContent = String(state.artifactProposal.artifact.answer || '').slice(0, 260);
+      const acceptBtn = getEl('accept-proposal-btn');
+      acceptBtn.onclick = () => {
+        acceptBtn.disabled = true;
+        requestHost('tools/call', { name: 'finish', arguments: { room: roomId, outcome: 'accept' } })
+          .then((res) => {
+            const next = normalizeData(res);
+            if (next) { state = mergeRoomState(state, next); render(); }
+          })
+          .catch(() => {})
+          .finally(() => { acceptBtn.disabled = false; });
+      };
+    } else {
+      propBox.hidden = true;
+    }
+
     const decisions = state.board?.decisions || [];
     const settled = decisions.slice().reverse().find((d) => d.status === 'you_decided' || d.status === 'agreed');
-    const decBox = document.getElementById('decision-box');
+    const decBox = getEl('decision-box');
     if (settled) {
       decBox.hidden = false;
-      document.getElementById('decision-label').textContent = settled.status === 'you_decided' ? 'You decided · ' + settled.id : 'Agreed · ' + settled.id;
-      document.getElementById('decision-text').textContent = settled.text;
+      getEl('decision-label').textContent = settled.status === 'you_decided' ? 'You decided · ' + settled.id : 'Agreed · ' + settled.id;
+      getEl('decision-text').textContent = settled.text;
     } else if (state.artifact?.answer) {
       decBox.hidden = false;
-      document.getElementById('decision-label').textContent = 'Artifact · ' + (state.artifact.status || 'done');
-      document.getElementById('decision-text').textContent = state.artifact.answer.slice(0, 220);
+      getEl('decision-label').textContent = 'Artifact · ' + (state.artifact.status || 'done');
+      getEl('decision-text').textContent = state.artifact.answer.slice(0, 220);
     } else {
       decBox.hidden = true;
     }
 
+    // Inline Quick Reply (shown on active open conversations)
+    const quickForm = getEl('quick-reply-form');
+    quickForm.hidden = Boolean(isClosed || paused || needsApproval || issue || !state.room);
+
     const openCount = Array.isArray(state.openBoardItems) ? state.openBoardItems.length : 0;
-    const statusLine = document.getElementById('status-line');
+    const statusLine = getEl('status-line');
     if (isClosed) {
       statusLine.textContent = state.reason || 'Room closed.';
     } else if (needsApproval) {
@@ -744,10 +1149,19 @@ html, body {
     } else if (quiet) {
       statusLine.textContent = 'No peer activity' + silence + (pushOnly ? '. Check the remote service.' : '. Check the peer tab; do not resend the turn.');
     } else if (awaitingPeer) {
-      statusLine.textContent = peerName + ' is not listening yet. Copy the join prompt above into ' + peerName + ' to start.';
+      statusLine.textContent = (state.nudge && state.nudge.reason)
+        || (peerName + ' is not listening yet. Copy the join prompt above into ' + peerName + ' to start.');
     } else if (state.expectReply === false) {
       statusLine.textContent = 'Final turn. No reply requested.';
-    } else if (phase === 'queued') {
+    } else if (state.turnWarning) {
+      statusLine.textContent = state.turnWarning;
+    } else if (state.closeHint) {
+      statusLine.textContent = state.closeHint;
+    } else if (deliveryState === 'read') {
+      statusLine.textContent = 'Peer read this message (not yet reporting active work).';
+    } else if (deliveryState === 'delivered') {
+      statusLine.textContent = 'Delivered to peer push stream; awaiting read.';
+    } else if (phase === 'queued' || deliveryState === 'queued') {
       statusLine.textContent = 'Queued' + silence + '. Pickup not confirmed.';
     } else if (working && silence) {
       statusLine.textContent = 'No new activity' + silence + '.';
@@ -755,7 +1169,7 @@ html, body {
       statusLine.textContent = openCount > 0 ? openCount + ' open item(s) on the Board.' : (state.status || effectiveTaskState || 'Room active');
     }
 
-    const actions = document.getElementById('actions');
+    const actions = getEl('actions');
     actions.innerHTML = '';
     if (roomUrl) {
       const openBtn = document.createElement('button');
@@ -787,79 +1201,90 @@ html, body {
     refreshBtn.type = 'button';
     refreshBtn.className = 'btn';
     refreshBtn.textContent = 'Refresh';
-    refreshBtn.addEventListener('click', () => {
-      refreshBtn.disabled = true;
-      requestHost('tools/call', { name: 'wait', arguments: { room: roomId, waitMs: 0, fromRevision: rev } })
-        .then((res) => {
-          const next = normalizeData(res);
-          if (next) {
-            state = mergeRoomState(state, next);
-            render();
-          }
-        })
-        .catch(() => {})
-        .finally(() => { refreshBtn.disabled = false; });
-    });
+    refreshBtn.addEventListener('click', () => openRoomById(roomId, refreshBtn));
     actions.appendChild(refreshBtn);
+
+    const inboxBtn = document.createElement('button');
+    inboxBtn.type = 'button';
+    inboxBtn.className = 'btn';
+    inboxBtn.textContent = 'Inbox';
+    inboxBtn.addEventListener('click', () => loadInbox(inboxBtn));
+    actions.appendChild(inboxBtn);
 
     reportSize();
   }
 
   function render() {
     if (!state) return;
-    if (Array.isArray(state.agents) && !state.room && !state.contextId) {
+    const isInboxPayload = state.status === 'inbox' || state.status === 'open_rooms'
+      || (Array.isArray(state.needsYourAttention) && !state.room && !state.contextId);
+    if (isInboxPayload) {
+      activeTopTab = 'inbox';
+      renderInbox();
+    } else if (Array.isArray(state.agents) && !state.room && !state.contextId) {
+      activeTopTab = 'compose';
       renderLauncher();
     } else {
       renderRoom();
     }
   }
 
-  document.getElementById('peer-select').addEventListener('change', updateSelectedPeerBadge);
-  document.getElementById('show-demos').addEventListener('change', (ev) => {
+  // Accessible tab interactions (arrow-key fallback for non-focusgroup browsers)
+  const tabInboxEl = getEl('tab-inbox');
+  const tabComposeEl = getEl('tab-compose');
+  const tablistEl = getEl('studio-tabs');
+  tabInboxEl.addEventListener('click', () => loadInbox(tabInboxEl));
+  tabComposeEl.addEventListener('click', () => loadAgents(tabComposeEl));
+  tablistEl.addEventListener('keydown', (ev) => {
+    const key = ev.key;
+    if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+    ev.preventDefault();
+    const goInbox = key === 'Home' || (key !== 'End' && activeTopTab !== 'inbox');
+    if (goInbox) {
+      if (typeof tabInboxEl.focus === 'function') tabInboxEl.focus();
+      loadInbox(tabInboxEl);
+    } else {
+      if (typeof tabComposeEl.focus === 'function') tabComposeEl.focus();
+      loadAgents(tabComposeEl);
+    }
+  });
+
+  getEl('inbox-compose-btn').addEventListener('click', () => loadAgents(getEl('inbox-compose-btn')));
+  getEl('inbox-refresh-btn').addEventListener('click', () => loadInbox(getEl('inbox-refresh-btn')));
+  getEl('inbox-studio-btn').addEventListener('click', () => openWebLink(CONTROL_PLANE_URL));
+
+  getEl('peer-select').addEventListener('change', updateSelectedPeerBadge);
+  getEl('show-demos').addEventListener('change', (ev) => {
     showDemos = Boolean(ev.target.checked);
     renderLauncher();
   });
-  document.getElementById('open-studio-btn').addEventListener('click', () => openWebLink(CONTROL_PLANE_URL));
-  document.getElementById('refresh-peers-btn').addEventListener('click', () => {
-    const btn = document.getElementById('refresh-peers-btn');
-    btn.disabled = true;
-    requestHost('tools/call', { name: 'list_agents', arguments: {} })
-      .then((res) => {
-        const next = normalizeData(res);
-        if (next) {
-          state = next;
-          render();
-        }
-      })
-      .catch(() => {})
-      .finally(() => { btn.disabled = false; });
-  });
-  document.getElementById('launcher-form').addEventListener('submit', (ev) => {
+  getEl('open-studio-btn').addEventListener('click', () => openWebLink(CONTROL_PLANE_URL));
+  getEl('refresh-peers-btn').addEventListener('click', () => loadAgents(getEl('refresh-peers-btn')));
+
+  getEl('launcher-form').addEventListener('submit', (ev) => {
     ev.preventDefault();
-    const errEl = document.getElementById('launcher-error');
+    const errEl = getEl('launcher-error');
     errEl.hidden = true;
-    const to = document.getElementById('peer-select').value;
-    const goal = document.getElementById('goal-input').value.trim();
-    const doneWhen = document.getElementById('done-input').value.trim()
-      || 'Both agents agree on the final artifact and settle all open Board items.';
+    const to = getEl('peer-select').value;
+    const goal = getEl('goal-input').value.trim();
+    const doneWhen = getEl('done-input').value.trim();
+    const newRoom = Boolean(getEl('new-room-check').checked);
     if (!to || !goal) {
-      errEl.textContent = 'Select a peer agent and enter a Room goal.';
+      errEl.textContent = 'Select a peer agent and enter a message or goal.';
       errEl.hidden = false;
       reportSize();
       return;
     }
-    const btn = document.getElementById('launch-btn');
+    const btn = getEl('launch-btn');
     btn.disabled = true;
-    btn.textContent = 'Opening Room...';
-    requestHost('tools/call', {
-      name: 'send',
-      arguments: {
-        to,
-        brief: { goal, done_when: doneWhen },
-        message: goal,
-        waitMs: 0
-      }
-    }).then((res) => {
+    btn.textContent = 'Sending...';
+    const sendArgs = {
+      to,
+      message: goal,
+      ...(doneWhen ? { brief: { goal, done_when: doneWhen } } : {}),
+      ...(newRoom ? { newRoom: true } : {})
+    };
+    requestHost('tools/call', { name: 'send', arguments: sendArgs }).then((res) => {
       const next = normalizeData(res);
       if (next && next.room) {
         state = next;
@@ -870,13 +1295,35 @@ html, body {
         reportSize();
       }
     }).catch((err) => {
-      errEl.textContent = (err && err.message) || 'Could not open Room.';
+      errEl.textContent = (err && err.message) || 'Could not send message.';
       errEl.hidden = false;
       reportSize();
     }).finally(() => {
       btn.disabled = false;
-      btn.textContent = 'Open Room';
+      btn.textContent = 'Send message';
     });
+  });
+
+  getEl('quick-reply-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = getEl('quick-reply-input');
+    const msg = String(input.value || '').trim();
+    const roomId = state?.room || state?.contextId;
+    if (!msg || !roomId) return;
+    const btn = getEl('quick-reply-btn');
+    btn.disabled = true;
+    const rev = typeof state?.revision === 'number' ? state.revision : 0;
+    requestHost('tools/call', {
+      name: 'send',
+      arguments: { room: roomId, message: msg, basedOnRevision: rev }
+    }).then((res) => {
+      const next = normalizeData(res);
+      input.value = '';
+      if (next) {
+        state = mergeRoomState(state, next);
+        render();
+      }
+    }).catch(() => {}).finally(() => { btn.disabled = false; });
   });
 
   window.addEventListener('message', (ev) => {
@@ -894,7 +1341,10 @@ html, body {
     } else if (msg.method === 'ui/notifications/tool-result' || msg.method === 'ui/notifications/tool-input') {
       const parsed = normalizeData(msg.params);
       if (parsed) {
-        if (Array.isArray(parsed.agents) && !parsed.room && !parsed.contextId) {
+        const topView = parsed.status === 'inbox' || parsed.status === 'open_rooms'
+          || (Array.isArray(parsed.needsYourAttention) && !parsed.room && !parsed.contextId)
+          || (Array.isArray(parsed.agents) && !parsed.room && !parsed.contextId);
+        if (topView) {
           state = parsed;
         } else {
           state = mergeRoomState(state, parsed);
@@ -906,7 +1356,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'openboardroom-room-card', version: '3.0.0' },
+    appInfo: { name: 'openboardroom-room-card', version: '3.1.0' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);
@@ -918,4 +1368,3 @@ html, body {
 </body>
 </html>`;
 }
-

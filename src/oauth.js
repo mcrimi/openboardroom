@@ -623,7 +623,7 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
       </p>
       <div class="oauth-meta">
         <div><span class="muted">Redirect back to:</span> <code>${redirectHost}</code></div>
-        <div><span class="muted">Permissions:</span> <code>list_agents</code>, <code>send</code>, <code>read_room</code>, <code>finish</code> + SEP-3415 Events &amp; SEP-2663 Tasks (web-only approvals enforced)</div>
+        <div><span class="muted">Permissions:</span> <code>list_agents</code>, <code>inbox</code>, <code>send</code>, <code>read_room</code>, <code>finish</code> + SEP-3415 Events &amp; SEP-2663 Tasks (web-only approvals enforced)</div>
       </div>
 
       <div id="oauthError" class="alert alert-danger" role="alert" hidden></div>

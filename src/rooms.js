@@ -854,12 +854,18 @@ function serializeDraftForUi(draft) {
 }
 
 function serializeRoomEventForUi(event) {
-  // Older Rooms used the operator's email as the event author or draft releaser.
-  if (event.authorRole === 'human_operator') return { ...event, authorId: 'human-operator' };
-  if (event.type === 'draft.released') {
-    return { ...event, payload: { ...event.payload, releasedBy: 'human-operator' } };
+  let out = event;
+  // Deduplicate legacy room.turn payloads that stored both `text` and `message`
+  if (out.type === 'room.turn' && out.payload && typeof out.payload.text === 'string' && 'message' in out.payload) {
+    const { message: _dup, ...cleanPayload } = out.payload;
+    out = { ...out, payload: cleanPayload };
   }
-  return event;
+  // Older Rooms used the operator's email as the event author or draft releaser.
+  if (out.authorRole === 'human_operator') return { ...out, authorId: 'human-operator' };
+  if (out.type === 'draft.released') {
+    return { ...out, payload: { ...out.payload, releasedBy: 'human-operator' } };
+  }
+  return out;
 }
 
 export function serializeRoomForUi(store, room) {
@@ -883,8 +889,11 @@ export function serializeRoomForUi(store, room) {
     const binding = a?.binding === 'a2a-http' ? 'a2a-http' : 'mcp';
     const push = isPushBinding(binding);
     const pushReady = binding === 'a2a-http' && Boolean(a?.endpointUrl);
-    const eventModes = store.getAgentEventModes ? store.getAgentEventModes(id) : [];
-    const subscribed = eventModes.length > 0;
+    const subInfo = store.getAgentSubscriptionInfo ? store.getAgentSubscriptionInfo(id) : null;
+    const eventModes = subInfo ? subInfo.modes : (store.getAgentEventModes ? store.getAgentEventModes(id) : []);
+    const subscribed = subInfo ? subInfo.subscribed : eventModes.length > 0;
+    const listening = Boolean(subscribed || store.isAgentListening?.(id));
+    const reachable = Boolean(listening || pushReady);
     const deliveryMode = binding === 'a2a-http'
       ? `a2a-v${a?.a2aVersion || '1.0'}`
       : eventModes.includes('push')
@@ -900,6 +909,9 @@ export function serializeRoomForUi(store, room) {
       deliveryMode,
       eventModes,
       subscribed,
+      listening,
+      reachable,
+      subscriptionScope: subInfo?.scope || null,
       push,
       pushReady,
       simulated: Boolean(a?.simulated),
@@ -935,8 +947,12 @@ export function serializeRoomForUi(store, room) {
           ? '· no progress'
           : (activeTask.lastProgressAt ? 'reported progress' : 'working');
       liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} ${label}` };
-    } else if (!activeTask.push && targetP === 'subscribed') {
-      liveness = { kind: 'working', agentId: activeTask.toAgent, elapsedSec, text: `Event pushed to ${activeTask.toAgent}` };
+    } else if (activeTask.deliveryState === 'read') {
+      liveness = { kind: 'read', agentId: activeTask.toAgent, elapsedSec, text: `${activeTask.toAgent} read the room` };
+    } else if (activeTask.deliveryState === 'delivered') {
+      liveness = { kind: 'delivered', agentId: activeTask.toAgent, elapsedSec, text: `Delivered to ${activeTask.toAgent}` };
+    } else if (!activeTask.push && targetP === 'listening') {
+      liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Listening (${activeTask.toAgent})` };
     } else {
       liveness = { kind: 'queued', agentId: activeTask.toAgent, elapsedSec, text: `Queued for ${activeTask.toAgent}` };
     }
@@ -955,12 +971,26 @@ export function serializeRoomForUi(store, room) {
   else if (pendingApprovalTask || room.pendingHumanQuestion || ['input_required', 'auth_required', 'failed', 'rejected'].includes(liveness.kind)) bucket = 'needs_you';
   else if (room.paused) bucket = 'paused_by_you';
 
+  const humanApprovals = uiTasks
+    .filter((t) => t.approvalReceipt)
+    .map((t) => ({
+      taskId: t.id,
+      fromAgent: t.fromAgent,
+      toAgent: t.toAgent,
+      decision: t.approvalReceipt.decision,
+      approvedByHuman: t.approvalReceipt.decision === 'approved',
+      authMethod: t.approvalReceipt.authMethod || 'operator',
+      decidedAt: t.approvalReceipt.decidedAt,
+      steeringNote: t.approvalReceipt.steeringNote || null
+    }));
+
   return {
     id: room.id,
     ownerUid: room.ownerUid,
     revision: room.revision,
     turnCount: room.turnCount,
     maxTurns: room.maxTurns,
+    turnsRemaining: Math.max(0, (room.maxTurns ?? 0) - (room.turnCount ?? 0)),
     canExtendTurns: !turnExtensionBlocker(room),
     halted: Boolean(room.halted),
     haltedReason: room.haltedReason || null,
@@ -988,6 +1018,7 @@ export function serializeRoomForUi(store, room) {
     artifactProposal: room.artifactProposal,
     heldDrafts: room.heldDrafts.map(serializeDraftForUi),
     pendingApproval: pendingApprovalTask,
+    humanApprovals,
     pendingHumanQuestion: room.pendingHumanQuestion,
     agentSeenRevision: room.agentSeenRevision,
     agentProgress,

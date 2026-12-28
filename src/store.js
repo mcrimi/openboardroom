@@ -15,7 +15,9 @@ import {
   serializeRoomForUi
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '3.0.0';
+export const CURRENT_MCP_SERVER_VERSION = '3.1.0';
+const AGENT_CONNECTED_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_SUBSCRIPTION_TTL_MS = 90_000;
 
 export const TASK_STATE = {
   UNSPECIFIED: 'TASK_STATE_UNSPECIFIED',
@@ -117,6 +119,26 @@ const POLITE_LOOP_PATTERNS = [
   /glad (i could|to) help.*(anything else|let me know)/i
 ];
 
+export function computeTaskDeliveryState(task) {
+  if (!task) return 'queued';
+  const st = task.status?.state;
+  if (st === TASK_STATE.COMPLETED) return 'replied';
+  if (st === TASK_STATE.FAILED) return 'failed';
+  if (st === TASK_STATE.REJECTED) return 'rejected';
+  if (st === TASK_STATE.CANCELED) return 'canceled';
+  if (st === TASK_STATE.INPUT_REQUIRED) {
+    return task.pendingApproval ? 'waiting_for_approval' : 'waiting_for_human';
+  }
+  if (st === TASK_STATE.AUTH_REQUIRED) return 'waiting_for_human';
+  if (st === TASK_STATE.WORKING) return 'working';
+  if (st === TASK_STATE.SUBMITTED) {
+    if (task.readAt) return 'read';
+    if (task.deliveredAt) return 'delivered';
+    return 'queued';
+  }
+  return 'queued';
+}
+
 /**
  * Canonical A2A v1.0.1 (`lf.a2a.v1`) state store, Room revision sequencer,
  * revocable hashed Bearer token store, idempotency ledger, approval receipts,
@@ -127,7 +149,7 @@ export class SwitchboardStore extends EventEmitter {
     trust,
     persistence = null,
     maxEventsPerInbox = 250,
-    defaultMaxTurns = 6,
+    defaultMaxTurns = 12,
     maxPayloadBytes = 65536
   } = {}) {
     super();
@@ -413,14 +435,28 @@ export class SwitchboardStore extends EventEmitter {
       return {
         status: 'conflict',
         key,
-        existingTaskId: entry.taskId,
+        existingTaskId: entry.taskId || entry.messageId || null,
         expectedHash: entry.payloadHash,
         actualHash: payloadHash
       };
     }
-    const existingTask = this.tasks.get(entry.taskId);
-    if (!existingTask) return { status: 'miss', key };
-    return { status: 'hit', key, task: existingTask };
+    if (entry.taskId) {
+      const existingTask = this.tasks.get(entry.taskId);
+      if (!existingTask) return { status: 'miss', key };
+      return { status: 'hit', key, task: existingTask };
+    }
+    if (entry.responseSnapshot) {
+      return {
+        status: 'hit',
+        key,
+        task: null,
+        roomId: entry.roomId || null,
+        rev: entry.rev ?? null,
+        messageId: entry.messageId || null,
+        responseSnapshot: entry.responseSnapshot
+      };
+    }
+    return { status: 'miss', key };
   }
 
   recordIdempotency(callerId, clientRequestId, payloadHash, taskId) {
@@ -428,6 +464,26 @@ export class SwitchboardStore extends EventEmitter {
     const key = `${callerId}::${clientRequestId}`;
     const entry = {
       taskId,
+      payloadHash,
+      createdAt: new Date().toISOString()
+    };
+    this.idempotencyIndex.set(key, entry);
+    if (this.persistence?.saveIdempotency) {
+      this.persistence.saveIdempotency(key, entry);
+    } else {
+      this.persist();
+    }
+  }
+
+  recordIdempotencySnapshot(callerId, clientRequestId, payloadHash, { roomId = null, rev = null, messageId = null, responseSnapshot = null } = {}) {
+    if (!clientRequestId || !responseSnapshot) return;
+    const key = `${callerId}::${clientRequestId}`;
+    const entry = {
+      taskId: null,
+      roomId,
+      rev,
+      messageId,
+      responseSnapshot,
       payloadHash,
       createdAt: new Date().toISOString()
     };
@@ -505,7 +561,7 @@ export class SwitchboardStore extends EventEmitter {
         organization: provider,
         url: input.providerUrl || origin
       },
-      version: input.version || '3.0.0',
+      version: input.version || CURRENT_MCP_SERVER_VERSION,
       capabilities: {
         streaming: binding === 'a2a-http',
         pushNotifications: true,
@@ -710,18 +766,33 @@ export class SwitchboardStore extends EventEmitter {
     return true;
   }
 
-  registerEventSubscription(agentId, { id, mode = 'push', eventName = '*' } = {}) {
+  registerEventSubscription(
+    agentId,
+    { id, mode = 'push', eventName = '*', roomFilter = null, ttlMs = DEFAULT_SUBSCRIPTION_TTL_MS, expiresAtMs = null } = {}
+  ) {
     if (!agentId || !id) return;
     let map = this.eventSubscriptions.get(agentId);
     if (!map) {
       map = new Map();
       this.eventSubscriptions.set(agentId, map);
     }
-    map.set(id, { mode, eventName, createdAt: new Date().toISOString() });
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const effectiveExpiresAtMs = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs)
+      ? expiresAtMs
+      : nowMs + Math.max(5_000, Number(ttlMs) || DEFAULT_SUBSCRIPTION_TTL_MS);
+    map.set(id, {
+      mode,
+      eventName,
+      roomFilter: roomFilter || null,
+      createdAt: nowIso,
+      lastHeartbeatAt: nowIso,
+      expiresAtMs: effectiveExpiresAtMs
+    });
     const agent = this.agents.get(agentId);
     if (agent) {
       agent.status = 'online';
-      agent.lastSeenAt = new Date().toISOString();
+      agent.lastSeenAt = nowIso;
       this.emitObserver('agent.updated', this.serializeAgent(agent));
       for (const room of this.contexts.values()) {
         if (!room.closed && Array.isArray(room.participants) && room.participants.includes(agentId)) {
@@ -729,6 +800,56 @@ export class SwitchboardStore extends EventEmitter {
         }
       }
     }
+  }
+
+  touchEventSubscription(agentId, id, { ttlMs = DEFAULT_SUBSCRIPTION_TTL_MS, expiresAtMs = null } = {}) {
+    const map = this.eventSubscriptions.get(agentId);
+    if (!map || !map.has(id)) return false;
+    const sub = map.get(id);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    sub.lastHeartbeatAt = nowIso;
+    sub.expiresAtMs = typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs)
+      ? expiresAtMs
+      : nowMs + Math.max(5_000, Number(ttlMs) || DEFAULT_SUBSCRIPTION_TTL_MS);
+    const agent = this.agents.get(agentId);
+    if (agent) {
+      agent.lastSeenAt = nowIso;
+    }
+    return true;
+  }
+
+  pruneExpiredSubscriptions(agentId = null, { emit = true } = {}) {
+    const nowMs = Date.now();
+    const ids = agentId ? [agentId] : Array.from(this.eventSubscriptions.keys());
+    let prunedCount = 0;
+    for (const aid of ids) {
+      const map = this.eventSubscriptions.get(aid);
+      if (!map) continue;
+      let removedAny = false;
+      for (const [subId, sub] of map.entries()) {
+        if (typeof sub.expiresAtMs === 'number' && sub.expiresAtMs <= nowMs) {
+          map.delete(subId);
+          removedAny = true;
+          prunedCount += 1;
+        }
+      }
+      if (map.size === 0) {
+        this.eventSubscriptions.delete(aid);
+      }
+      if (removedAny && emit) {
+        const agent = this.agents.get(aid);
+        if (agent) {
+          this.emitObserver('agent.updated', this.serializeAgent(agent));
+          for (const room of this.contexts.values()) {
+            if (!room.closed && Array.isArray(room.participants) && room.participants.includes(aid)) {
+              this.emitObserver('room.updated', serializeRoomForUi(this, room));
+            }
+          }
+        }
+      }
+    }
+    return prunedCount;
   }
 
   unregisterEventSubscription(agentId, id) {
@@ -747,15 +868,42 @@ export class SwitchboardStore extends EventEmitter {
     }
   }
 
-  getAgentEventModes(agentId) {
+  getAgentSubscriptionInfo(agentId) {
+    this.pruneExpiredSubscriptions(agentId, { emit: false });
     const map = this.eventSubscriptions.get(agentId);
-    if (!map || map.size === 0) return [];
-    return Array.from(new Set(Array.from(map.values()).map((s) => s.mode)));
+    if (!map || map.size === 0) {
+      return { subscribed: false, modes: [], scope: null, rooms: null, expiresAt: null };
+    }
+    const subs = Array.from(map.values());
+    const modes = Array.from(new Set(subs.map((s) => s.mode)));
+    const hasWholeInbox = subs.some((s) => !s.roomFilter);
+    const rooms = hasWholeInbox
+      ? null
+      : Array.from(new Set(subs.map((s) => s.roomFilter).filter(Boolean)));
+    const maxExpMs = Math.max(...subs.map((s) => s.expiresAtMs || 0));
+    return {
+      subscribed: true,
+      modes,
+      scope: hasWholeInbox ? 'inbox' : 'room',
+      rooms,
+      expiresAt: maxExpMs > 0 ? new Date(maxExpMs).toISOString() : null
+    };
+  }
+
+  isAgentSubscribedToRoom(agentId, roomId = null) {
+    const info = this.getAgentSubscriptionInfo(agentId);
+    if (!info.subscribed) return false;
+    if (info.scope === 'inbox') return true;
+    if (!roomId) return false;
+    return Array.isArray(info.rooms) && info.rooms.includes(roomId);
+  }
+
+  getAgentEventModes(agentId) {
+    return this.getAgentSubscriptionInfo(agentId).modes;
   }
 
   hasActiveEventSubscription(agentId) {
-    const map = this.eventSubscriptions.get(agentId);
-    return Boolean(map && map.size > 0);
+    return this.getAgentSubscriptionInfo(agentId).subscribed;
   }
 
   verifyAgentBearerToken(rawToken) {
@@ -809,8 +957,14 @@ export class SwitchboardStore extends EventEmitter {
     const agent = this.agents.get(agentId);
     if (!agent) return 'offline';
     if (agent.binding === 'a2a-http') return agent.endpointUrl ? 'connected' : 'offline';
-    if (this.hasActiveEventSubscription(agentId)) return 'subscribed';
-    return agent.status === 'online' ? 'connected' : 'offline';
+    if (this.hasActiveEventSubscription(agentId) || this.isAgentListening(agentId)) return 'listening';
+    if (agent.status === 'online') {
+      const seenMs = Date.parse(agent.lastSeenAt || agent.registeredAt || '');
+      if (Number.isFinite(seenMs) && Date.now() - seenMs <= AGENT_CONNECTED_TTL_MS) {
+        return 'connected';
+      }
+    }
+    return 'offline';
   }
 
   recordAgentToolCall(agentId, { toolVersion = null } = {}) {
@@ -913,10 +1067,14 @@ export class SwitchboardStore extends EventEmitter {
     return this.agents.get(agentId) || null;
   }
 
-  listAgents({ ownerUid = null } = {}) {
+  listAgents({ ownerUid = null, provider = null } = {}) {
     let list = Array.from(this.agents.values());
     if (ownerUid) {
       list = list.filter((a) => a.simulated || !a.ownerUid || a.ownerUid === ownerUid || a.ownerUid === 'local-operator');
+    }
+    if (typeof provider === 'string' && provider.trim()) {
+      const wantProvider = provider.trim().toLowerCase();
+      list = list.filter((a) => String(a.provider || '').trim().toLowerCase() === wantProvider);
     }
     return list.map((a) => this.serializeAgent(a));
   }
@@ -990,8 +1148,11 @@ export class SwitchboardStore extends EventEmitter {
     const gatedSkills = Array.isArray(agent.policy?.requireApprovalSkills)
       ? agent.policy.requireApprovalSkills
       : [];
-    const eventModes = this.getAgentEventModes(agent.id);
-    const subscribed = eventModes.length > 0;
+    const subInfo = this.getAgentSubscriptionInfo(agent.id);
+    const eventModes = subInfo.modes;
+    const subscribed = subInfo.subscribed;
+    const listening = subscribed || this.isAgentListening(agent.id);
+    const reachable = listening || (agent.binding === 'a2a-http' && Boolean(agent.endpointUrl));
     const presence = this.getAgentPresence(agent.id);
     const deliveryMode = agent.binding === 'a2a-http'
       ? `a2a-v${agent.a2aVersion || '1.0'}`
@@ -1011,6 +1172,11 @@ export class SwitchboardStore extends EventEmitter {
       deliveryMode,
       eventModes,
       subscribed,
+      listening,
+      reachable,
+      subscriptionScope: subInfo.scope,
+      subscriptionRooms: subInfo.rooms,
+      subscriptionExpiresAt: subInfo.expiresAt,
       status: agent.status,
       presence,
       ready: Boolean(agent.lastToolCallAt || subscribed || agent.binding === 'a2a-http' || agent.simulated),
@@ -1164,8 +1330,10 @@ export class SwitchboardStore extends EventEmitter {
   }
 
   /**
-   * V3: Records a lightweight non-turn-consuming agent progress heartbeat on the Room.
+   * V3.1: Records a lightweight non-turn-consuming agent progress heartbeat on the Room.
    * Never increments turnCount, never wakes peer inbox, and never closes open tasks.
+   * Transitions any open inbound SUBMITTED task for this agent on the Room to WORKING
+   * because an explicit progress update proves active work.
    */
   recordRoomProgress(roomId, agentId, text) {
     const room = this.contexts.get(roomId);
@@ -1184,13 +1352,23 @@ export class SwitchboardStore extends EventEmitter {
     if (agent) {
       agent.lastSeenAt = now;
     }
+    for (const raw of this.tasks.values()) {
+      const task = this.checkTaskExpiration(raw);
+      if (!task || task.contextId !== roomId || task.toAgent !== agentId) continue;
+      if (task.status.state !== TASK_STATE.SUBMITTED || task.pendingApproval) continue;
+      if (!task.deliveredAt) task.deliveredAt = now;
+      if (!task.readAt) task.readAt = now;
+      if (!task.workingAt) task.workingAt = now;
+      this.updateTaskStatus(task.id, TASK_STATE.WORKING);
+    }
     this.persistRoom(room);
     this.emitObserver('room.updated', serializeRoomForUi(this, room));
     return { agentId, ...entry };
   }
 
   /**
-   * V1: Records when an inbound A2A task was actually delivered/seen by its recipient agent.
+   * Records when an inbound task notification was delivered to the recipient
+   * (pushed over an active SEP-3415 stream/webhook or accepted by an A2A endpoint).
    */
   markTaskDelivered(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
     const task = this.tasks.get(taskId);
@@ -1207,6 +1385,32 @@ export class SwitchboardStore extends EventEmitter {
     task.updatedAt = at;
     this.persistTask(task);
     if (emit && firstDelivery && room) {
+      this.emitObserver('room.updated', serializeRoomForUi(this, room));
+    }
+    return task;
+  }
+
+  /**
+   * Records when the recipient agent actually read the Room containing this task.
+   * Distinct from `working` (which requires an explicit progress/work signal).
+   */
+  markTaskRead(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
+    const task = this.tasks.get(taskId);
+    if (!task) return null;
+    const room = this.contexts.get(task.contextId);
+    const firstRead = !task.readAt;
+    if (!task.deliveredAt) task.deliveredAt = at;
+    if (firstRead) task.readAt = at;
+    if (typeof rev === 'number') {
+      task.readRev = rev;
+      if (task.deliveredRev === null || task.deliveredRev === undefined) task.deliveredRev = rev;
+    } else if (task.readRev === null || task.readRev === undefined) {
+      task.readRev = room?.revision ?? null;
+    }
+    task.seenAt = at;
+    task.updatedAt = at;
+    this.persistTask(task);
+    if (emit && firstRead && room) {
       this.emitObserver('room.updated', serializeRoomForUi(this, room));
     }
     return task;
@@ -1302,12 +1506,13 @@ export class SwitchboardStore extends EventEmitter {
     return ctx;
   }
 
-  evaluateGuardrails({ fromAgentId, toAgent, message, context, skill }) {
+  evaluateGuardrails({ fromAgentId, toAgent, message, context, skill, dryRun = false }) {
     const text = extractMessageText(message);
     const payloadSize = Buffer.byteLength(JSON.stringify(message || {}), 'utf8');
     if (payloadSize > this.settings.maxPayloadBytes) {
       return {
         decision: 'deny',
+        guardrailKind: 'payload_limit',
         code: -32602,
         reason: `Payload size (${payloadSize}B) exceeds broker limit (${this.settings.maxPayloadBytes}B).`
       };
@@ -1317,6 +1522,7 @@ export class SwitchboardStore extends EventEmitter {
     if (Array.isArray(policy.denyFrom) && policy.denyFrom.includes(fromAgentId)) {
       return {
         decision: 'deny',
+        guardrailKind: 'policy',
         code: -32003,
         reason: `Policy denied: '${fromAgentId}' is blocked from messaging '${toAgent.id}'.`
       };
@@ -1328,58 +1534,70 @@ export class SwitchboardStore extends EventEmitter {
     ) {
       return {
         decision: 'deny',
+        guardrailKind: 'policy',
         code: -32003,
         reason: `Policy denied: '${fromAgentId}' is not in '${toAgent.id}' allowlist [${policy.allowFrom.join(', ')}].`
       };
     }
 
-    if (context.halted) {
+    if (context?.halted) {
+      const isMaxTurnsHalt = /^Max turn budget reached \(\d+\/\d+\)$/.test(context.haltedReason || '');
       return {
         decision: 'halt',
+        guardrailKind: isMaxTurnsHalt ? 'max_turns' : 'halted',
         code: -32010,
         reason: `Circuit breaker open on context ${context.id}: ${context.haltedReason}`
       };
     }
-    if (context.turnCount >= context.maxTurns) {
-      context.halted = true;
-      context.haltedReason = `Max turn budget reached (${context.maxTurns}/${context.maxTurns})`;
-      this.persist();
-      this.emitObserver('guardrail.tripped', {
-        type: 'max_turns',
-        contextId: context.id,
-        fromAgent: fromAgentId,
-        toAgent: toAgent.id,
-        reason: context.haltedReason
-      });
+    if (context && context.turnCount >= context.maxTurns) {
+      const reason = `Max turn budget reached (${context.maxTurns}/${context.maxTurns})`;
+      if (!dryRun) {
+        context.halted = true;
+        context.haltedReason = reason;
+        this.persist();
+        this.emitObserver('guardrail.tripped', {
+          type: 'max_turns',
+          contextId: context.id,
+          fromAgent: fromAgentId,
+          toAgent: toAgent.id,
+          reason
+        });
+      }
       return {
         decision: 'halt',
+        guardrailKind: 'max_turns',
         code: -32010,
-        reason: context.haltedReason
+        reason
       };
     }
 
     const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ');
     const isPoliteClosing = POLITE_LOOP_PATTERNS.some((re) => re.test(normalized));
-    const priorPolite = context.recentFingerprints.filter((f) => f.isPoliteClosing).length;
-    const repeatedSame = context.recentFingerprints.filter((f) => f.text === normalized && normalized.length > 0).length;
+    const recentFingerprints = Array.isArray(context?.recentFingerprints) ? context.recentFingerprints : [];
+    const priorPolite = recentFingerprints.filter((f) => f.isPoliteClosing).length;
+    const repeatedSame = recentFingerprints.filter((f) => f.text === normalized && normalized.length > 0).length;
 
     if (repeatedSame >= 2 || (isPoliteClosing && priorPolite >= 1)) {
-      context.halted = true;
-      context.haltedReason = repeatedSame >= 2
+      const reason = repeatedSame >= 2
         ? 'Loop breaker tripped: identical message repeated across turns.'
         : 'Loop breaker tripped: detected polite closing ping-pong between agents.';
-      this.persist();
-      this.emitObserver('guardrail.tripped', {
-        type: 'loop_detected',
-        contextId: context.id,
-        fromAgent: fromAgentId,
-        toAgent: toAgent.id,
-        reason: context.haltedReason
-      });
+      if (!dryRun && context) {
+        context.halted = true;
+        context.haltedReason = reason;
+        this.persist();
+        this.emitObserver('guardrail.tripped', {
+          type: 'loop_detected',
+          contextId: context.id,
+          fromAgent: fromAgentId,
+          toAgent: toAgent.id,
+          reason
+        });
+      }
       return {
         decision: 'halt',
+        guardrailKind: 'loop_detected',
         code: -32011,
-        reason: context.haltedReason
+        reason
       };
     }
 
@@ -1479,6 +1697,9 @@ export class SwitchboardStore extends EventEmitter {
       cancelState: null,
       deliveredAt: null,
       deliveredRev: null,
+      readAt: null,
+      readRev: null,
+      workingAt: null,
       seenAt: null,
       repliedAt: null,
       createdAt: now,
@@ -1649,6 +1870,9 @@ export class SwitchboardStore extends EventEmitter {
       timestamp: now
     };
     task.updatedAt = now;
+    if (state === TASK_STATE.WORKING && !task.workingAt) {
+      task.workingAt = now;
+    }
     if (state === TASK_STATE.COMPLETED && !task.repliedAt) {
       task.repliedAt = now;
     }
@@ -1728,6 +1952,8 @@ export class SwitchboardStore extends EventEmitter {
       history = historyLength === 0 ? [] : task.history.slice(-historyLength);
     }
     const ctx = this.contexts.get(task.contextId);
+    const deliveryState = computeTaskDeliveryState(task);
+    const approvedByHuman = Boolean(task.approvalReceipt?.decision === 'approved');
     return {
       id: task.id,
       contextId: task.contextId,
@@ -1736,6 +1962,8 @@ export class SwitchboardStore extends EventEmitter {
       history,
       metadata: {
         ...task.metadata,
+        deliveryState,
+        ...(approvedByHuman ? { approvedByHuman: true } : {}),
         turnCount: ctx?.turnCount ?? 0,
         maxTurns: ctx?.maxTurns ?? this.settings.defaultMaxTurns,
         ...(ctx ? { roomRevision: ctx.revision || 0, paused: Boolean(ctx.paused) } : {}),
@@ -1745,6 +1973,9 @@ export class SwitchboardStore extends EventEmitter {
         ...(task.cancelState ? { cancelState: task.cancelState } : {}),
         ...(task.deliveredAt ? { deliveredAt: task.deliveredAt } : {}),
         ...(typeof task.deliveredRev === 'number' ? { deliveredRev: task.deliveredRev } : {}),
+        ...(task.readAt ? { readAt: task.readAt } : {}),
+        ...(typeof task.readRev === 'number' ? { readRev: task.readRev } : {}),
+        ...(task.workingAt ? { workingAt: task.workingAt } : {}),
         ...(task.seenAt ? { seenAt: task.seenAt } : {}),
         ...(task.repliedAt ? { repliedAt: task.repliedAt } : {})
       }
@@ -1753,6 +1984,7 @@ export class SwitchboardStore extends EventEmitter {
 
   serializeTaskForUi(task) {
     const ctx = this.contexts.get(task.contextId);
+    const deliveryState = computeTaskDeliveryState(task);
     return {
       ...this.serializeA2ATask(task),
       fromAgent: task.fromAgent,
@@ -1764,9 +1996,14 @@ export class SwitchboardStore extends EventEmitter {
       clientRequestId: task.clientRequestId,
       pendingApproval: task.pendingApproval,
       approvalReceipt: task.approvalReceipt,
+      approvedByHuman: Boolean(task.approvalReceipt?.decision === 'approved'),
       cancelState: task.cancelState,
+      deliveryState,
       deliveredAt: task.deliveredAt || null,
       deliveredRev: typeof task.deliveredRev === 'number' ? task.deliveredRev : null,
+      readAt: task.readAt || null,
+      readRev: typeof task.readRev === 'number' ? task.readRev : null,
+      workingAt: task.workingAt || null,
       seenAt: task.seenAt || null,
       repliedAt: task.repliedAt || null,
       remoteTaskId: task.metadata?.remoteTaskId || null,
@@ -2374,25 +2611,247 @@ export class SwitchboardStore extends EventEmitter {
     this.emit('observer', { event, data, timestamp: new Date().toISOString() });
   }
 
-  listOpenRoomsForAgent(agentId, { ownerUid = null } = {}) {
+  summarizeRoomForAgent(room, agentId, { baseUrl = '' } = {}) {
+    ensureRoomFields(room);
+    const origin = String(baseUrl || '').replace(/\/$/, '');
+    const studioUrl = origin
+      ? `${origin}/#room/${encodeURIComponent(room.id)}`
+      : `#room/${encodeURIComponent(room.id)}`;
+    const seenRevision = room.agentSeenRevision?.[agentId] || 0;
+    const actionableTypes = new Set([
+      'room.turn',
+      'human.steer',
+      'human.decide',
+      'human.question_answered',
+      'human.approval_resolved',
+      'artifact.proposed',
+      'artifact.rejected',
+      'artifact.invalidated',
+      'brief.updated'
+    ]);
+    const unreadEvents = (room.events || []).filter(
+      (ev) => ev.rev > seenRevision && ev.authorId !== agentId && actionableTypes.has(ev.type)
+    );
+    const unreadCount = unreadEvents.length;
+    const latestUnread = unreadEvents.length > 0 ? unreadEvents[unreadEvents.length - 1] : null;
+    const unreadPreview = latestUnread
+      ? {
+          rev: latestUnread.rev,
+          type: latestUnread.type,
+          from: latestUnread.authorRole === 'human_operator' ? 'human-operator' : (latestUnread.authorId || 'system'),
+          ...(latestUnread.payload?.messageId ? { messageId: latestUnread.payload.messageId } : {}),
+          text: String(
+            latestUnread.payload?.text ||
+            latestUnread.payload?.answer ||
+            latestUnread.payload?.reason ||
+            latestUnread.payload?.goal ||
+            ''
+          ).replace(/\s+/g, ' ').trim().slice(0, 160)
+        }
+      : null;
+
+    const whoseTurn = this.getRoomWaitingOn(room);
+    const participants = Array.isArray(room.participants) ? [...room.participants] : [];
+    const peer = participants.find((p) => p !== agentId) || null;
+    const peerAgent = peer ? this.agents.get(peer) : null;
+    const peerPresence = peer ? this.getAgentPresence(peer) : 'offline';
+    const peerListening = Boolean(peer && (this.isAgentSubscribedToRoom(peer, room.id) || this.isAgentListening(peer)));
+    const peerReachable = Boolean(peer && (peerListening || (peerAgent?.binding === 'a2a-http' && peerAgent?.endpointUrl)));
+
+    const roomTasks = Array.from(this.tasks.values())
+      .map((t) => this.checkTaskExpiration(t))
+      .filter((t) => t && t.contextId === room.id)
+      .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+    const latestOpenTask = roomTasks.find((t) => OPEN_STATES.has(t.status.state)) || null;
+    const latestTask = latestOpenTask || roomTasks[0] || null;
+
+    let deliveryState = 'idle';
+    if (room.paused || room.pendingHumanQuestion) {
+      deliveryState = 'waiting_for_human';
+    } else if (latestTask) {
+      deliveryState = computeTaskDeliveryState(latestTask);
+    }
+
+    const refIso = latestOpenTask?.createdAt || latestUnread?.createdAt || room.updatedAt || room.createdAt;
+    const refMs = Date.parse(refIso || '');
+    const waitingSeconds = Number.isFinite(refMs) ? Math.max(0, Math.floor((Date.now() - refMs) / 1000)) : 0;
+
+    const turnCount = room.turnCount ?? 0;
+    const maxTurns = room.maxTurns ?? this.settings.defaultMaxTurns;
+    const turnsRemaining = Math.max(0, maxTurns - turnCount);
+    const openBoardItemsCount =
+      (room.board?.decisions || []).filter((d) => d.status === 'proposed').length +
+      (room.board?.disputes || []).filter((q) => q.status === 'open').length;
+
+    let nudge = null;
+    if (
+      peer &&
+      whoseTurn === peer &&
+      peerAgent?.binding !== 'a2a-http' &&
+      (!peerListening || ((deliveryState === 'queued' || deliveryState === 'delivered') && waitingSeconds >= 30))
+    ) {
+      nudge = {
+        needed: true,
+        reason: !peerListening
+          ? `${peer} is not currently listening for push events (presence: ${peerPresence}).`
+          : `${peer} has not read or started working on the message after ${waitingSeconds}s (${deliveryState}).`,
+        copyPastePrompt: `Check your OpenBoardroom inbox and reply in room ${room.id}: call read_room({ room: "${room.id}" }) then send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`
+      };
+    }
+
+    const pendingArtifactProposal = room.artifactProposal
+      ? {
+          proposedBy: room.artifactProposal.proposedBy,
+          status: room.artifactProposal.artifact?.status || 'done',
+          answer: String(room.artifactProposal.artifact?.answer || '').slice(0, 160),
+          awaitingYourDecision: room.artifactProposal.proposedBy !== agentId
+        }
+      : null;
+
+    let nextAction;
+    if (room.paused) {
+      nextAction = 'Conversation is paused by the human operator; wait for room.resumed.';
+    } else if (deliveryState === 'waiting_for_approval') {
+      nextAction = `Awaiting web-only human approval at ${studioUrl}.`;
+    } else if (room.pendingHumanQuestion) {
+      nextAction = `Awaiting human answer to "${room.pendingHumanQuestion.question}" at ${studioUrl}.`;
+    } else if (pendingArtifactProposal?.awaitingYourDecision) {
+      nextAction = `Review closing proposal from ${pendingArtifactProposal.proposedBy} and call finish({ room: "${room.id}", outcome: "accept" | "reject" }).`;
+    } else if (whoseTurn === agentId || unreadCount > 0) {
+      nextAction = `Call read_room({ room: "${room.id}", fromRevision: ${seenRevision} }) and reply via send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`;
+    } else if (turnsRemaining === 0) {
+      nextAction = `Turn budget reached (${turnCount}/${maxTurns}). Call finish({ room: "${room.id}", outcome: "propose", artifact }) or extend turns.`;
+    } else if (nudge?.needed) {
+      nextAction = `${nudge.reason} Offer the user the copy-paste nudge to wake ${peer}.`;
+    } else if (whoseTurn === peer) {
+      nextAction = `Waiting on ${peer} (${deliveryState}, ${peerListening ? 'listening' : peerPresence}).`;
+    } else {
+      nextAction = openBoardItemsCount === 0 && turnCount >= 2
+        ? `All Board items settled — call finish({ room: "${room.id}", outcome: "propose", artifact }) if goal is met, or send() to continue.`
+        : `Call send({ room: "${room.id}", message: "..." }) to continue.`;
+    }
+
+    return {
+      room: room.id,
+      goal: room.brief?.goal || '',
+      doneWhen: room.brief?.done_when || '',
+      revision: room.revision || 0,
+      seenRevision,
+      unreadCount: unreadEvents.length,
+      ...(unreadPreview ? { unreadPreview } : {}),
+      whoseTurn,
+      waitingOn: whoseTurn,
+      waitingSeconds,
+      deliveryState,
+      turnCount,
+      maxTurns,
+      turnsRemaining,
+      openBoardItemsCount,
+      paused: Boolean(room.paused),
+      halted: Boolean(room.halted),
+      pendingArtifactProposal,
+      pendingApproval: Boolean(latestOpenTask?.pendingApproval),
+      participants,
+      peer,
+      peerPresence,
+      peerListening,
+      peerReachable,
+      ...(nudge ? { nudge } : {}),
+      nextAction,
+      resourceUri: `room://${encodeURIComponent(room.id)}`,
+      studioUrl,
+      updatedAt: room.updatedAt
+    };
+  }
+
+  findActiveConversation(agentA, agentB, { ownerUid = null } = {}) {
+    if (!agentA || !agentB || agentA === agentB) return null;
+    const candidates = [];
+    for (const room of this.contexts.values()) {
+      if (!room || room.closed) continue;
+      const participants = Array.isArray(room.participants) ? room.participants : [];
+      if (!participants.includes(agentA) || !participants.includes(agentB)) continue;
+      const isSameOwner = !room.ownerUid || room.ownerUid === 'local-operator' || (ownerUid && room.ownerUid === ownerUid);
+      if (!isSameOwner && !participants.includes(agentA)) continue;
+      candidates.push(room);
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => {
+      const aDirect = (a.participants?.length || 0) === 2 ? 0 : 1;
+      const bDirect = (b.participants?.length || 0) === 2 ? 0 : 1;
+      if (aDirect !== bDirect) return aDirect - bDirect;
+      return new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
+    });
+    return candidates[0];
+  }
+
+  listOpenRoomsForAgent(agentId, { ownerUid = null, baseUrl = '' } = {}) {
     const out = [];
     for (const room of this.contexts.values()) {
       if (room.closed) continue;
       const isParticipant = Array.isArray(room.participants) && room.participants.includes(agentId);
       const isSameOwner = !room.ownerUid || room.ownerUid === 'local-operator' || (ownerUid && room.ownerUid === ownerUid);
       if (!isParticipant && !isSameOwner) continue;
-      out.push({
-        room: room.id,
-        goal: room.brief?.goal || '',
-        doneWhen: room.brief?.done_when || '',
-        revision: room.revision || 0,
-        paused: Boolean(room.paused),
-        participants: Array.isArray(room.participants) ? [...room.participants] : [],
-        updatedAt: room.updatedAt
-      });
+      out.push(this.summarizeRoomForAgent(room, agentId, { baseUrl }));
     }
     out.sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
     return out;
+  }
+
+  buildAgentInbox(agentId, { ownerUid = null, baseUrl = '', includeAll = false } = {}) {
+    const rooms = this.listOpenRoomsForAgent(agentId, { ownerUid, baseUrl });
+    const needsYourAttention = [];
+    const waitingOnPeer = [];
+    const waitingOnHuman = [];
+
+    for (const item of rooms) {
+      if (item.paused || item.pendingApproval || item.whoseTurn === 'human' || item.deliveryState === 'waiting_for_approval' || item.deliveryState === 'waiting_for_human') {
+        waitingOnHuman.push(item);
+      } else if (
+        item.whoseTurn === agentId ||
+        item.unreadCount > 0 ||
+        item.pendingArtifactProposal?.awaitingYourDecision
+      ) {
+        needsYourAttention.push(item);
+      } else if (item.whoseTurn && item.whoseTurn !== agentId) {
+        waitingOnPeer.push(item);
+      } else if (includeAll) {
+        waitingOnPeer.push(item);
+      }
+    }
+
+    const selfAgent = this.agents.get(agentId);
+    const selfInfo = selfAgent ? this.serializeAgent(selfAgent) : null;
+    const you = {
+      id: agentId,
+      presence: selfInfo?.presence || this.getAgentPresence(agentId),
+      subscribed: Boolean(selfInfo?.subscribed),
+      listening: Boolean(selfInfo?.listening),
+      subscriptionScope: selfInfo?.subscriptionScope || null,
+      deliveryMode: selfInfo?.deliveryMode || 'mcp-2026-07-28'
+    };
+
+    const recommendedSubscription = !you.subscribed || you.subscriptionScope !== 'inbox'
+      ? {
+          recommended: true,
+          reason: !you.subscribed
+            ? 'You have no active SEP-3415 event subscription — new messages will queue until you subscribe or check inbox().'
+            : 'Your subscription is filtered to a single Room — subscribe to your whole inbox (no room filter) so new conversations wake you automatically.',
+          method: 'events/stream',
+          params: { name: 'agent.message.received' }
+        }
+      : { recommended: false, status: 'whole_inbox_subscribed' };
+
+    return {
+      you,
+      totalOpenRooms: rooms.length,
+      unreadRoomCount: needsYourAttention.length,
+      needsYourAttention,
+      waitingOnPeer,
+      waitingOnHuman,
+      recommendedSubscription,
+      openRooms: rooms
+    };
   }
 
   joinRoomByInviteCode(code, agentId) {

@@ -68,7 +68,7 @@ const MIME_TYPES = {
 
 export function createSwitchboardServer({
   signingSecret = process.env.SWITCHBOARD_SECRET,
-  defaultMaxTurns = 6,
+  defaultMaxTurns = 12,
   connectDemoAgents = false,
   persistencePath = null,
   persistence: customPersistence = null,

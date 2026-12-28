@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   INTERRUPTED_STATES,
   ROLE,
@@ -490,20 +491,22 @@ export class RoomRunner {
       boardOpsApplied = boardRes.applied;
     }
 
+    const replyMessageId = `msg_${crypto.randomBytes(6).toString('hex')}`;
     const turnEv = appendRoomEvent(this.store, room, {
       type: 'room.turn',
       authorId: task.toAgent,
       authorRole: 'agent',
       payload: {
+        messageId: replyMessageId,
         taskId: task.id,
         toAgent: this.pickNextPushParticipant(room, { excludeId: task.toAgent }),
         text: replyText,
-        message: replyText,
         expectReply: directive.expectReply,
         artifactCount: task.artifacts?.length || 0,
         ...(boardOpsApplied.length ? { boardOpsApplied } : {})
       }
     });
+    task.metadata = { ...(task.metadata || {}), replyTurnRecorded: true, replyMessageId, replyRoomRev: turnEv.rev };
     room.liveLastSpeaker = task.toAgent;
 
     // Wake any MCP 2026-07-28 SEP-3415 subscribers participating in this Room
@@ -516,6 +519,8 @@ export class RoomRunner {
           roomId: room.id,
           rev: turnEv.rev,
           taskId: task.id,
+          messageId: replyMessageId,
+          turnsRemaining: Math.max(0, (room.maxTurns ?? 0) - (room.turnCount ?? 0)),
           fromAgent: task.toAgent,
           text: replyText
         });

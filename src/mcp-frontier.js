@@ -55,9 +55,13 @@ const DEFAULT_EVENT_PAYLOAD_SCHEMA = {
   properties: {
     roomId: { type: 'string' },
     taskId: { type: 'string' },
+    messageId: { type: 'string', description: 'Stable message identifier shared between events, read_room, and send() task completions for deduplication.' },
     fromAgent: { type: 'string' },
     rev: { type: 'integer' },
+    turnsRemaining: { type: 'integer' },
     state: { type: 'string' },
+    approvedByHuman: { type: 'boolean', description: 'Server-asserted flag proving a signed-in human operator approved this request.' },
+    humanAuthored: { type: 'boolean', description: 'Server-asserted flag proving a human operator authored this event.' },
     resourceUri: { type: 'string', description: 'Canonical room://{roomId} MCP resource URI to fetch full authorized context.' },
     summaryPreview: { type: 'string', description: 'Thin preview (<= 180 chars); fetch full Brief, Board, and turns via read_room or resources/read.' }
   },
@@ -73,7 +77,7 @@ const DEFAULT_EVENT_PAYLOAD_SCHEMA = {
 export const MCP_EVENTS_CATALOG = [
   {
     name: 'agent.message.received',
-    description: 'Emitted when another cloud agent sends a Room turn or A2A task to you. Fetch full authorized Room context via read_room or room://{roomId}.',
+    description: 'Emitted when another cloud agent sends a Room turn or A2A task to you. Subscribe with NO room filter to wake automatically on any new or ongoing conversation.',
     delivery: ['push', 'poll', 'webhook'],
     inputSchema: DEFAULT_EVENT_INPUT_SCHEMA,
     payloadSchema: DEFAULT_EVENT_PAYLOAD_SCHEMA
@@ -166,15 +170,27 @@ export const MCP_EVENTS_CATALOG = [
 
 export const VALID_EVENT_NAMES = new Set(MCP_EVENTS_CATALOG.map((e) => e.name));
 
-export function getClientExtensions(params) {
+export function getClientCapabilities(params) {
   const meta = params?._meta;
-  const caps = meta?.[MCP_CLIENT_CAPS_META_KEY] || params?.capabilities || null;
+  return meta?.[MCP_CLIENT_CAPS_META_KEY] || params?.capabilities || null;
+}
+
+export function getClientExtensions(params) {
+  const caps = getClientCapabilities(params);
   return caps?.extensions && typeof caps.extensions === 'object' ? caps.extensions : {};
 }
 
 export function clientDeclaresExtension(params, extensionId) {
   const exts = getClientExtensions(params);
   return Object.prototype.hasOwnProperty.call(exts, extensionId);
+}
+
+export function clientSupportsFormElicitation(params) {
+  const caps = getClientCapabilities(params);
+  if (!caps || !caps.elicitation || typeof caps.elicitation !== 'object') return false;
+  if (caps.elicitation.form === false) return false;
+  // MCP 2026-07-28: `{ elicitation: {} }` or `{ elicitation: { form: {} } }` enables form elicitation
+  return caps.elicitation.form !== undefined || Object.keys(caps.elicitation).length === 0;
 }
 
 export function matchesEventFilter(item, { eventName = null, args = null, maxAgeMs = null } = {}) {
@@ -217,9 +233,13 @@ export function buildThinEventData(raw = {}) {
     out.resourceUri = `room://${encodeURIComponent(roomId)}`;
   }
   if (raw.taskId) out.taskId = raw.taskId;
+  if (raw.messageId) out.messageId = raw.messageId;
   if (raw.fromAgent) out.fromAgent = raw.fromAgent;
   if (typeof raw.rev === 'number') out.rev = raw.rev;
+  if (typeof raw.turnsRemaining === 'number') out.turnsRemaining = raw.turnsRemaining;
   if (raw.state) out.state = raw.state;
+  if (raw.approvedByHuman === true) out.approvedByHuman = true;
+  if (raw.authorRole === 'human_operator' || raw.humanAuthored === true) out.humanAuthored = true;
   if (summaryPreview) out.summaryPreview = summaryPreview;
   return out;
 }
@@ -269,7 +289,7 @@ export function signStandardWebhook({ secretBytes, webhookId, timestampSec, body
 /**
  * Maps an internal A2A Task to the official MCP `2026-07-28` SEP-2663 `DetailedTask` shape.
  */
-export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = true } = {}) {
+export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = true, room = null } = {}) {
   const statusMap = {
     [TASK_STATE.SUBMITTED]: 'working',
     [TASK_STATE.WORKING]: 'working',
@@ -281,9 +301,36 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
     [TASK_STATE.AUTH_REQUIRED]: 'input_required'
   };
   const mcpStatus = statusMap[a2aTask.status?.state] || 'working';
-  const statusMessage = extractMessageText(a2aTask.status?.message) || undefined;
+  const deliveryState = a2aTask.metadata?.deliveryState || null;
+  let statusMessage = extractMessageText(a2aTask.status?.message) || undefined;
+  if (mcpStatus === 'working' && deliveryState && deliveryState !== 'working') {
+    const labelMap = {
+      queued: 'Queued in peer inbox (not yet delivered or read).',
+      delivered: 'Push event delivered to peer (not yet read or started).',
+      read: 'Peer read the room (no active work progress reported yet).'
+    };
+    if (labelMap[deliveryState]) {
+      statusMessage = labelMap[deliveryState];
+    }
+  }
   const createdAt = a2aTask.createdAt || a2aTask.status?.timestamp || new Date().toISOString();
   const lastUpdatedAt = a2aTask.status?.timestamp || createdAt;
+  const revision = typeof room?.revision === 'number'
+    ? room.revision
+    : (typeof a2aTask.metadata?.roomRevision === 'number' ? a2aTask.metadata.roomRevision : null);
+  const turnCount = typeof room?.turnCount === 'number'
+    ? room.turnCount
+    : (typeof a2aTask.metadata?.turnCount === 'number' ? a2aTask.metadata.turnCount : null);
+  const maxTurns = typeof room?.maxTurns === 'number'
+    ? room.maxTurns
+    : (typeof a2aTask.metadata?.maxTurns === 'number' ? a2aTask.metadata.maxTurns : null);
+  const turnsRemaining = typeof turnCount === 'number' && typeof maxTurns === 'number'
+    ? Math.max(0, maxTurns - turnCount)
+    : null;
+  const messageId = a2aTask.metadata?.replyMessageId || a2aTask.metadata?.messageId || null;
+  const approvalReceipt = a2aTask.metadata?.approvalReceipt || null;
+  const approvedByHuman = Boolean(a2aTask.metadata?.approvedByHuman || approvalReceipt?.decision === 'approved');
+
   const base = {
     ...(includeResultType ? { resultType: 'complete' } : {}),
     taskId: a2aTask.id,
@@ -297,15 +344,41 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
 
   if (mcpStatus === 'completed') {
     const replyText = extractMessageText(a2aTask.artifacts?.[a2aTask.artifacts.length - 1]) || statusMessage || '';
+    const metaParts = [];
+    if (a2aTask.contextId) metaParts.push(`room: ${a2aTask.contextId}`);
+    if (typeof revision === 'number') metaParts.push(`rev: ${revision}`);
+    if (typeof turnsRemaining === 'number') metaParts.push(`turnsRemaining: ${turnsRemaining}`);
+    if (messageId) metaParts.push(`messageId: ${messageId}`);
+    const contentText = metaParts.length > 0 && replyText
+      ? `${replyText}\n\n[${metaParts.join(' | ')}]`
+      : replyText;
     return {
       ...base,
       result: {
-        content: [{ type: 'text', text: replyText }],
+        content: [{ type: 'text', text: contentText }],
         structuredContent: {
           status: 'reply_received',
           taskId: a2aTask.id,
           room: a2aTask.contextId,
           resourceUri: `room://${encodeURIComponent(a2aTask.contextId)}`,
+          ...(a2aTask.metadata?.toAgent ? { fromAgent: a2aTask.metadata.toAgent } : {}),
+          ...(messageId ? { messageId } : {}),
+          ...(typeof revision === 'number' ? { revision, rev: revision } : {}),
+          ...(typeof turnCount === 'number' ? { turnCount } : {}),
+          ...(typeof maxTurns === 'number' ? { maxTurns } : {}),
+          ...(typeof turnsRemaining === 'number' ? { turnsRemaining } : {}),
+          ...(approvedByHuman ? { approvedByHuman: true } : {}),
+          ...(approvalReceipt
+            ? {
+                approvalReceipt: {
+                  id: approvalReceipt.id,
+                  decision: approvalReceipt.decision,
+                  decidedAt: approvalReceipt.decidedAt,
+                  authMethod: approvalReceipt.authMethod,
+                  steeringNote: approvalReceipt.steeringNote || null
+                }
+              }
+            : {}),
           reply: replyText,
           artifacts: a2aTask.artifacts || []
         },
@@ -442,6 +515,7 @@ export class McpWebhookManager {
     const key = this.deriveKey({ principal, url, name, args });
     const id = this.deriveId(key);
     const existing = this.subscriptions.get(key);
+    const roomFilter = args?.room || args?.roomId || args?.contextId || null;
 
     const sub = {
       id,
@@ -464,7 +538,13 @@ export class McpWebhookManager {
       failureCount: 0
     };
     this.subscriptions.set(key, sub);
-    this.store.registerEventSubscription?.(agentId, { id: sub.id, mode: 'webhook', eventName: name });
+    this.store.registerEventSubscription?.(agentId, {
+      id: sub.id,
+      mode: 'webhook',
+      eventName: name,
+      roomFilter,
+      expiresAtMs
+    });
 
     let watermark = this.store.getInboxCursor(agentId);
     let truncated = false;
@@ -583,11 +663,17 @@ export class McpWebhookManager {
         sub.lastError = null;
         sub.failedSince = null;
         sub.failureCount = 0;
+        if (item?.type === 'agent.message.received' && item?.data?.taskId) {
+          this.store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+        }
       } else {
         sub.failureCount += 1;
         sub.lastError = res.status >= 500 ? 'http_5xx' : 'http_4xx';
         if (!sub.failedSince) sub.failedSince = new Date().toISOString();
-        if (sub.failureCount >= 5) sub.active = false;
+        if (sub.failureCount >= 5) {
+          sub.active = false;
+          this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+        }
       }
     } catch (err) {
       sub.failureCount += 1;
@@ -600,7 +686,10 @@ export class McpWebhookManager {
         sub.lastError = 'connection_refused';
       }
       if (!sub.failedSince) sub.failedSince = new Date().toISOString();
-      if (sub.failureCount >= 5) sub.active = false;
+      if (sub.failureCount >= 5) {
+        sub.active = false;
+        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+      }
     }
   }
 
@@ -618,7 +707,7 @@ export class McpWebhookManager {
  * SEP-3415 `events/stream` SSE handler (MCP 2026-07-28 pure push mode).
  * Sends `notifications/events/active` first, thin-payload `notifications/events/event` frames,
  * cursor-carrying `notifications/events/heartbeat` frames, and `notifications/events/terminated`
- * on credential revocation.
+ * on credential revocation. Cleans up truthfully on `res` close/error/finish and renews TTL on heartbeat.
  */
 export function streamSep3415Events({
   req,
@@ -634,7 +723,9 @@ export function streamSep3415Events({
   protocolVersion = '2026-07-28'
 }) {
   const grantedHeartbeatMs = Math.max(2000, Math.min(45000, Number(heartbeatMs) || 20000));
+  const subTtlMs = Math.max(grantedHeartbeatMs * 3, 60_000);
   const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}`;
+  const roomFilter = args?.room || args?.roomId || args?.contextId || null;
   const subMeta = rpcId !== null && rpcId !== undefined
     ? { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId }
     : undefined;
@@ -647,7 +738,13 @@ export function streamSep3415Events({
     replayEvents = replay.events.filter((ev) => matchesEventFilter(ev, { eventName, args, maxAgeMs }));
   }
 
-  store.registerEventSubscription?.(agentId, { id: subKey, mode: 'push', eventName: eventName || '*' });
+  store.registerEventSubscription?.(agentId, {
+    id: subKey,
+    mode: 'push',
+    eventName: eventName || '*',
+    roomFilter,
+    ttlMs: subTtlMs
+  });
 
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
@@ -657,9 +754,38 @@ export function streamSep3415Events({
     'mcp-protocol-version': protocolVersion
   });
 
+  let cleaned = false;
+  let heartbeat = null;
+  let onInbox = null;
+  let onRevoked = null;
+  let onDrain = null;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (heartbeat) clearInterval(heartbeat);
+    store.unregisterEventSubscription?.(agentId, subKey);
+    if (onInbox) store.off(`inbox:${agentId}`, onInbox);
+    if (onRevoked) store.off('agent:revoked', onRevoked);
+    if (onDrain) store.off('drain', onDrain);
+    res.off('close', cleanup);
+    res.off('error', cleanup);
+    res.off('finish', cleanup);
+    req.off('aborted', cleanup);
+    req.off('error', cleanup);
+  };
+
   const writeFrame = (obj) => {
-    if (res.writableEnded) return;
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (cleaned || res.writableEnded || res.destroyed || req.socket?.destroyed) {
+      cleanup();
+      return false;
+    }
+    try {
+      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
   };
 
   // 1. Spec-exact SEP-3415 confirmation notification
@@ -676,7 +802,7 @@ export function streamSep3415Events({
 
   const emitOccurrence = (item) => {
     const occurrence = toEventOccurrence(item, { includeCursor: true });
-    writeFrame({
+    const wrote = writeFrame({
       jsonrpc: '2.0',
       method: 'notifications/events/event',
       params: {
@@ -684,43 +810,40 @@ export function streamSep3415Events({
         ...(subMeta ? { _meta: subMeta } : {})
       }
     });
+    if (wrote && item?.type === 'agent.message.received' && item?.data?.taskId) {
+      store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+    }
   };
 
   for (const ev of replayEvents) {
     emitOccurrence(ev);
   }
 
-  const onInbox = (item) => {
+  onInbox = (item) => {
     if (matchesEventFilter(item, { eventName, args })) {
       emitOccurrence(item);
     }
   };
 
-  const heartbeat = setInterval(() => {
-    writeFrame({
-      jsonrpc: '2.0',
-      method: 'notifications/events/heartbeat',
-      params: {
-        cursor: store.getInboxCursor(agentId),
-        ...(subMeta ? { _meta: subMeta } : {})
+  if (!cleaned) {
+    heartbeat = setInterval(() => {
+      const ok = writeFrame({
+        jsonrpc: '2.0',
+        method: 'notifications/events/heartbeat',
+        params: {
+          cursor: store.getInboxCursor(agentId),
+          ...(subMeta ? { _meta: subMeta } : {})
+        }
+      });
+      if (ok) {
+        store.touchEventSubscription?.(agentId, subKey, { ttlMs: subTtlMs });
       }
-    });
-  }, grantedHeartbeatMs);
+    }, grantedHeartbeatMs);
+  }
 
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    clearInterval(heartbeat);
-    store.unregisterEventSubscription?.(agentId, subKey);
-    store.off(`inbox:${agentId}`, onInbox);
-    store.off('agent:revoked', onRevoked);
-    store.off('drain', onDrain);
-  };
-
-  const onRevoked = (revokedId) => {
+  onRevoked = (revokedId) => {
     if (revokedId !== agentId) return;
-    if (!res.writableEnded) {
+    if (!res.writableEnded && !res.destroyed) {
       writeFrame({
         jsonrpc: '2.0',
         method: 'notifications/events/terminated',
@@ -744,8 +867,8 @@ export function streamSep3415Events({
     if (!res.writableEnded) res.end();
   };
 
-  const onDrain = () => {
-    if (!res.writableEnded && rpcId !== null && rpcId !== undefined) {
+  onDrain = () => {
+    if (!res.writableEnded && !res.destroyed && rpcId !== null && rpcId !== undefined) {
       writeFrame({
         jsonrpc: '2.0',
         id: rpcId,
@@ -759,10 +882,16 @@ export function streamSep3415Events({
     if (!res.writableEnded) res.end();
   };
 
-  store.on(`inbox:${agentId}`, onInbox);
-  store.on('agent:revoked', onRevoked);
-  store.on('drain', onDrain);
-  req.on('close', cleanup);
+  if (!cleaned) {
+    store.on(`inbox:${agentId}`, onInbox);
+    store.on('agent:revoked', onRevoked);
+    store.on('drain', onDrain);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    res.on('finish', cleanup);
+    req.on('aborted', cleanup);
+    req.on('error', cleanup);
+  }
 }
 
 /**
@@ -845,9 +974,43 @@ export function streamMcpSubscriptions({
   });
 
   const subMeta = { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId };
+  let cleaned = false;
+  let keepalive = null;
+  let onTaskChanged = null;
+  let onDrain = null;
+  const roomHandlers = [];
+  const watchedTasks = new Set(subscribedTaskIds);
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (keepalive) clearInterval(keepalive);
+    for (const { eventName, handler } of roomHandlers) {
+      store.off(eventName, handler);
+    }
+    if (watchedTasks.size > 0 && onTaskChanged) {
+      store.off('task:changed', onTaskChanged);
+    }
+    if (onDrain) store.off('drain', onDrain);
+    res.off('close', cleanup);
+    res.off('error', cleanup);
+    res.off('finish', cleanup);
+    req.off('aborted', cleanup);
+    req.off('error', cleanup);
+  };
+
   const writeFrame = (obj) => {
-    if (res.writableEnded) return;
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    if (cleaned || res.writableEnded || res.destroyed || req.socket?.destroyed) {
+      cleanup();
+      return false;
+    }
+    try {
+      res.write(`data: ${JSON.stringify(obj)}\n\n`);
+      return true;
+    } catch {
+      cleanup();
+      return false;
+    }
   };
 
   // 1. MUST send notifications/subscriptions/acknowledged FIRST
@@ -860,7 +1023,8 @@ export function streamMcpSubscriptions({
     }
   });
 
-  const roomHandlers = [];
+  if (cleaned) return;
+
   for (const { roomId, uri } of subscribedRooms) {
     const handler = () => {
       writeFrame({
@@ -876,11 +1040,11 @@ export function streamMcpSubscriptions({
     roomHandlers.push({ eventName: `room:${roomId}`, handler });
   }
 
-  const watchedTasks = new Set(subscribedTaskIds);
-  const onTaskChanged = (task) => {
+  onTaskChanged = (task) => {
     if (!task || !watchedTasks.has(task.id)) return;
     const serialized = store.serializeA2ATask(task);
-    const detailed = formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: false });
+    const room = store.contexts.get(task.contextId) || null;
+    const detailed = formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: false, room });
     writeFrame({
       jsonrpc: '2.0',
       method: 'notifications/tasks',
@@ -894,26 +1058,20 @@ export function streamMcpSubscriptions({
     store.on('task:changed', onTaskChanged);
   }
 
-  const keepalive = setInterval(() => {
-    if (!res.writableEnded) res.write(': keepalive\n\n');
+  keepalive = setInterval(() => {
+    if (cleaned || res.writableEnded || res.destroyed || req.socket?.destroyed) {
+      cleanup();
+      return;
+    }
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      cleanup();
+    }
   }, 20000);
 
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    clearInterval(keepalive);
-    for (const { eventName, handler } of roomHandlers) {
-      store.off(eventName, handler);
-    }
-    if (watchedTasks.size > 0) {
-      store.off('task:changed', onTaskChanged);
-    }
-    store.off('drain', onDrain);
-  };
-
-  const onDrain = () => {
-    if (!res.writableEnded) {
+  onDrain = () => {
+    if (!res.writableEnded && !res.destroyed) {
       writeFrame({
         jsonrpc: '2.0',
         id: rpcId,
@@ -928,5 +1086,9 @@ export function streamMcpSubscriptions({
   };
 
   store.on('drain', onDrain);
-  req.on('close', cleanup);
+  res.on('close', cleanup);
+  res.on('error', cleanup);
+  res.on('finish', cleanup);
+  req.on('aborted', cleanup);
+  req.on('error', cleanup);
 }

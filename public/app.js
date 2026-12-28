@@ -1326,6 +1326,10 @@ const eventLabels = {
   'human.drop_direction': 'Dropped a direction',
   'human.question_answered': 'Answered a question',
   'brief.updated': 'Updated the brief',
+  'artifact.proposed': 'Proposed closing artifact',
+  'artifact.accepted': 'Accepted closing artifact',
+  'artifact.rejected': 'Rejected closing artifact',
+  'artifact.invalidated': 'Invalidated closing proposal',
   'artifact.human_edited': 'Edited the artifact',
   'draft.held': 'Draft held',
   'draft.released': 'Draft released'
@@ -1347,6 +1351,7 @@ function renderEvidence(room) {
     const author = isHuman ? 'You' : (ev.authorId || 'System');
     const color = room.participants?.[0]?.id === author ? 'mint' : 'lilac';
     const label = eventLabels[ev.type] ?? ev.type.replace(/[._]/g, ' ');
+    const approvedTag = ev.payload?.approvedByHuman ? ' <span class="pill pill-live">Human approved</span>' : '';
     const body = ev.type === 'human.extend_turns' ? `${ev.payload.previousMaxTurns} → ${ev.payload.maxTurns} turns` : ev.payload?.text
       || ev.payload?.answer
       || ev.payload?.question
@@ -1358,7 +1363,7 @@ function renderEvidence(room) {
       <article class="ev-item${isHuman ? ' human-ev' : ''}">
         <span class="mark ${isHuman ? 'peach' : color}" aria-hidden="true">${escapeHtml(author.slice(0, 1).toUpperCase())}</span>
         <div class="ev-head">
-          <span><strong>${escapeHtml(author)}</strong>${label && body ? ` · ${escapeHtml(label)}` : ''}</span>
+          <span><strong>${escapeHtml(author)}</strong>${label && body ? ` · ${escapeHtml(label)}` : ''}${approvedTag}</span>
           <span class="pill-mono">rev ${escapeHtml(ev.rev)}</span>
         </div>
         <div class="ev-body">${formatTranscript(body || label)}</div>
