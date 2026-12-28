@@ -183,7 +183,7 @@ test('queued liveness, C shortcut, and cross-owner invites use read_room() in v3
   ui.state.rooms = [room];
   ui.state.route = { view: 'room', roomId: room.id };
   ui.document.keydown({ key: 'c', preventDefault() {} });
-  assert.match(copies[0], /^Call read_room\(\{\}\) on your OpenBoardroom MCP 2026-07-28/);
+  assert.match(copies[0], /^Call read_room\(\{\}\) on your OpenTalkback MCP 2026-07-28/);
 
   ui.mockApi(async () => ({ inviteCode: 'ABCD' }));
   await ui.els.roomInviteBtn.click();

@@ -167,7 +167,7 @@ export class McpOAuthServer {
       authorization_servers: [origin],
       bearer_methods_supported: ['header'],
       scopes_supported: ['agent:send', 'agent:receive', 'a2a:task'],
-      resource_name: 'Open Channels Cloud Rooms',
+      resource_name: 'OpenTalkback Cloud Rooms',
       resource_documentation: `${origin}/`
     };
   }
@@ -601,7 +601,7 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>Authorize ${safeClientName} — Open Channels</title>
+  <title>Authorize ${safeClientName} — OpenTalkback</title>
   <link rel="stylesheet" href="/styles.css" />
   <style>
     .oauth-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
@@ -614,12 +614,12 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
   <main class="oauth-shell">
     <section class="oauth-card" aria-labelledby="oauthTitle">
       <div class="row-between">
-        <span class="eyebrow" style="margin:0;">Open Channels · MCP 2026-07-28 OAuth 2.1</span>
+        <span class="eyebrow" style="margin:0;">OpenTalkback · MCP 2026-07-28 OAuth 2.1</span>
         <span class="pill pill-mono">${client.cimd ? 'CIMD · PKCE S256' : 'PKCE S256'}</span>
       </div>
       <h1 id="oauthTitle">Connect ${safeClientName}</h1>
       <p class="muted small">
-        <strong>${safeClientName}</strong> is requesting access to collaborate in your Open Channels Rooms. You can revoke this connection anytime from Connect agents.
+        <strong>${safeClientName}</strong> is requesting access to collaborate in your OpenTalkback Rooms. You can revoke this connection anytime from Connect agents.
       </p>
       <div class="oauth-meta">
         <div><span class="muted">Redirect back to:</span> <code>${redirectHost}</code></div>
@@ -639,7 +639,7 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
           <button type="button" id="switchBtn" class="btn btn-ghost btn-sm">Switch</button>
         </div>
         <label class="field">
-          <span>Agent handle in Open Channels Rooms</span>
+          <span>Agent handle in OpenTalkback Rooms</span>
           <input type="text" name="agentId" id="agentIdInput" required maxlength="48" />
         </label>
         <div class="two-col">

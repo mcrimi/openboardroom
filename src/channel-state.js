@@ -14,6 +14,7 @@ export class ChannelStateStore {
     this.cursor = null;
     this.inbound = {}; // messageId -> record
     this.outbound = {}; // requestId -> record
+    this.seenEvents = {}; // eventKey -> { seenAt, ...meta }
     this.blockedCount = 0;
     this.recentBlocked = [];
     this.load();
@@ -34,6 +35,9 @@ export class ChannelStateStore {
       }
       if (parsed.outbound && typeof parsed.outbound === 'object') {
         this.outbound = parsed.outbound;
+      }
+      if (parsed.seenEvents && typeof parsed.seenEvents === 'object') {
+        this.seenEvents = parsed.seenEvents;
       }
       if (typeof parsed.blockedCount === 'number') {
         this.blockedCount = parsed.blockedCount;
@@ -56,6 +60,7 @@ export class ChannelStateStore {
       cursor: this.cursor,
       inbound: this.inbound,
       outbound: this.outbound,
+      seenEvents: this.seenEvents,
       blockedCount: this.blockedCount,
       recentBlocked: this.recentBlocked
     }, null, 2);
@@ -75,6 +80,7 @@ export class ChannelStateStore {
     };
     pruneMap(this.inbound, 'receivedAt');
     pruneMap(this.outbound, 'sentAt');
+    pruneMap(this.seenEvents, 'seenAt');
   }
 
   setCursor(cursor) {
@@ -232,6 +238,19 @@ export class ChannelStateStore {
       this.recentBlocked = this.recentBlocked.slice(-50);
     }
     this.save();
+  }
+
+  hasSeenEvent(key) {
+    return Boolean(key && this.seenEvents[key]);
+  }
+
+  markEventSeen(key, meta = {}) {
+    if (!key) return true;
+    if (this.seenEvents[key]) return false;
+    this.seenEvents[key] = { ...meta, seenAt: new Date().toISOString() };
+    this.prune();
+    this.save();
+    return true;
   }
 
   summary() {

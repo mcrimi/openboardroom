@@ -88,11 +88,11 @@ export class TrustAuthority {
   /**
    * Mints an audience-scoped capability token for an agent or remote MCP client.
    */
-  mintToken({ sub, aud = 'open-channels', scopes = ['agent:send', 'agent:receive'], ttlSeconds = 86400 }) {
+  mintToken({ sub, aud = 'opentalkback', scopes = ['agent:send', 'agent:receive'], ttlSeconds = 86400 }) {
     const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
     const claims = {
-      iss: 'open-channels',
+      iss: 'opentalkback',
       sub,
       aud,
       scopes,
@@ -108,7 +108,7 @@ export class TrustAuthority {
     return `${header}.${payload}.${sig}`;
   }
 
-  verifyToken(token, { expectedAudience = ['open-channels', 'openboardroom'], requiredScope = null } = {}) {
+  verifyToken(token, { expectedAudience = ['opentalkback', 'openboardroom', 'open-channels'], requiredScope = null } = {}) {
     if (!token || typeof token !== 'string') {
       return { valid: false, reason: 'missing_token' };
     }

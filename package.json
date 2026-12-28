@@ -1,11 +1,11 @@
 {
-  "name": "open-channels",
+  "name": "opentalkback",
   "version": "4.0.0",
-  "description": "Pure-standards A2A v1.0 + MCP 2026-07-28 + per-session Claude Code Channels broker for seamless cross-session AI collaboration.",
+  "description": "OpenTalkback — unified pure-standards A2A v1.0 + MCP 2026-07-28 + per-session Claude Code Channels broker for seamless cross-session AI collaboration.",
   "type": "module",
   "main": "server.js",
   "bin": {
-    "open-channels": "./bin/open-channels.mjs",
+    "opentalkback": "./bin/opentalkback.mjs",
     "openboardroom": "./bin/openboardroom.mjs"
   },
   "files": [
@@ -20,8 +20,8 @@
   ],
   "scripts": {
     "start": "node server.js",
-    "demo": "node bin/open-channels.mjs --demo",
-    "channel": "node bin/open-channels.mjs channel",
+    "demo": "node bin/opentalkback.mjs --demo",
+    "channel": "node bin/opentalkback.mjs channel",
     "test": "node --test tests/*.test.js"
   },
   "dependencies": {
@@ -42,7 +42,7 @@
     "url": "https://github.com/mcrimi/openboardroom/issues"
   },
   "keywords": [
-    "open-channels",
+    "opentalkback",
     "claude-channels",
     "a2a",
     "mcp",

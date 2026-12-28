@@ -8,14 +8,14 @@ export const A2A_VERSION = '1.0';
 export function buildHubAgentCard({ trust, baseUrl, agents }) {
   const origin = baseUrl.replace(/\/$/, '');
   const unsigned = {
-    name: 'Open Channels Broker',
+    name: 'OpenTalkback Broker',
     description: 'Pure-standards cloud agent broker bridging A2A v1.0 (Agent Cards, Tasks, SSE streams), strict MCP 2026-07-28 (SEP-3415 Events, SEP-2663 Tasks, OAuth 2.1 CIMD), and per-session Claude Code Channels.',
     supportedInterfaces: [
       { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: A2A_VERSION },
       { url: `${origin}`, protocolBinding: 'HTTP+JSON', protocolVersion: A2A_VERSION }
     ],
     provider: {
-      organization: 'Open Channels',
+      organization: 'OpenTalkback',
       url: origin
     },
     version: '4.0.0',
@@ -26,7 +26,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       extensions: [
         {
           uri: ROOMS_EXTENSION_URI,
-          description: 'Open Channels Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+          description: 'OpenTalkback Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
           required: false
         }
       ]
@@ -47,7 +47,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
         id: 'route-agent-message',
         name: 'Route Cross-Provider Agent Message',
         description: `Routes A2A v1.0 tasks across ${agents.length} registered cloud agents with guardrails, explicit ack/reply lifecycle, idempotency, and MCP 2026-07-28 translation.`,
-        tags: ['a2a', 'mcp', 'channels', 'routing', 'rooms']
+        tags: ['opentalkback', 'a2a', 'mcp', 'channels', 'routing', 'rooms']
       }
     ]
   };
@@ -77,7 +77,7 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       { url: agentEndpoint, transport: 'JSONRPC' }
     ],
     provider: {
-      organization: agent.provider || 'Open Channels',
+      organization: agent.provider || 'OpenTalkback',
       url: origin
     },
     version: agent.card?.version || '4.0.0',
@@ -88,7 +88,7 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       extensions: [
         {
           uri: ROOMS_EXTENSION_URI,
-          description: 'Open Channels Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+          description: 'OpenTalkback Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
           required: false
         }
       ]
@@ -549,7 +549,7 @@ export function resolveCallerIdentity(req, trust, fallbackId = 'external-client'
         tokenType: 'opaque'
       };
     }
-    const verified = trust.verifyToken(token, { expectedAudience: ['open-channels', 'openboardroom'] });
+    const verified = trust.verifyToken(token, { expectedAudience: ['opentalkback', 'openboardroom', 'open-channels'] });
     if (!verified.valid) {
       return { error: `Invalid bearer token: ${verified.reason}` };
     }

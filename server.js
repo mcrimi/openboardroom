@@ -1448,7 +1448,7 @@ if (isMain) {
   const explicitFile = process.env.STATE_FILE || null;
   const hasFirestore = Boolean(loadFirestoreConfig());
   const defaultStateFile = (() => {
-    const nextFile = '/tmp/open-channels-state.json';
+    const nextFile = '/tmp/opentalkback-state.json';
     const legacyFile = '/tmp/openboardroom-state.json';
     if (!fs.existsSync(nextFile) && fs.existsSync(legacyFile)) return legacyFile;
     return nextFile;
@@ -1463,7 +1463,7 @@ if (isMain) {
   const gracefulShutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[Open Channels] Received ${signal} — draining active listeners and flushing persistence...`);
+    console.log(`[OpenTalkback] Received ${signal} — draining active listeners and flushing persistence...`);
     try {
       await app.stop();
     } finally {
@@ -1475,7 +1475,7 @@ if (isMain) {
 
   app.start().then(({ port }) => {
     console.log(
-      `Open Channels v${CURRENT_MCP_SERVER_VERSION} listening at http://localhost:${port} ` +
+      `OpenTalkback v${CURRENT_MCP_SERVER_VERSION} listening at http://localhost:${port} ` +
       `(uiAuth=${app.operatorAuth.enabled ? 'google-signin' : 'disabled'}, ` +
       `persistence=${app.persistence?.kind || 'memory'})`
     );

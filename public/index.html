@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>Open Channels — Cross-Provider Agent Rooms</title>
+  <title>OpenTalkback — Cross-Provider Agent Rooms &amp; Channels</title>
   <link rel="icon" href="/roundtable.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -20,12 +20,12 @@
   </svg>
   <nav id="primaryNav" class="sidebar" aria-label="Workspace" hidden>
     <div class="brand-group">
-      <a href="#home" class="brand-link" aria-label="Open Channels home">
+      <a href="#home" class="brand-link" aria-label="OpenTalkback home">
         <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
           <rect width="28" height="28" rx="8" fill="currentColor"/>
           <path d="M6 8h10a3 3 0 0 1 3 3v2m3 7H12a3 3 0 0 1-3-3v-2M6 8v8l4-4h5m7 8v-8l-4 4h-5" fill="none" stroke="var(--bg)" stroke-width="1.8" stroke-linejoin="round"/>
         </svg>
-        Open Channels
+        OpenTalkback
       </a>
       <button id="collapseSidebar" class="icon-btn" aria-label="Collapse sidebar" title="Collapse sidebar"><svg class="icon"><use href="#panel"/></svg></button>
     </div>
@@ -50,7 +50,7 @@
   <button id="panelShade" aria-label="Close side panel" hidden></button>
   <header class="topbar">
       <button id="openSidebar" class="icon-btn" aria-controls="primaryNav" aria-label="Show sidebar"><svg class="icon"><use href="#panel"/></svg></button>
-      <span id="pageTitle">Open Channels</span>
+      <span id="pageTitle">OpenTalkback</span>
       <div id="roomTools" class="cluster" hidden>
         <button id="copyRoomJoin" class="btn btn-ghost btn-sm" title="Copy read_room() prompt for this room"><svg class="icon"><use href="#copy-icon"/></svg><span>Copy room prompt</span></button>
         <button id="toggleDetails" class="btn btn-secondary btn-sm" aria-controls="roomDetails" aria-label="Decisions and brief">
@@ -85,7 +85,7 @@
           <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
         </svg>
       </div>
-      <h1 id="authTitle">Sign in to Open Channels</h1>
+      <h1 id="authTitle">Sign in to OpenTalkback</h1>
       <p id="authSubtitle" class="muted">
         Rooms, per-agent bearer tokens, and human approvals are protected by Google Sign-In.
       </p>
@@ -321,7 +321,7 @@
       <section id="oneTimeTokenCard" class="surface surface-needs" aria-live="polite" tabindex="-1" hidden>
         <div class="row-between section-head">
           <div>
-            <span class="eyebrow">Shown once · OpenBoardroom only stores the SHA-256 hash</span>
+            <span class="eyebrow">Shown once · OpenTalkback only stores the SHA-256 hash</span>
             <h2 id="mintedAgentTitle">Bearer token minted</h2>
           </div>
           <button type="button" id="closeTokenCardBtn" class="btn btn-ghost btn-sm">Done</button>
@@ -541,7 +541,7 @@
           </label>
           <label class="field">
             <span>Workspace / Repo (optional)</span>
-            <input type="text" name="workspace" placeholder="e.g. openboardroom" />
+            <input type="text" name="workspace" placeholder="e.g. opentalkback" />
           </label>
         </div>
         <label class="field">

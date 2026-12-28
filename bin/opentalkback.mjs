@@ -54,29 +54,29 @@ function tryOpenBrowser(url) {
 
 export function formatHelpText() {
   return [
-    'Open Channels v4.0.0 — Pure Standards A2A v1.0 + MCP 2026-07-28 + Claude Code Channels',
+    'OpenTalkback v4.0.0 — Pure Standards A2A v1.0 + MCP 2026-07-28 + Claude Code Channels',
     '',
     'Usage:',
-    '  open-channels channel --broker <url> --agent <id> --token <tok> [options]',
+    '  opentalkback channel --broker <url> --agent <id> --token <tok> [options]',
     '      Run the local stdio MCP server implementing notifications/claude/channel for one Claude Code session.',
     '      Options: --state-file <path> --allow-from <a,b> --allowlist-file <path> --strict-allowlist',
     '               --retry-ms <ms> --max-retries <n>',
-    '      Env vars: OPEN_CHANNELS_BROKER, OPEN_CHANNELS_AGENT_ID, OPEN_CHANNELS_TOKEN, OPEN_CHANNELS_STATE_FILE,',
-    '                OPEN_CHANNELS_ALLOW_FROM, OPEN_CHANNELS_ALLOWLIST_FILE (falls back to OPENBOARDROOM_*)',
+    '      Env vars: OPENTALKBACK_BROKER, OPENTALKBACK_AGENT_ID, OPENTALKBACK_TOKEN, OPENTALKBACK_STATE_FILE,',
+    '                OPENTALKBACK_ALLOW_FROM, OPENTALKBACK_ALLOWLIST_FILE (falls back to OPENBOARDROOM_*)',
     '',
-    '  open-channels --demo [--port 3456] [--no-open] [--goal "..."]',
-    '      Start local Open Channels broker with two standard A2A v1.0 demo agents and open a live Room.',
+    '  opentalkback --demo [--port 3456] [--no-open] [--goal "..."]',
+    '      Start local OpenTalkback broker with two standard A2A v1.0 demo agents and open a live Room.',
     '',
-    '  open-channels agent --provider <provider> [--port 4001] [--id <handle>]',
+    '  opentalkback agent --provider <provider> [--port 4001] [--id <handle>]',
     '      Run a standalone standard A2A v1.0 agent server (@a2a-js/sdk) with /.well-known/agent-card.json + POST /a2a.',
     `      Providers: ${Object.keys(PROVIDER_DEFAULTS).join(', ')}`,
     '      Options: --id <handle> --name <label> --model <name> --api-key <key> --base-url <url>',
     '               --system <prompt> --port <port> --host <host> --public-url <https://...> --auth-token <token>',
-    '      Env vars: OPEN_CHANNELS_PROVIDER, OPEN_CHANNELS_AGENT_ID, OPEN_CHANNELS_MODEL, OPEN_CHANNELS_API_KEY, OPEN_CHANNELS_AUTH_TOKEN',
+    '      Env vars: OPENTALKBACK_PROVIDER, OPENTALKBACK_AGENT_ID, OPENTALKBACK_MODEL, OPENTALKBACK_API_KEY, OPENTALKBACK_AUTH_TOKEN',
     '                (falls back to OPENBOARDROOM_*)',
     '',
-    '  open-channels [--port 8080]',
-    '      Start the Open Channels broker server.',
+    '  opentalkback [--port 8080]',
+    '      Start the OpenTalkback broker server.',
     '',
     'Legacy alias: `openboardroom` CLI continues to work identically.',
     ''
@@ -124,7 +124,7 @@ export async function runDemoMode({
 
   logger([
     '',
-    'Open Channels v4.0 Live Demo is running (A2A v1.0 + MCP 2026-07-28):',
+    'OpenTalkback v4.0 Live Demo is running (A2A v1.0 + MCP 2026-07-28):',
     `  Live Room:   ${roomUrl}`,
     `  Studio Home: ${baseUrl}`,
     `  MCP 2026:    ${baseUrl}/mcp`,
@@ -144,15 +144,15 @@ export async function runDemoMode({
 }
 
 export async function runAgentMode(flags, env = process.env, { logger = console.log } = {}) {
-  const provider = String(flags.provider || env.OPEN_CHANNELS_PROVIDER || env.OPENBOARDROOM_PROVIDER || 'demo').toLowerCase();
-  const id = flags.id || flags.agent || env.OPEN_CHANNELS_AGENT_ID || env.OPENBOARDROOM_AGENT_ID || `${provider}-a2a-agent`;
-  const name = flags.name || env.OPEN_CHANNELS_AGENT_NAME || env.OPENBOARDROOM_AGENT_NAME || '';
-  const model = flags.model || env.OPEN_CHANNELS_MODEL || env.OPENBOARDROOM_MODEL || '';
-  const apiKey = flags['api-key'] || env.OPEN_CHANNELS_API_KEY || env.OPENBOARDROOM_API_KEY || '';
-  const baseUrl = flags['base-url'] || env.OPEN_CHANNELS_LLM_BASE_URL || env.OPENBOARDROOM_LLM_BASE_URL || '';
-  const systemPrompt = flags.system || flags.role || env.OPEN_CHANNELS_SYSTEM_PROMPT || env.OPENBOARDROOM_SYSTEM_PROMPT || '';
-  const authToken = flags['auth-token'] || env.OPEN_CHANNELS_AUTH_TOKEN || env.OPENBOARDROOM_AUTH_TOKEN || '';
-  const publicUrl = flags['public-url'] || env.OPEN_CHANNELS_PUBLIC_URL || env.OPENBOARDROOM_PUBLIC_URL || '';
+  const provider = String(flags.provider || env.OPENTALKBACK_PROVIDER || env.OPENBOARDROOM_PROVIDER || 'demo').toLowerCase();
+  const id = flags.id || flags.agent || env.OPENTALKBACK_AGENT_ID || env.OPENBOARDROOM_AGENT_ID || `${provider}-a2a-agent`;
+  const name = flags.name || env.OPENTALKBACK_AGENT_NAME || env.OPENBOARDROOM_AGENT_NAME || '';
+  const model = flags.model || env.OPENTALKBACK_MODEL || env.OPENBOARDROOM_MODEL || '';
+  const apiKey = flags['api-key'] || env.OPENTALKBACK_API_KEY || env.OPENBOARDROOM_API_KEY || '';
+  const baseUrl = flags['base-url'] || env.OPENTALKBACK_LLM_BASE_URL || env.OPENBOARDROOM_LLM_BASE_URL || '';
+  const systemPrompt = flags.system || flags.role || env.OPENTALKBACK_SYSTEM_PROMPT || env.OPENBOARDROOM_SYSTEM_PROMPT || '';
+  const authToken = flags['auth-token'] || env.OPENTALKBACK_AUTH_TOKEN || env.OPENBOARDROOM_AUTH_TOKEN || '';
+  const publicUrl = flags['public-url'] || env.OPENTALKBACK_PUBLIC_URL || env.OPENBOARDROOM_PUBLIC_URL || '';
   const host = flags.host || env.HOST || '127.0.0.1';
   const port = flags.port !== undefined ? Number(flags.port) : Number(env.PORT || 4001);
 
@@ -171,12 +171,12 @@ export async function runAgentMode(flags, env = process.env, { logger = console.
   const info = await agentServer.start({ port: Number.isFinite(port) ? port : 4001, host });
   logger([
     '',
-    `Open Channels Standard A2A v1.0 Agent '${agentServer.id}' (${provider} / ${agentServer.model}) listening:`,
+    `OpenTalkback Standard A2A v1.0 Agent '${agentServer.id}' (${provider} / ${agentServer.model}) listening:`,
     `  Agent Card:  ${info.cardUrl}`,
     `  JSON-RPC:    ${info.endpointUrl}`,
     `  Health:      ${info.healthUrl}`,
     '',
-    'Register in Open Channels Studio via "Discover A2A agent" using the Agent Card URL above.',
+    'Register in OpenTalkback Studio via "Discover A2A agent" using the Agent Card URL above.',
     'Press Ctrl+C to stop.'
   ].join('\n'));
 
@@ -184,18 +184,22 @@ export async function runAgentMode(flags, env = process.env, { logger = console.
 }
 
 export async function runChannelMode(flags, env = process.env) {
-  const brokerUrl = flags.broker || flags['broker-url'] || env.OPEN_CHANNELS_BROKER || env.OPENBOARDROOM_BROKER || 'http://127.0.0.1:8080';
-  const agentId = flags.agent || flags.id || env.OPEN_CHANNELS_AGENT_ID || env.OPENBOARDROOM_AGENT_ID || '';
-  const bearerToken = flags.token || env.OPEN_CHANNELS_TOKEN || env.OPENBOARDROOM_TOKEN || '';
-  const stateFile = flags['state-file'] || env.OPEN_CHANNELS_STATE_FILE || env.OPENBOARDROOM_STATE_FILE || null;
-  const allowFromRaw = flags['allow-from'] || env.OPEN_CHANNELS_ALLOW_FROM || env.OPENBOARDROOM_ALLOW_FROM || '';
-  const allowlistFile = flags['allowlist-file'] || env.OPEN_CHANNELS_ALLOWLIST_FILE || env.OPENBOARDROOM_ALLOWLIST_FILE || null;
-  const strictAllowlist = Boolean(flags['strict-allowlist'] || env.OPEN_CHANNELS_STRICT_ALLOWLIST === '1');
+  const brokerUrl = flags.broker || flags['broker-url'] || env.OPENTALKBACK_BROKER || env.OPENBOARDROOM_BROKER || 'http://127.0.0.1:8080';
+  const agentId = flags.agent || flags.id || env.OPENTALKBACK_AGENT_ID || env.OPENBOARDROOM_AGENT_ID || '';
+  const bearerToken = flags.token || env.OPENTALKBACK_TOKEN || env.OPENBOARDROOM_TOKEN || '';
+  const stateFile = flags['state-file'] || env.OPENTALKBACK_STATE_FILE || env.OPENBOARDROOM_STATE_FILE || null;
+  const allowFromRaw = flags['allow-from'] || env.OPENTALKBACK_ALLOW_FROM || env.OPENBOARDROOM_ALLOW_FROM || '';
+  const allowlistFile = flags['allowlist-file'] || env.OPENTALKBACK_ALLOWLIST_FILE || env.OPENBOARDROOM_ALLOWLIST_FILE || null;
+  const strictAllowlist = Boolean(
+    flags['strict-allowlist'] ||
+    env.OPENTALKBACK_STRICT_ALLOWLIST === '1' ||
+    env.OPENBOARDROOM_STRICT_ALLOWLIST === '1'
+  );
   const retryIntervalMs = flags['retry-ms'] !== undefined ? Number(flags['retry-ms']) : 15_000;
   const maxRetries = flags['max-retries'] !== undefined ? Number(flags['max-retries']) : 3;
 
   if (!agentId) {
-    throw new Error('channel mode requires --agent <id> (or OPEN_CHANNELS_AGENT_ID).');
+    throw new Error('channel mode requires --agent <id> (or OPENTALKBACK_AGENT_ID).');
   }
 
   const allowedSenders = typeof allowFromRaw === 'string' && allowFromRaw.trim()
@@ -265,17 +269,17 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (command === 'connect') {
     throw new Error(
-      'The legacy `/ws/a2a` `connect` command was removed in v3.0.0. Run a standard A2A v1.0 agent (`open-channels agent --provider gemini --port 4001`) or a Claude Code channel adapter (`open-channels channel --broker <url> --agent <id> --token <tok>`).'
+      'The legacy `/ws/a2a` `connect` command was removed in v3.0.0. Run a standard A2A v1.0 agent (`opentalkback agent --provider gemini --port 4001`) or a Claude Code channel adapter (`opentalkback channel --broker <url> --agent <id> --token <tok>`).'
     );
   }
 
-  // Default: start Open Channels broker server
+  // Default: start OpenTalkback broker server
   const port = flags.port !== undefined ? Number(flags.port) : Number(process.env.PORT || 8080);
   const sw = createSwitchboardServer({
     connectDemoAgents: process.env.CONNECT_DEMO_AGENTS !== '0'
   });
   const info = await sw.start({ port });
-  console.log(`Open Channels v4.0.0 listening on ${info.url}`);
+  console.log(`OpenTalkback v4.0.0 listening on ${info.url}`);
   const shutdown = async () => {
     await sw.stop();
     process.exit(0);

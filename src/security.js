@@ -9,6 +9,7 @@ import net from 'node:net';
  */
 export function isAgentBearerToken(rawToken) {
   return typeof rawToken === 'string' && (
+    rawToken.startsWith('ot_tok_') ||
     rawToken.startsWith('oc_tok_') ||
     rawToken.startsWith('ob_tok_') ||
     rawToken.startsWith('as_tok_')
@@ -17,7 +18,7 @@ export function isAgentBearerToken(rawToken) {
 
 export function mintAgentBearerToken() {
   const secret = crypto.randomBytes(24).toString('base64url');
-  const rawToken = `oc_tok_${secret}`;
+  const rawToken = `ot_tok_${secret}`;
   const tokenHash = hashBearerToken(rawToken);
   const tokenPrefix = rawToken.slice(0, 14);
   return { rawToken, tokenHash, tokenPrefix };
@@ -43,7 +44,7 @@ const SECRET_PATTERNS = [
   { kind: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/ },
   { kind: 'LangSmith API key', re: /\blsv2_(?:pt|sk)_[A-Za-z0-9_]{16,}\b/ },
   { kind: 'Slack token', re: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/ },
-  { kind: 'Open Channels bearer token', re: /\b(?:oc|ob|as)_tok_[A-Za-z0-9_-]{16,}\b/ },
+  { kind: 'OpenTalkback bearer token', re: /\b(?:ot|oc|ob|as)_tok_[A-Za-z0-9_-]{16,}\b/ },
   { kind: 'PEM private key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ }
 ];
 
@@ -75,7 +76,7 @@ export function scanTextForSecrets(text) {
 export function formatSecretBlockMessage(matches, peerLabel = 'the peer') {
   const first = matches[0] || { kind: 'secret credential', line: 1 };
   const safePeer = sanitizeLabel(peerLabel, 'the peer');
-  return `Blocked before ${safePeer} saw it (${first.kind} detected on line ${first.line}). Open Channels did not store it. Consider rotating the key.`;
+  return `Blocked before ${safePeer} saw it (${first.kind} detected on line ${first.line}). OpenTalkback did not store it. Consider rotating the key.`;
 }
 
 /**

@@ -29,7 +29,7 @@ export const MCP_EVENTS_ERROR_CODES = {
 
 export function getServerInfo() {
   return {
-    name: 'open-channels-broker',
+    name: 'opentalkback-broker',
     version: CURRENT_MCP_SERVER_VERSION
   };
 }

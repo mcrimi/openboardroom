@@ -221,7 +221,7 @@ export class RoomRunner {
     const ready = this.listPushParticipants(room);
     if (ready.length === 0) {
       const err = new Error(
-        'No online A2A v1.0 agents in this Room. Start a standard A2A agent (`npx openboardroom agent`) or discover an external A2A Agent Card first.'
+        'No online A2A v1.0 agents in this Room. Start a standard A2A agent (`npx opentalkback agent`) or discover an external A2A Agent Card first.'
       );
       err.httpStatus = 409;
       throw err;

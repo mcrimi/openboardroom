@@ -8,7 +8,7 @@ import {
   runAgentMode,
   runChannelMode,
   runDemoMode
-} from './open-channels.mjs';
+} from './opentalkback.mjs';
 
 export { formatHelpText, parseCliArgs, runAgentMode, runChannelMode, runDemoMode };
 

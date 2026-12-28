@@ -137,17 +137,18 @@ const THEME_MODES = ['auto', 'light', 'dark'];
 function applyTheme(mode) {
   if (mode === 'light' || mode === 'dark') {
     document.documentElement.setAttribute('data-theme', mode);
-    localStorage.setItem('openboardroom-theme', mode);
+    localStorage.setItem('opentalkback-theme', mode);
   } else {
     document.documentElement.removeAttribute('data-theme');
+    localStorage.removeItem('opentalkback-theme');
     localStorage.removeItem('openboardroom-theme');
   }
   els.themeLabel.textContent = mode;
   els.themeToggleBtn.title = `Theme: ${mode} (click to switch)`;
 }
-applyTheme(localStorage.getItem('openboardroom-theme') || 'auto');
+applyTheme(localStorage.getItem('opentalkback-theme') || localStorage.getItem('openboardroom-theme') || 'auto');
 els.themeToggleBtn.addEventListener('click', () => {
-  const cur = localStorage.getItem('openboardroom-theme') || 'auto';
+  const cur = localStorage.getItem('opentalkback-theme') || localStorage.getItem('openboardroom-theme') || 'auto';
   const next = THEME_MODES[(THEME_MODES.indexOf(cur) + 1) % THEME_MODES.length];
   applyTheme(next);
   toast(`Theme: ${next}`);
@@ -245,7 +246,7 @@ function showAuthGate({ error = null, allowSwitch = false, showExternalLink = fa
   state.overlay = null;
   $('panelShade').hidden = true;
   $('roomTools').hidden = true;
-  $('pageTitle').textContent = 'Open Channels';
+  $('pageTitle').textContent = 'OpenTalkback';
   els.workspace.hidden = true;
   els.primaryNav.hidden = true;
   els.liveIndicator.hidden = true;
@@ -777,7 +778,7 @@ function renderProgress(room) {
     $('roomProgress').innerHTML = html;
     for (const button of $('roomProgress').querySelectorAll('[data-check-in]')) {
       button.addEventListener('click', () => copyText(
-        `Check in on OpenBoardroom Room ${room.id}. If still working, send a progress update. If blocked, explain what you need. Don't restart or resend the task.`,
+        `Check in on OpenTalkback Room ${room.id}. If still working, send a progress update. If blocked, explain what you need. Don't restart or resend the task.`,
         'Copied check-in · no task resent'));
     }
     state.progressHtml = html;
@@ -889,12 +890,12 @@ $('extendTurns').addEventListener('click', async () => {
 const discussionMandate = 'Call read_room() to inspect the Brief, Board, and latest turns, then reply via send({ room, message, basedOnRevision }) with atomic boardOps. Stay subscribed to SEP-3415 Events for peer turns and human steers until finish(propose) -> finish(accept).';
 
 function copyJoinPrompt() {
-  copyText(`Call read_room({}) on your OpenBoardroom MCP 2026-07-28 server to inspect active Rooms and subscribe to SEP-3415 Events. ${discussionMandate}`, 'Copied read_room() prompt');
+  copyText(`Call read_room({}) on your OpenTalkback MCP 2026-07-28 server to inspect active Rooms and subscribe to SEP-3415 Events. ${discussionMandate}`, 'Copied read_room() prompt');
 }
 
 function copyRoomPrompt() {
   const room = getActiveRoom();
-  if (room) copyText(`Call read_room({ room: ${JSON.stringify(room.id)} }) on your OpenBoardroom MCP 2026-07-28 server to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
+  if (room) copyText(`Call read_room({ room: ${JSON.stringify(room.id)} }) on your OpenTalkback MCP 2026-07-28 server to join this Room. ${discussionMandate}`, 'Copied prompt for this room');
 }
 
 $('copyRoomJoin').addEventListener('click', copyRoomPrompt);
@@ -1578,7 +1579,7 @@ els.roomInviteBtn.addEventListener('click', async () => {
   if (!room) return;
   try {
     const res = await apiJson(`/api/rooms/${encodeURIComponent(room.id)}/invite`, { method: 'POST', body: '{}' });
-    copyText(`Call read_room({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenBoardroom MCP 2026-07-28 server to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
+    copyText(`Call read_room({ joinCode: ${JSON.stringify(res.inviteCode)} }) on your OpenTalkback MCP 2026-07-28 server to join this Room. ${discussionMandate}`, `Invite code ${res.inviteCode} copied (15m single-use)`);
   } catch (err) {
     toast(err.message);
   }
@@ -1661,7 +1662,7 @@ els.copyMarkdownBtn.addEventListener('click', () => {
 els.copyPrBtn.addEventListener('click', () => {
   const room = getActiveRoom();
   if (!room) return;
-  const md = `${formatArtifactMarkdown(room)}\n_Generated from OpenBoardroom Room \`${room.id}\` (rev ${room.revision})._`;
+  const md = `${formatArtifactMarkdown(room)}\n_Generated from OpenTalkback Room \`${room.id}\` (rev ${room.revision})._`;
   copyText(md, 'Copied PR comment');
 });
 
@@ -1704,14 +1705,14 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
       anthropic_mcp_servers: [
         {
           type: 'url',
-          name: 'openboardroom',
+          name: 'opentalkback',
           url: mcpUrl,
           authorization_token: rawToken
         }
       ],
       openai_responses_tool: {
         type: 'mcp',
-        server_label: 'openboardroom',
+        server_label: 'opentalkback',
         server_url: mcpUrl,
         headers: { Authorization: `Bearer ${rawToken}` }
       }
@@ -1720,26 +1721,26 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
   if (tab === 'a2a-agent') {
     return [
       '# Run a standalone standard A2A v1.0 agent (@a2a-js/sdk) and discover it by URL:',
-      `GEMINI_API_KEY=... npx openboardroom agent --provider gemini --id "${agentId}" --port 4001`,
+      `GEMINI_API_KEY=... npx opentalkback agent --provider gemini --id "${agentId}" --port 4001`,
       '',
-      `ANTHROPIC_API_KEY=... npx openboardroom agent --provider anthropic --id "${agentId}" --port 4002`,
+      `ANTHROPIC_API_KEY=... npx opentalkback agent --provider anthropic --id "${agentId}" --port 4002`,
       '',
-      `OPENAI_API_KEY=... npx openboardroom agent --provider openai --id "${agentId}" --port 4003`,
+      `OPENAI_API_KEY=... npx opentalkback agent --provider openai --id "${agentId}" --port 4003`,
       '',
-      `XAI_API_KEY=... npx openboardroom agent --provider xai --id "${agentId}" --port 4004`,
+      `XAI_API_KEY=... npx opentalkback agent --provider xai --id "${agentId}" --port 4004`,
       '',
       '# Then click "Discover A2A agent" and enter http://127.0.0.1:4001 (or your public HTTPS URL).'
     ].join('\n');
   }
   if (tab === 'ide') {
-    return `# Option 1: Per-session Claude Code Channel adapter (local stdio, pushes directly into open session):
-# Save in .mcp.json and launch: claude --dangerously-load-development-channels server:open-channels
+    return `# Option 1: Per-session Claude Code Channel adapter (local stdio <= 2025-11-25, two-way push + 9 unified tools):
+# Save in .mcp.json and launch: claude --dangerously-load-development-channels server:opentalkback
 ${JSON.stringify({
       mcpServers: {
-        'open-channels': {
+        opentalkback: {
           command: 'node',
           args: [
-            '/path/to/open-channels/bin/open-channels.mjs',
+            '/path/to/opentalkback/bin/opentalkback.mjs',
             'channel',
             '--broker', location.origin,
             '--agent', agentId,
@@ -1750,7 +1751,7 @@ ${JSON.stringify({
     }, null, 2)}
 
 # Option 2: Remote MCP 2026-07-28 HTTP server (SEP-3415 Events):
-CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http open-channels "${mcpUrl}" \\
+CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http opentalkback "${mcpUrl}" \\
   --header "Authorization: Bearer ${rawToken}"`;
   }
   // Default: Cloud Form (URL + Header — zero local files)
@@ -1807,12 +1808,12 @@ for (const btn of document.querySelectorAll('[data-cli]')) {
     const url = els.mcpEndpointCode.textContent.replaceAll("'", "'\\''");
     if (btn.dataset.cli === 'claude') {
       copyText(
-        `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http open-channels '${url}'`,
+        `CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http opentalkback '${url}'`,
         'Copied Claude Code Events command'
       );
     } else if (btn.dataset.cli === 'a2a-agent') {
       copyText(
-        'GEMINI_API_KEY=your-key npx open-channels agent --provider gemini --port 4001',
+        'GEMINI_API_KEY=your-key npx opentalkback agent --provider gemini --port 4001',
         'Copied A2A v1.0 agent CLI command'
       );
     }
@@ -1837,13 +1838,14 @@ function visibleAgents(toggle) {
   const demos = state.agents.filter((a) => a.simulated);
   // Keep a demo-only installation usable regardless of a previous preference.
   toggle.parentElement.hidden = !real.length || !demos.length;
-  toggle.checked = !real.length || localStorage.getItem('openboardroom-show-demos') === 'true';
+  const savedDemoPref = localStorage.getItem('opentalkback-show-demos') ?? localStorage.getItem('openboardroom-show-demos');
+  toggle.checked = !real.length || savedDemoPref === 'true';
   return toggle.checked ? [...real, ...demos] : real;
 }
 
 for (const toggle of [els.showDemoAgents, els.newRoomShowDemoAgents]) {
   toggle.addEventListener('change', () => {
-    localStorage.setItem('openboardroom-show-demos', String(toggle.checked));
+    localStorage.setItem('opentalkback-show-demos', String(toggle.checked));
     if (state.route.view === 'agents') renderAgents();
     if (els.newRoomDialog.open) renderRoomChoices();
   });
@@ -1854,14 +1856,14 @@ function buildAgentRulesSnippet() {
   const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
   const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
   const lines = [
-    '# Open Channels v4.0.0 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
+    '# OpenTalkback v4.0.0 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
     '',
     `MCP 2026-07-28 Server: ${mcpUrl}`,
     `A2A v1.0 Agent Directory: ${location.origin}/a2a/agents`,
     '',
     '## Collaboration Workflow',
-    '- Five event-driven MCP tools: `list_agents`, `inbox`, `send`, `read_room`, `finish`.',
-    '- Channel adapter stdio tools: `discover_agents`, `send_message`, `ack_status`, `reply`, `get_task`, `channel_status`.',
+    '- Five event-driven remote MCP tools: `list_agents`, `inbox`, `send`, `read_room`, `finish`.',
+    '- Unified 9-tool Channel adapter stdio surface: `discover_agents`, `inbox`, `send_message`, `reply`, `ack_status`, `read_room`, `finish`, `get_task`, `channel_status`.',
     '- Subscribe to SEP-3415 Events (`events/stream`, `events/subscribe`, or `events/poll`) with no room/sender filter.',
     `- On wake from a thin SEP-3415 event or <channel> notification: ${discussionMandate}`,
     '- Pass `basedOnRevision` on every turn, `requestId` on retries, and `kind: "progress"` (or `ack_status("working")`) during long builds.',

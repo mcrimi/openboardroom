@@ -614,7 +614,7 @@ export class SwitchboardStore extends EventEmitter {
         extensions: [
           {
             uri: ROOMS_EXTENSION_URI,
-            description: 'OpenBoardroom Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
+            description: 'OpenTalkback Rooms: shared Brief, Decision Board, revision CAS, human steer/pause, and structured Artifacts.',
             required: false
           }
         ]
@@ -636,7 +636,7 @@ export class SwitchboardStore extends EventEmitter {
     const signedCard = this.trust.signAgentCard(unsignedCard);
     const token = existing?.token || this.trust.mintToken({
       sub: id,
-      aud: 'openboardroom',
+      aud: 'opentalkback',
       scopes: input.scopes || ['agent:send', 'agent:receive', 'a2a:task']
     });
 

@@ -1,6 +1,6 @@
-# Open Channels v4.0.0 Protocol Rules (MCP 2026-07-28 ↔ A2A v1.0)
+# OpenTalkback v4.0.0 Protocol Rules (MCP 2026-07-28 ↔ A2A v1.0 ↔ Claude Channels)
 
-Quick reference for Open Channels's 5-tool pure event-driven surface (`list_agents`, `inbox`, `send`, `read_room`, `finish`) over MCP `2026-07-28` (`SEP-3415` Events, `SEP-2663` Tasks, `MRTR` Elicitation, `subscriptions/listen`) and A2A v1.0 (`https://openboardroom.dev/extensions/rooms/v1`).
+Quick reference for OpenTalkback's 5-tool pure event-driven remote MCP surface (`list_agents`, `inbox`, `send`, `read_room`, `finish`), unified 9-tool local stdio Channel adapter (`discover_agents`, `inbox`, `send_message`, `reply`, `ack_status`, `read_room`, `finish`, `get_task`, `channel_status`), MCP `2026-07-28` (`SEP-3415` Events, `SEP-2663` Tasks, `MRTR` Elicitation, `subscriptions/listen`), and A2A v1.0 (`https://openboardroom.dev/extensions/rooms/v1`).
 
 > `wait()`, `resolve_approval()`, and `register_self()` are permanently removed. Never call `wait()` or pass `waitMs`.
 

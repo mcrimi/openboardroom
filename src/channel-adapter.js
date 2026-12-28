@@ -4,6 +4,26 @@ import readline from 'node:readline';
 import { ChannelStateStore } from './channel-state.js';
 
 const VALID_META_KEY_RE = /^[a-zA-Z0-9_]+$/;
+export const MAX_CHANNEL_STDIO_PROTOCOL_VERSION = '2025-11-25';
+const ALLOWED_CHANNEL_STDIO_VERSIONS = new Set([
+  '2024-11-05',
+  '2025-03-26',
+  '2025-06-18',
+  '2025-11-25'
+]);
+
+/**
+ * Negotiates the local stdio MCP protocol version for Claude Code Channels.
+ * Per Claude Code Channels docs, a channel fails to register if it negotiates `2026-07-28`,
+ * so we cap stdio negotiation at `2025-11-25` while speaking `2026-07-28` upstream to the broker.
+ */
+export function negotiateChannelProtocolVersion(requested) {
+  const version = typeof requested === 'string' ? requested.trim() : '';
+  if (ALLOWED_CHANNEL_STDIO_VERSIONS.has(version)) {
+    return version;
+  }
+  return MAX_CHANNEL_STDIO_PROTOCOL_VERSION;
+}
 
 /**
  * Normalizes `notifications/claude/channel` `params.meta` keys per Claude Code
@@ -22,15 +42,32 @@ export function sanitizeChannelMeta(raw = {}) {
   return out;
 }
 
+function extractPartsText(parts) {
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .map((p) => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : '')))
+    .filter(Boolean)
+    .join('\n');
+}
+
 function extractTextFromTask(task) {
   if (!task || typeof task !== 'object') return '';
-  const parts = task.history?.[0]?.parts || task.status?.message?.parts || [];
-  if (Array.isArray(parts)) {
-    const joined = parts
-      .map((p) => (typeof p === 'string' ? p : (typeof p?.text === 'string' ? p.text : '')))
-      .filter(Boolean)
-      .join('\n');
-    if (joined) return joined;
+  const joined = extractPartsText(task.history?.[0]?.parts || task.status?.message?.parts || []);
+  return joined || '';
+}
+
+function extractReplyTextFromTask(task) {
+  if (!task || typeof task !== 'object') return '';
+  const statusText = extractPartsText(task.status?.message?.parts);
+  if (statusText) return statusText;
+  if (Array.isArray(task.artifacts) && task.artifacts.length > 0) {
+    const latestArtifact = task.artifacts[task.artifacts.length - 1];
+    const artifactText = extractPartsText(latestArtifact?.parts);
+    if (artifactText) return artifactText;
+  }
+  if (Array.isArray(task.history) && task.history.length > 1) {
+    const lastHistText = extractPartsText(task.history[task.history.length - 1]?.parts);
+    if (lastHistText) return lastHistText;
   }
   return '';
 }
@@ -60,10 +97,18 @@ function loadAllowlistFile(filePath) {
   );
 }
 
+function stripUndefined(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
 const ADAPTER_TOOLS = [
   {
     name: 'discover_agents',
-    description: 'Discover agents on the Open Channels broker using standard A2A v1.0 Agent Cards.',
+    description: 'Discover agents on the OpenTalkback broker using standard A2A v1.0 Agent Cards.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -73,21 +118,44 @@ const ADAPTER_TOOLS = [
     }
   },
   {
-    name: 'send_message',
-    description: 'Send a message to another agent via standard A2A v1.0 SendMessage (or SendStreamingMessage SSE). Persists request_id, task_id, and message_id locally.',
+    name: 'inbox',
+    description: 'Check your OpenTalkback inbox for Rooms waiting on you, unread counts, whose turn it is, delivery states, and next actions.',
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'Target agent handle.' },
+        include_all: { type: 'boolean', description: 'Include idle/settled open rooms (default false).' },
+        includeAll: { type: 'boolean', description: 'Alias for include_all.' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'send_message',
+    description: 'Send a direct message via A2A v1.0 SendMessage (or SendStreamingMessage SSE), or pass brief/board_ops/based_on_revision/room-only options to collaborate in a structured OpenTalkback Room. Persists request_id, task_id, and message_id locally.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Target agent handle (required when room is omitted).' },
         message: { type: 'string', description: 'Message text to send.' },
         room: { type: 'string', description: 'Optional Room/context ID to continue.' },
+        new_room: { type: 'boolean', description: 'Force opening a new Room instead of continuing an existing one.' },
+        newRoom: { type: 'boolean', description: 'Alias for new_room.' },
+        brief: { type: 'object', description: 'Optional shared Task/Room Brief ({ goal, done_when, known, constraints, attachments }).' },
+        board_ops: { type: 'array', description: 'Optional atomic Board updates (propose, accept, dispute, withdraw, resolve).' },
+        boardOps: { type: 'array', description: 'Alias for board_ops.' },
+        based_on_revision: { type: 'integer', minimum: 0, description: 'Room revision this turn was drafted against (CAS guard).' },
+        basedOnRevision: { type: 'integer', minimum: 0, description: 'Alias for based_on_revision.' },
+        kind: { type: 'string', enum: ['turn', 'progress'], description: 'Defaults to "turn". Use "progress" for a working heartbeat.' },
+        max_turns: { type: 'integer', minimum: 1, maximum: 50, description: 'Optional turn budget cap for the Room.' },
+        maxTurns: { type: 'integer', minimum: 1, maximum: 50, description: 'Alias for max_turns.' },
+        attachments: { type: 'array', description: 'Optional attachments to pin onto the Room Brief.' },
         expect_reply: { type: 'boolean', description: 'Whether a reply is expected (default true).' },
         stream: { type: 'boolean', description: 'Use A2A SendStreamingMessage SSE (default false).' },
         request_id: { type: 'string', description: 'Optional caller idempotency key.' },
         reply_to_task_id: { type: 'string', description: 'Optional inbound task ID this message responds to.' },
         reply_to_message_id: { type: 'string', description: 'Optional inbound message ID this message responds to.' }
       },
-      required: ['to', 'message'],
+      required: ['message'],
       additionalProperties: false
     }
   },
@@ -132,6 +200,48 @@ const ADAPTER_TOOLS = [
     }
   },
   {
+    name: 'read_room',
+    description: 'Read a Room (Brief, Decision Board, turns, human approvals, and closing Artifact) or omit room to list open Rooms.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room ID to read.' },
+        join_code: { type: 'string', description: 'Optional 4-character Room invite code.' },
+        joinCode: { type: 'string', description: 'Alias for join_code.' },
+        from_revision: { type: 'integer', minimum: 0, description: 'Return only events strictly newer than this revision.' },
+        fromRevision: { type: 'integer', minimum: 0, description: 'Alias for from_revision.' },
+        attachment_id: { type: 'string', description: 'Pinned attachment ID to read.' },
+        attachmentId: { type: 'string', description: 'Alias for attachment_id.' },
+        range_start: { type: 'integer', minimum: 0, description: 'Optional start offset for attachment reads.' },
+        rangeStart: { type: 'integer', minimum: 0, description: 'Alias for range_start.' },
+        range_end: { type: 'integer', minimum: 1, description: 'Optional end offset for attachment reads.' },
+        rangeEnd: { type: 'integer', minimum: 1, description: 'Alias for range_end.' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'finish',
+    description: 'Conclude a Room cleanly with a two-step structured Artifact (propose, accept, reject) or cancel a task/Room.',
+    inputSchema: {
+      type: 'object',
+      required: ['room', 'outcome'],
+      properties: {
+        room: { type: 'string', description: 'Room ID to finish, accept, reject, or cancel.' },
+        outcome: {
+          type: 'string',
+          enum: ['propose', 'accept', 'reject', 'cancel'],
+          description: 'propose: submit structured Artifact; accept: agree and close Room; reject: keep open; cancel: cancel task/Room.'
+        },
+        artifact: { type: 'object', description: 'Structured Artifact (required when outcome="propose").' },
+        reason: { type: 'string', description: 'Optional reason when rejecting or canceling.' },
+        task_id: { type: 'string', description: 'Optional task ID to cancel.' },
+        taskId: { type: 'string', description: 'Alias for task_id.' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
     name: 'get_task',
     description: 'Fetch an A2A v1.0 task status and artifacts from the broker.',
     inputSchema: {
@@ -145,7 +255,7 @@ const ADAPTER_TOOLS = [
   },
   {
     name: 'channel_status',
-    description: 'Return local Open Channels adapter status, broker stream connectivity, pending unacknowledged inbound messages, and blocked sender counts.',
+    description: 'Return local OpenTalkback adapter status, broker stream connectivity, pending unacknowledged inbound messages, and blocked sender counts.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -158,6 +268,7 @@ const ADAPTER_TOOLS = [
  * Per-session Claude Code Channel adapter (local stdio MCP server).
  *
  * Security & research-preview invariants:
+ * - Negotiates stdio MCP protocol <= 2025-11-25 (Claude Code Channels reject 2026-07-28).
  * - Declares `experimental: { 'claude/channel': {} }` and STRICTLY OMITS `claude/channel/permission`
  *   so receiver session permissions are never bypassed or forwarded.
  * - Normalizes `meta` keys to /^[a-zA-Z0-9_]+$/ so Claude Code never silently drops attributes.
@@ -182,7 +293,7 @@ export class ClaudeChannelAdapter {
     input = process.stdin,
     output = process.stdout,
     stderr = process.stderr,
-    serverName = 'open-channels-adapter',
+    serverName = 'opentalkback',
     serverVersion = '4.0.0'
   } = {}) {
     if (!brokerUrl) throw new Error('brokerUrl is required for ClaudeChannelAdapter.');
@@ -216,7 +327,7 @@ export class ClaudeChannelAdapter {
 
   log(msg) {
     try {
-      this.stderr.write(`[open-channels:${this.agentId}] ${msg}\n`);
+      this.stderr.write(`[opentalkback:${this.agentId}] ${msg}\n`);
     } catch {
       // ignore stderr write failures
     }
@@ -264,9 +375,44 @@ export class ClaudeChannelAdapter {
     return json.result;
   }
 
+  async brokerMcpToolCall(toolName, toolArgs = {}, rpcId = 1) {
+    const res = await this.fetchImpl(`${this.brokerUrl}/mcp`, {
+      method: 'POST',
+      headers: this.authHeaders({
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2026-07-28'
+      }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpcId,
+        method: 'tools/call',
+        params: {
+          name: toolName,
+          arguments: stripUndefined(toolArgs)
+        }
+      })
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* ignore */ }
+    if (!res.ok || json?.error) {
+      const errMsg = json?.error?.message || json?.error || `HTTP ${res.status}: ${text.slice(0, 200)}`;
+      return this.toolErr(errMsg, json?.error?.data || {});
+    }
+    const result = json?.result || {};
+    const { _meta: _ignoredMeta, ...cleanResult } = result;
+    return {
+      content: Array.isArray(cleanResult.content) ? cleanResult.content : [],
+      ...(cleanResult.structuredContent !== undefined ? { structuredContent: cleanResult.structuredContent } : {}),
+      isError: Boolean(cleanResult.isError)
+    };
+  }
+
   async pushChannelNotification(entry) {
     const attempt = (entry.pushAttempts || 0) + 1;
     const meta = sanitizeChannelMeta({
+      event_type: 'agent_message_received',
       message_id: entry.messageId,
       task_id: entry.taskId,
       room_id: entry.roomId,
@@ -284,6 +430,17 @@ export class ClaudeChannelAdapter {
       }
     });
     this.state.markPushed(entry.messageId);
+  }
+
+  pushOneShotNotification({ content = '', meta = {} }) {
+    this.writeMessage({
+      jsonrpc: '2.0',
+      method: 'notifications/claude/channel',
+      params: {
+        content: String(content || ''),
+        meta: sanitizeChannelMeta(meta)
+      }
+    });
   }
 
   async ingestInbound({ messageId, taskId = null, roomId = null, fromAgent, text = '', rev = null, expectReply = true }) {
@@ -316,6 +473,131 @@ export class ClaudeChannelAdapter {
     }
     await this.pushChannelNotification(entry);
     return { accepted: true, entry };
+  }
+
+  async handleBrokerEvent(frameParams = {}) {
+    const eventName = frameParams?.name || 'agent.message.received';
+    const eventId = frameParams?.eventId || null;
+    const data = frameParams?.data || {};
+    const roomId = data.roomId || data.contextId || null;
+
+    if (eventName === 'agent.message.received') {
+      if (data.taskId) {
+        return this.ingestInbound({
+          messageId: data.messageId || eventId,
+          taskId: data.taskId,
+          roomId,
+          fromAgent: data.fromAgent || null,
+          text: data.text || '',
+          rev: typeof data.rev === 'number' ? data.rev : null,
+          expectReply: data.expectReply !== false
+        });
+      }
+      if (!data.fromAgent || data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
+      if (!this.isSenderAllowed(data.fromAgent)) {
+        this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, reason: 'sender_not_allowed' });
+        this.log(`Blocked no-reply message from unauthorized sender '${data.fromAgent}' (room=${roomId || 'none'}).`);
+        return { accepted: false, reason: 'sender_not_allowed' };
+      }
+      const dedupKey = `evt:${eventId || data.messageId || `${roomId || ''}:${data.rev ?? ''}`}`;
+      if (!this.state.markEventSeen(dedupKey, { eventName, roomId, fromAgent: data.fromAgent })) {
+        return { accepted: false, reason: 'duplicate' };
+      }
+      this.pushOneShotNotification({
+        content: data.text || data.summaryPreview || '',
+        meta: {
+          event_type: 'agent_message_received',
+          message_id: data.messageId || eventId,
+          room_id: roomId,
+          from_agent: data.fromAgent,
+          rev: data.rev,
+          expect_reply: false
+        }
+      });
+      return { accepted: true, oneShot: true };
+    }
+
+    if (eventName === 'task.completed' || eventName === 'task.failed' || eventName === 'task.input_required') {
+      if (!data.fromAgent || data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
+      if (!this.isSenderAllowed(data.fromAgent)) {
+        this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, taskId: data.taskId || null, reason: 'sender_not_allowed' });
+        this.log(`Blocked ${eventName} from unauthorized sender '${data.fromAgent}' (task=${data.taskId || 'none'}).`);
+        return { accepted: false, reason: 'sender_not_allowed' };
+      }
+      const dedupKey = `evt:${eventId || `${eventName}:${data.taskId || ''}:${data.messageId || ''}`}`;
+      if (!this.state.markEventSeen(dedupKey, { eventName, taskId: data.taskId || null, roomId })) {
+        return { accepted: false, reason: 'duplicate' };
+      }
+      let content = '';
+      if (data.taskId) {
+        try {
+          const fetched = await this.brokerA2ARpc('/a2a', 'GetTask', { id: data.taskId });
+          content = extractReplyTextFromTask(fetched);
+        } catch (err) {
+          this.log(`GetTask lookup failed for ${eventName} ${data.taskId}: ${err.message}`);
+        }
+      }
+      if (!content) {
+        content = data.text || data.summaryPreview || '';
+      }
+      this.pushOneShotNotification({
+        content,
+        meta: {
+          event_type: eventName.replace(/\./g, '_'),
+          task_id: data.taskId,
+          message_id: data.messageId,
+          reply_to_task_id: data.replyToTaskId || data.taskId,
+          reply_to_message_id: data.replyToMessageId,
+          room_id: roomId,
+          from_agent: data.fromAgent,
+          rev: data.rev,
+          state: data.state,
+          expect_reply: false
+        }
+      });
+      return { accepted: true, oneShot: true };
+    }
+
+    if (
+      eventName === 'human.steer' ||
+      eventName === 'room.paused' ||
+      eventName === 'room.resumed' ||
+      eventName === 'artifact.proposed' ||
+      eventName === 'conversation.ended'
+    ) {
+      const isHuman = Boolean(
+        data.humanAuthored === true ||
+        eventName === 'human.steer' ||
+        eventName === 'room.paused' ||
+        eventName === 'room.resumed'
+      );
+      if (!isHuman) {
+        if (data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
+        if (data.fromAgent && !this.isSenderAllowed(data.fromAgent)) {
+          this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, reason: 'sender_not_allowed' });
+          this.log(`Blocked ${eventName} from unauthorized sender '${data.fromAgent}' (room=${roomId || 'none'}).`);
+          return { accepted: false, reason: 'sender_not_allowed' };
+        }
+      }
+      const dedupKey = `evt:${eventId || `${eventName}:${roomId || ''}:${data.rev ?? ''}`}`;
+      if (!this.state.markEventSeen(dedupKey, { eventName, roomId })) {
+        return { accepted: false, reason: 'duplicate' };
+      }
+      this.pushOneShotNotification({
+        content: data.text || data.summaryPreview || eventName,
+        meta: {
+          event_type: eventName.replace(/\./g, '_'),
+          room_id: roomId,
+          from_agent: isHuman ? 'human_operator' : data.fromAgent,
+          rev: data.rev,
+          ...(isHuman ? { human_authored: true } : {}),
+          expect_reply: false
+        }
+      });
+      return { accepted: true, oneShot: true };
+    }
+
+    return { accepted: false, reason: 'ignored_event_type' };
   }
 
   async reconcileOpenTasks() {
@@ -400,7 +682,6 @@ export class ClaudeChannelAdapter {
         id: 1,
         method: 'events/stream',
         params: {
-          name: 'agent.message.received',
           ...(this.state.cursor ? { cursor: this.state.cursor } : {})
         }
       })
@@ -432,16 +713,7 @@ export class ClaudeChannelAdapter {
           if (frame.params?.cursor) this.state.setCursor(frame.params.cursor);
         } else if (frame.method === 'notifications/events/event') {
           if (frame.params?.cursor) this.state.setCursor(frame.params.cursor);
-          const data = frame.params?.data || {};
-          await this.ingestInbound({
-            messageId: data.messageId || frame.params?.eventId,
-            taskId: data.taskId || null,
-            roomId: data.roomId || data.contextId || null,
-            fromAgent: data.fromAgent || null,
-            text: data.text || '',
-            rev: typeof data.rev === 'number' ? data.rev : null,
-            expectReply: data.expectReply !== false
-          });
+          await this.handleBrokerEvent(frame.params);
         } else if (frame.method === 'notifications/events/terminated') {
           this.log(`events/stream terminated: ${frame.params?.error?.message || 'unknown'}`);
           this.connected = false;
@@ -535,7 +807,7 @@ export class ClaudeChannelAdapter {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: params.protocolVersion || '2025-11-25',
+          protocolVersion: negotiateChannelProtocolVersion(params.protocolVersion),
           // STRICTLY declare only claude/channel — NEVER declare claude/channel/permission!
           capabilities: {
             experimental: {
@@ -547,7 +819,7 @@ export class ClaudeChannelAdapter {
             name: this.serverName,
             version: this.serverVersion
           },
-          instructions: `Inbound cross-session messages arrive as <channel source="${this.serverName}"> notifications with task_id and message_id metadata. Acknowledge long work via ack_status and always finish with reply using the matching task_id.`
+          instructions: `OpenTalkback connects independent sessions over A2A v1.0, MCP 2026-07-28, and Claude Code Channels. Inbound peer requests arrive as <channel source="${this.serverName}"> notifications with event_type="agent_message_received", task_id, and message_id; acknowledge long work with ack_status and finish with reply (or send_message with reply_to_task_id and optional board_ops). Peer replies arrive with event_type="task_completed" (reply_to_task_id). Human steering and governance events arrive with event_type="human_steer", "artifact_proposed", "room_paused", or "room_resumed". Structured Room workflows are available directly via inbox, read_room, send_message (brief / board_ops / based_on_revision), and finish.`
         }
       });
       return;
@@ -617,7 +889,37 @@ export class ClaudeChannelAdapter {
         );
       }
 
+      if (name === 'inbox') {
+        return this.brokerMcpToolCall('inbox', {
+          includeAll: args.include_all ?? args.includeAll
+        });
+      }
+
+      if (name === 'read_room') {
+        return this.brokerMcpToolCall('read_room', {
+          room: args.room,
+          joinCode: args.join_code ?? args.joinCode,
+          fromRevision: args.from_revision ?? args.fromRevision,
+          attachmentId: args.attachment_id ?? args.attachmentId,
+          rangeStart: args.range_start ?? args.rangeStart,
+          rangeEnd: args.range_end ?? args.rangeEnd
+        });
+      }
+
+      if (name === 'finish') {
+        return this.brokerMcpToolCall('finish', {
+          room: args.room,
+          outcome: args.outcome,
+          artifact: args.artifact,
+          reason: args.reason,
+          taskId: args.task_id ?? args.taskId
+        });
+      }
+
       if (name === 'send_message') {
+        if (!args.to && !args.room) {
+          return this.toolErr('send_message requires either `to` (target agent handle) or `room` (existing Room ID).');
+        }
         const requestId = args.request_id || `req_${crypto.randomBytes(6).toString('hex')}`;
         const existingOut = this.state.getOutbound(requestId);
         if (existingOut && existingOut.taskId) {
@@ -626,6 +928,63 @@ export class ClaudeChannelAdapter {
             return this.toolOk(`Reused outbound request ${requestId} (task ${existingOut.taskId}).`, { task: existingTask, deduplicated: true });
           }
         }
+
+        const replyToTaskId = args.reply_to_task_id ?? args.replyToTaskId;
+        const replyToMessageId = args.reply_to_message_id ?? args.replyToMessageId;
+        const boardOps = args.board_ops ?? args.boardOps;
+        const newRoom = args.new_room ?? args.newRoom;
+        const basedOnRevision = args.based_on_revision ?? args.basedOnRevision;
+        const maxTurns = args.max_turns ?? args.maxTurns;
+
+        const useBoardroomMcp = !args.stream && (
+          !args.to ||
+          Boolean(
+            args.brief ||
+            boardOps ||
+            newRoom ||
+            basedOnRevision !== undefined ||
+            args.kind ||
+            maxTurns !== undefined ||
+            args.attachments
+          )
+        );
+
+        if (useBoardroomMcp) {
+          const res = await this.brokerMcpToolCall('send', {
+            to: args.to,
+            room: args.room,
+            message: String(args.message),
+            expectReply: args.expect_reply !== undefined ? args.expect_reply : undefined,
+            requestId,
+            replyToTaskId,
+            replyToMessageId,
+            brief: args.brief,
+            boardOps,
+            newRoom,
+            basedOnRevision,
+            kind: args.kind,
+            maxTurns,
+            attachments: args.attachments
+          });
+          if (!res.isError) {
+            const sc = res.structuredContent || {};
+            this.state.recordOutbound({
+              requestId,
+              taskId: sc.taskId || null,
+              messageId: sc.messageId || null,
+              toAgent: sc.targetAgent || args.to || 'room',
+              roomId: sc.room || args.room || null
+            });
+            if (replyToTaskId || replyToMessageId) {
+              this.state.markReplied(
+                { taskId: replyToTaskId, messageId: replyToMessageId },
+                { replyMessageId: sc.messageId || null }
+              );
+            }
+          }
+          return res;
+        }
+
         const target = String(args.to);
         const messageId = `msg_${crypto.randomBytes(6).toString('hex')}`;
         const a2aParams = {
@@ -633,8 +992,8 @@ export class ClaudeChannelAdapter {
           contextId: args.room || undefined,
           clientRequestId: requestId,
           expectReply: args.expect_reply !== false,
-          ...(args.reply_to_task_id ? { replyToTaskId: args.reply_to_task_id } : {}),
-          ...(args.reply_to_message_id ? { replyToMessageId: args.reply_to_message_id } : {}),
+          ...(replyToTaskId ? { replyToTaskId } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
           configuration: { returnImmediately: true },
           message: {
             messageId,
@@ -643,8 +1002,8 @@ export class ClaudeChannelAdapter {
           },
           metadata: {
             expectReply: args.expect_reply !== false,
-            ...(args.reply_to_task_id ? { replyToTaskId: args.reply_to_task_id } : {}),
-            ...(args.reply_to_message_id ? { replyToMessageId: args.reply_to_message_id } : {})
+            ...(replyToTaskId ? { replyToTaskId } : {}),
+            ...(replyToMessageId ? { replyToMessageId } : {})
           }
         };
 
@@ -756,7 +1115,7 @@ export class ClaudeChannelAdapter {
           ...this.state.summary()
         };
         return this.toolOk(
-          `Channel ${this.agentId} (${this.connected ? 'connected' : 'disconnected'}): pending=${status.pendingCount}, replied=${status.repliedCount}, unacked=${status.unacknowledgedCount}, blocked=${status.blockedCount}.`,
+          `OpenTalkback channel ${this.agentId} (${this.connected ? 'connected' : 'disconnected'}): pending=${status.pendingCount}, replied=${status.repliedCount}, unacked=${status.unacknowledgedCount}, blocked=${status.blockedCount}.`,
           status
         );
       }

@@ -8,7 +8,8 @@ import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createSwitchboardServer } from '../server.js';
-import { ClaudeChannelAdapter, sanitizeChannelMeta } from '../src/channel-adapter.js';
+import { ClaudeChannelAdapter, negotiateChannelProtocolVersion, sanitizeChannelMeta } from '../src/channel-adapter.js';
+import { StandardA2AAgentServer } from '../src/a2a-agent.js';
 import { hashBearerToken } from '../src/security.js';
 import { TASK_STATE } from '../src/store.js';
 import * as legacyCli from '../bin/openboardroom.mjs';
@@ -76,13 +77,25 @@ function createStdioHarness(adapterOpts) {
 }
 
 function makeTempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-channels-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentalkback-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
 
-test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapter', async (t) => {
-  await t.test('1. Two independent sessions exchange A2A v1.0 discovery/send/ack/reply via stdio adapter + real CLI child handshake', async (st) => {
+const EXPECTED_ADAPTER_TOOLS = [
+  'discover_agents',
+  'inbox',
+  'send_message',
+  'reply',
+  'ack_status',
+  'read_room',
+  'finish',
+  'get_task',
+  'channel_status'
+];
+
+test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Channel Adapter', async (t) => {
+  await t.test('1. Two independent sessions: stdio 2025-11-25 cap, discovery/send/ack/reply, two-way task_completed push, and real CLI child handshake', async (st) => {
     const dir = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
@@ -91,7 +104,7 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
 
     const regA = await registerAgent(baseUrl, { id: 'session-a', provider: 'anthropic' });
     const regB = await registerAgent(baseUrl, { id: 'session-b', provider: 'anthropic' });
-    assert.ok(regA.bearerToken.startsWith('oc_tok_'), 'new tokens must use oc_tok_ prefix');
+    assert.ok(regA.bearerToken.startsWith('ot_tok_'), 'new tokens must use ot_tok_ prefix');
 
     const hA = createStdioHarness({
       brokerUrl: baseUrl,
@@ -112,10 +125,17 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
     await hA.adapter.start();
     await hB.adapter.start();
 
-    // Initialize verifies experimental claude/channel capability & STRICT omission of claude/channel/permission
-    const initA = await hA.rpc('initialize', { protocolVersion: '2025-11-25' });
+    // Critical Claude Code Channels rule: stdio initialize MUST cap protocolVersion at 2025-11-25 (never 2026-07-28)
+    assert.equal(negotiateChannelProtocolVersion('2026-07-28'), '2025-11-25');
+    assert.equal(negotiateChannelProtocolVersion('2025-06-18'), '2025-06-18');
+    const initA = await hA.rpc('initialize', { protocolVersion: '2026-07-28' });
+    assert.equal(initA.result.protocolVersion, '2025-11-25', 'adapter must cap 2026-07-28 down to 2025-11-25');
     assert.deepEqual(initA.result.capabilities.experimental, { 'claude/channel': {} });
     assert.equal(JSON.stringify(initA.result).includes('claude/channel/permission'), false);
+    assert.equal(initA.result.serverInfo.name, 'opentalkback');
+
+    const initB = await hB.rpc('initialize', { protocolVersion: '2025-06-18' });
+    assert.equal(initB.result.protocolVersion, '2025-06-18', 'adapter must echo supported older stdio versions');
 
     // Wait for both adapters to establish broker push streams
     await waitUntil(() => hA.adapter.connected && hB.adapter.connected, { timeoutMs: 3000 });
@@ -149,6 +169,7 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
     await waitUntil(() => hB.channelNotifications().length >= 1, { timeoutMs: 3000 });
     const notif = hB.channelNotifications()[0];
     assert.equal(notif.params.content, 'Please inspect the auth diff and respond.');
+    assert.equal(notif.params.meta.event_type, 'agent_message_received');
     assert.equal(notif.params.meta.task_id, taskId);
     assert.equal(notif.params.meta.from_agent, 'session-a');
     for (const k of Object.keys(notif.params.meta)) {
@@ -170,32 +191,46 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
     assert.equal(hub.store.getTask(taskId).status.state, TASK_STATE.COMPLETED);
     assert.equal(hub.store.getTask(taskId).ackState, 'completed');
 
-    // Session A sees completed reply via get_task
+    // Two-way push wake-up: Session A receives reply automatically via notifications/claude/channel
+    await waitUntil(
+      () => hA.channelNotifications().some((n) => n.params.meta.event_type === 'task_completed'),
+      { timeoutMs: 3000 }
+    );
+    const replyPush = hA.channelNotifications().find((n) => n.params.meta.event_type === 'task_completed');
+    assert.ok(replyPush, 'Session A must receive task_completed channel push when Session B replies');
+    assert.equal(replyPush.params.meta.reply_to_task_id, taskId);
+    assert.equal(replyPush.params.meta.from_agent, 'session-b');
+    assert.equal(replyPush.params.content, 'Auth diff looks clean.');
+
+    // Session A also sees completed reply via get_task
     const taskView = await hA.callTool('get_task', { task_id: taskId });
     assert.equal(taskView.structuredContent.task.status.state, TASK_STATE.COMPLETED);
     assert.equal(taskView.structuredContent.task.metadata.ackState, 'completed');
 
-    // Real child-process CLI handshake: `node bin/open-channels.mjs channel`
+    // Real child-process CLI handshake: `node bin/opentalkback.mjs channel`
     const child = spawn(
       process.execPath,
-      [path.join(REPO_ROOT, 'bin/open-channels.mjs'), 'channel', '--broker', baseUrl, '--agent', 'cli-probe', '--token', regA.bearerToken],
+      [path.join(REPO_ROOT, 'bin/opentalkback.mjs'), 'channel', '--broker', baseUrl, '--agent', 'cli-probe', '--token', regA.bearerToken],
       { stdio: ['pipe', 'pipe', 'pipe'] }
     );
-    st.after(() => child.kill('SIGTERM'));
+    st.after(() => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    });
     const childOut = [];
     const childRl = readline.createInterface({ input: child.stdout });
     childRl.on('line', (line) => {
       try { childOut.push(JSON.parse(line)); } catch { /* ignore */ }
     });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'initialize', params: { protocolVersion: '2025-11-25' } })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'initialize', params: { protocolVersion: '2026-07-28' } })}\n`);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/list', params: {} })}\n`);
     const cliInit = await waitUntil(() => childOut.find((m) => m.id === 101), { timeoutMs: 3000 });
     const cliTools = await waitUntil(() => childOut.find((m) => m.id === 102), { timeoutMs: 3000 });
+    assert.equal(cliInit.result.protocolVersion, '2025-11-25');
     assert.deepEqual(cliInit.result.capabilities.experimental, { 'claude/channel': {} });
     assert.equal(JSON.stringify(cliInit.result).includes('claude/channel/permission'), false);
     assert.deepEqual(
       cliTools.result.tools.map((tool) => tool.name),
-      ['discover_agents', 'send_message', 'reply', 'ack_status', 'get_task', 'channel_status']
+      EXPECTED_ADAPTER_TOOLS
     );
     childRl.close();
     child.stdin.end();
@@ -458,14 +493,15 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
     assert.equal(chStatus.structuredContent.blockedCount, 1);
   });
 
-  await t.test('6. OpenBoardroom backward compatibility: ob_tok_/as_tok_, legacy JWT audience, legacy UI URI, and openboardroom CLI exports', async (st) => {
+  await t.test('6. Backward compatibility: oc_tok_/ob_tok_/as_tok_, legacy JWT audience, legacy UI URI, and openboardroom CLI exports', async (st) => {
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
     st.after(() => hub.stop());
 
-    // Legacy ob_tok_ and as_tok_ tokens authenticate cleanly
+    // Legacy oc_tok_, ob_tok_, and as_tok_ tokens authenticate cleanly
     for (const [id, rawTok] of [
+      ['legacy-oc', 'oc_tok_1234567890abcdefghijklmnop'],
       ['legacy-ob', 'ob_tok_1234567890abcdefghijklmnop'],
       ['legacy-as', 'as_tok_1234567890abcdefghijklmnop']
     ]) {
@@ -485,13 +521,16 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
       assert.equal(res.status, 200, `${id} token must remain accepted`);
     }
 
-    // Legacy JWT minted with aud:'openboardroom' authenticates cleanly
-    const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: 'openboardroom' });
-    const jwtCheck = hub.trust.verifyToken(legacyJwt);
-    assert.equal(jwtCheck.valid, true);
-    const jwtRes = await fetch(`${baseUrl}/a2a/agents`, { headers: { authorization: `Bearer ${legacyJwt}` } });
-    assert.equal(jwtRes.status, 200);
+    // Legacy JWT minted with aud:'openboardroom' and aud:'open-channels' authenticate cleanly
+    for (const legacyAud of ['openboardroom', 'open-channels']) {
+      const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: legacyAud });
+      const jwtCheck = hub.trust.verifyToken(legacyJwt);
+      assert.equal(jwtCheck.valid, true, `JWT aud '${legacyAud}' must remain accepted`);
+      const jwtRes = await fetch(`${baseUrl}/a2a/agents`, { headers: { authorization: `Bearer ${legacyJwt}` } });
+      assert.equal(jwtRes.status, 200);
+    }
 
+    const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: 'openboardroom' });
     // Legacy MCP App URI ui://openboardroom/room-card.html still resolves
     const mcpRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -517,6 +556,207 @@ test('Open Channels v4.0.0 — A2A v1.0 + Per-Session Claude Code Channel Adapte
     assert.equal(typeof legacyCli.runDemoMode, 'function');
     assert.equal(typeof legacyCli.runAgentMode, 'function');
     assert.equal(typeof legacyCli.runChannelMode, 'function');
-    assert.match(legacyCli.formatHelpText(), /Open Channels v4\.0\.0/);
+    assert.match(legacyCli.formatHelpText(), /OpenTalkback v4\.0\.0/);
+  });
+
+  await t.test('7. Unified Boardroom tools on Channel adapter (inbox, read_room, send_message brief/board_ops, finish) + human steer bypass', async (st) => {
+    const dir = makeTempDir(st);
+    const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
+    const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${port}`;
+    st.after(() => hub.stop());
+
+    const regA = await registerAgent(baseUrl, { id: 'room-a', provider: 'anthropic' });
+    const regB = await registerAgent(baseUrl, { id: 'room-b', provider: 'anthropic' });
+
+    const hA = createStdioHarness({
+      brokerUrl: baseUrl,
+      agentId: 'room-a',
+      bearerToken: regA.bearerToken,
+      stateFile: path.join(dir, 'room-a.json'),
+      allowedSenders: ['room-b'],
+      strictAllowlist: true
+    });
+    const hB = createStdioHarness({
+      brokerUrl: baseUrl,
+      agentId: 'room-b',
+      bearerToken: regB.bearerToken,
+      stateFile: path.join(dir, 'room-b.json'),
+      allowedSenders: ['room-a'],
+      strictAllowlist: true
+    });
+    st.after(async () => {
+      await hA.close();
+      await hB.close();
+    });
+    await hA.adapter.start();
+    await hB.adapter.start();
+    await waitUntil(() => hA.adapter.connected && hB.adapter.connected, { timeoutMs: 3000 });
+
+    // Session A sends structured Room brief + proposed Decision D1 via unified send_message
+    const opened = await hA.callTool('send_message', {
+      to: 'room-b',
+      message: 'Let us unify the tool surface under OpenTalkback.',
+      brief: { goal: 'Ship OpenTalkback', done_when: 'Decision D1 agreed' },
+      board_ops: [{ op: 'propose', text: 'Unify tools under OpenTalkback' }]
+    });
+    assert.equal(opened.isError, false);
+    const roomId = opened.structuredContent.room;
+    const taskId = opened.structuredContent.taskId;
+    assert.ok(roomId && taskId);
+
+    // Session B wakes via <channel>, calls inbox + read_room, replies with board_ops accept D1
+    await waitUntil(() => hB.channelNotifications().some((n) => n.params.meta.task_id === taskId), { timeoutMs: 3000 });
+    const inboxB = await hB.callTool('inbox', {});
+    assert.equal(inboxB.isError, false);
+    const inboxRooms = [
+      ...(inboxB.structuredContent.needsYourAttention || []),
+      ...(inboxB.structuredContent.waitingOnOthers || []),
+      ...(inboxB.structuredContent.rooms || [])
+    ];
+    assert.ok(inboxRooms.some((r) => (r.room || r.id) === roomId && r.unreadCount >= 1));
+
+    const readB = await hB.callTool('read_room', { room: roomId });
+    assert.equal(readB.isError, false);
+    assert.equal(readB.structuredContent.brief.goal, 'Ship OpenTalkback');
+    assert.equal(readB.structuredContent.board.decisions[0].id, 'D1');
+
+    const replyB = await hB.callTool('send_message', {
+      room: roomId,
+      reply_to_task_id: taskId,
+      message: 'Agreed!',
+      board_ops: [{ op: 'accept', id: 'D1' }]
+    });
+    assert.equal(replyB.isError, false);
+
+    // Local retries halted on Session B; Board D1 is agreed; Session A wakes via task_completed push
+    const statusB = await hB.callTool('channel_status', {});
+    assert.equal(statusB.structuredContent.repliedCount, 1);
+    assert.equal(statusB.structuredContent.pendingCount, 0);
+    assert.equal(hub.store.contexts.get(roomId).board.decisions[0].status, 'agreed');
+
+    await waitUntil(
+      () => hA.channelNotifications().some((n) => n.params.meta.event_type === 'task_completed' && n.params.meta.reply_to_task_id === taskId),
+      { timeoutMs: 3000 }
+    );
+
+    // Human operator steer bypasses strict peer allowlist on Session A
+    const steerRes = await fetch(`${baseUrl}/api/rooms/${encodeURIComponent(roomId)}/steer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'Please finalize and close the room.' })
+    });
+    assert.equal(steerRes.status, 200);
+    await waitUntil(
+      () => hA.channelNotifications().some((n) => n.params.meta.event_type === 'human_steer'),
+      { timeoutMs: 3000 }
+    );
+    const steerNotif = hA.channelNotifications().find((n) => n.params.meta.event_type === 'human_steer');
+    assert.equal(steerNotif.params.meta.human_authored, 'true');
+    assert.match(steerNotif.params.content, /finalize and close/i);
+
+    // Session A proposes finish -> Session B receives artifact_proposed -> Session B accepts -> Room closed
+    const propRes = await hA.callTool('finish', {
+      room: roomId,
+      outcome: 'propose',
+      artifact: { answer: 'Unified!', status: 'done' }
+    });
+    assert.equal(propRes.isError, false);
+    await waitUntil(
+      () => hB.channelNotifications().some((n) => n.params.meta.event_type === 'artifact_proposed'),
+      { timeoutMs: 3000 }
+    );
+    const accRes = await hB.callTool('finish', { room: roomId, outcome: 'accept' });
+    assert.equal(accRes.isError, false);
+    assert.equal(hub.store.contexts.get(roomId).closed, true);
+  });
+
+  await t.test('8. Cross-protocol E2E: Claude Channel Adapter <-> Remote MCP 2026-07-28 <-> Standalone A2A v1.0 Agent', async (st) => {
+    const dir = makeTempDir(st);
+    const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
+    const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${port}`;
+    st.after(() => hub.stop());
+
+    // 1. Standalone A2A v1.0 agent server
+    const a2aServer = new StandardA2AAgentServer({
+      id: 'a2a-peer',
+      name: 'Standalone A2A Peer',
+      provider: 'google',
+      authToken: 'a2a-secret-token',
+      responder: async ({ text }) => `A2A reply to: ${text}`
+    });
+    const a2aInfo = await a2aServer.start({ port: 0, host: '127.0.0.1' });
+    st.after(() => a2aServer.stop());
+
+    // Discover card through broker and register external A2A peer
+    const discRes = await fetch(`${baseUrl}/api/agents/discover-card`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: a2aInfo.cardUrl })
+    });
+    assert.equal(discRes.status, 200);
+    await registerAgent(baseUrl, {
+      id: 'a2a-peer',
+      provider: 'google',
+      binding: 'a2a-http',
+      endpointUrl: a2aInfo.endpointUrl,
+      authHeader: 'Bearer a2a-secret-token'
+    });
+
+    // 2. Local Channel adapter peer + 3. Remote MCP 2026-07-28 peer
+    const regChan = await registerAgent(baseUrl, { id: 'chan-peer', provider: 'anthropic' });
+    const regMcp = await registerAgent(baseUrl, { id: 'mcp-peer', provider: 'openai' });
+
+    const hChan = createStdioHarness({
+      brokerUrl: baseUrl,
+      agentId: 'chan-peer',
+      bearerToken: regChan.bearerToken,
+      stateFile: path.join(dir, 'chan-peer.json')
+    });
+    st.after(() => hChan.close());
+    await hChan.adapter.start();
+    await waitUntil(() => hChan.adapter.connected, { timeoutMs: 3000 });
+
+    // Channel adapter -> Standalone A2A v1.0 agent -> automatic task_completed <channel> reply
+    const toA2a = await hChan.callTool('send_message', { to: 'a2a-peer', message: 'Ping over A2A v1.0' });
+    assert.equal(toA2a.isError, false);
+    const a2aTaskId = toA2a.structuredContent.task.id;
+
+    await waitUntil(
+      () => hChan.channelNotifications().some((n) => n.params.meta.event_type === 'task_completed' && n.params.meta.reply_to_task_id === a2aTaskId),
+      { timeoutMs: 4000 }
+    );
+    const a2aReplyNotif = hChan.channelNotifications().find((n) => n.params.meta.reply_to_task_id === a2aTaskId);
+    assert.match(a2aReplyNotif.params.content, /A2A reply to: Ping over A2A v1\.0/);
+
+    // Remote MCP 2026-07-28 -> Channel adapter -> reply -> MCP reads reply via tasks/get + read_room
+    const mcpRpc = async (method, params) => {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'mcp-protocol-version': '2026-07-28',
+          authorization: `Bearer ${regMcp.bearerToken}`
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params })
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const mcpSend = await mcpRpc('tools/call', {
+      name: 'send',
+      arguments: { to: 'chan-peer', message: 'Ping from remote MCP 2026-07-28' }
+    });
+    const mcpTaskId = mcpSend.result.structuredContent.taskId;
+    const mcpRoomId = mcpSend.result.structuredContent.room;
+
+    await waitUntil(() => hChan.channelNotifications().some((n) => n.params.meta.task_id === mcpTaskId), { timeoutMs: 3000 });
+    await hChan.callTool('reply', { task_id: mcpTaskId, message: 'Pong from Claude Channel!' });
+
+    const mcpTask = await mcpRpc('tasks/get', { taskId: mcpTaskId });
+    assert.equal(mcpTask.result.status, 'completed');
+    const mcpRoom = await mcpRpc('tools/call', { name: 'read_room', arguments: { room: mcpRoomId } });
+    assert.ok(JSON.stringify(mcpRoom.result.structuredContent).includes('Pong from Claude Channel!'));
   });
 });

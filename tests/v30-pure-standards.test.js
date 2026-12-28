@@ -194,7 +194,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     assert.equal(tools.status, 200);
     assert.equal(typeof tools.json.result.ttlMs, 'number');
     assert.equal(tools.json.result.cacheScope, 'public');
-    assert.equal(tools.json.result._meta['io.modelcontextprotocol/serverInfo'].name, 'open-channels-broker');
+    assert.equal(tools.json.result._meta['io.modelcontextprotocol/serverInfo'].name, 'opentalkback-broker');
     assert.deepEqual(
       tools.json.result.tools.map((tool) => tool.name),
       ['list_agents', 'inbox', 'send', 'read_room', 'finish']
@@ -205,7 +205,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     assert.equal(resList.status, 200);
     assert.equal(typeof resList.json.result.ttlMs, 'number');
     assert.equal(resList.json.result.cacheScope, 'private');
-    assert.ok(resList.json.result.resources.some((r) => r.uri === 'ui://open-channels/room-card.html'));
+    assert.ok(resList.json.result.resources.some((r) => r.uri === 'ui://opentalkback/room-card.html'));
     assert.ok(resList.json.result.resources.some((r) => r.uri === 'ui://openboardroom/room-card.html'));
     assert.ok(resList.json.result.resources.some((r) => r.uri === 'skill://openboardroom/cross-provider-delegation/SKILL.md'));
 
@@ -339,7 +339,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     });
     assert.equal(tokenRes.status, 200);
     const tok = await tokenRes.json();
-    assert.ok(tok.access_token.startsWith('oc_tok_'));
+    assert.ok(tok.access_token.startsWith('ot_tok_'));
 
     // Token authenticates strict MCP 2026-07-28 requests and binds agent as `mcp`
     const me = await mcpPost(baseUrl, { token: tok.access_token, method: 'tools/call', params: { name: 'list_agents', arguments: {} } });

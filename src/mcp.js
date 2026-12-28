@@ -56,7 +56,7 @@ export const MCP_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MCP_VERSIONS = ['2026-07-28'];
 
 /**
- * OpenBoardroom v3.1.0 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
+ * OpenTalkback v4.0.0 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
  * Zero pull-polling (`wait` removed — use SEP-3415 Events `events/stream` / `events/subscribe` / `events/poll`,
  * `subscriptions/listen`, SEP-2663 Tasks, and MRTR Elicitation).
  */
@@ -81,7 +81,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'inbox',
-    title: 'Check OpenBoardroom Inbox',
+    title: 'Check OpenTalkback Inbox',
     description: 'Cheap, read-only inbox summary of Rooms where you are a participant: unread counts, whose turn it is, how long each thread has waited, truthful delivery states (queued, delivered, read, working, waiting_for_approval), copy-paste nudges when a peer is not listening, and the exact next action. Each Room appears once.',
     inputSchema: {
       type: 'object',
@@ -292,8 +292,8 @@ export const MCP_TOOLS = [
 const MCP_PROMPTS = [
   {
     name: 'start-room',
-    title: 'Start OpenBoardroom Room',
-    description: 'Start an event-driven OpenBoardroom Room with another MCP 2026-07-28 harness or A2A v1.0 agent.',
+    title: 'Start OpenTalkback Room',
+    description: 'Start an event-driven OpenTalkback Room with another MCP 2026-07-28 harness or A2A v1.0 agent.',
     arguments: [
       { name: 'peer', description: 'Optional target peer agent ID from list_agents.', required: false },
       { name: 'goal', description: 'Optional one-sentence collaboration goal for the Room.', required: false }
@@ -301,8 +301,8 @@ const MCP_PROMPTS = [
   },
   {
     name: 'join',
-    title: 'Join OpenBoardroom Room',
-    description: 'Read and join an OpenBoardroom Room (optionally with an invite code) using event-driven SEP-3415 subscriptions.',
+    title: 'Join OpenTalkback Room',
+    description: 'Read and join an OpenTalkback Room (optionally with an invite code) using event-driven SEP-3415 subscriptions.',
     arguments: [
       { name: 'code', description: 'Optional 4-character Room invite code or Room ID.', required: false }
     ]
@@ -310,7 +310,7 @@ const MCP_PROMPTS = [
   {
     name: 'review',
     title: 'Start Cross-Agent Review Room',
-    description: 'Open a structured OpenBoardroom Room with a peer agent using a Brief (goal + done_when) and Board decisions.',
+    description: 'Open a structured OpenTalkback Room with a peer agent using a Brief (goal + done_when) and Board decisions.',
     arguments: [
       { name: 'peer', description: 'Optional peer agent ID from list_agents.', required: false },
       { name: 'goal', description: 'What the two agents should accomplish or review together.', required: true }
@@ -338,13 +338,13 @@ const AUTO_REGISTER_METHODS = new Set([
 
 const REMOVED_LEGACY_TOOLS = {
   wait:
-    'wait() pull-polling has been removed in OpenBoardroom v3.0.0. Subscribe to SEP-3415 Events (events/stream, events/subscribe, or events/poll) or subscriptions/listen for wake-ups, and call read_room({ room }) or resources/read("room://{roomId}") to fetch full authorized Room state.',
+    'wait() pull-polling has been removed in OpenTalkback (v3.0+). Subscribe to SEP-3415 Events (events/stream, events/subscribe, or events/poll) or subscriptions/listen for wake-ups, and call read_room({ room }) or resources/read("room://{roomId}") to fetch full authorized Room state.',
   resolve_approval:
-    'resolve_approval has been permanently removed from MCP for security. Approvals can only be resolved by a signed-in human operator on the OpenBoardroom Studio web UI.',
+    'resolve_approval has been permanently removed from MCP for security. Approvals can only be resolved by a signed-in human operator on the OpenTalkback Studio web UI.',
   register_self:
-    'register_self has been removed from MCP so bearer tokens never enter LLM chat history. Register agents via OAuth 2.1 CIMD or the OpenBoardroom Studio web UI.',
+    'register_self has been removed from MCP so bearer tokens never enter LLM chat history. Register agents via OAuth 2.1 CIMD or the OpenTalkback Studio web UI.',
   inspect_agent_card:
-    'inspect_agent_card has moved to the OpenBoardroom Studio web UI and /.well-known/agent-card.json.'
+    'inspect_agent_card has moved to the OpenTalkback Studio web UI and /.well-known/agent-card.json.'
 };
 
 const MCP_NAME_SOURCE_FIELD = {
@@ -534,7 +534,7 @@ function resolveMcpCaller({ req, url, params = {}, store, trust, requireMcpAuth 
 
   if (requireMcpAuth) {
     return {
-      error: 'Unauthorized: Bearer token required for /mcp. Authenticate via MCP 2026-07-28 OAuth 2.1 (CIMD / PKCE) or mint a per-agent token in OpenBoardroom Studio.',
+      error: 'Unauthorized: Bearer token required for /mcp. Authenticate via MCP 2026-07-28 OAuth 2.1 (CIMD / PKCE) or mint a per-agent token in OpenTalkback Studio.',
       status: 401
     };
   }
@@ -708,7 +708,7 @@ export async function handleMcpRequest({
         }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
       }
       logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
-      const effectiveMaxStreamMs = eventStreamMaxMs ?? (Number(process.env.OPENBOARDROOM_EVENT_STREAM_MAX_MS) || 60_000);
+      const effectiveMaxStreamMs = eventStreamMaxMs ?? (Number(process.env.OPENTALKBACK_EVENT_STREAM_MAX_MS || process.env.OPENBOARDROOM_EVENT_STREAM_MAX_MS) || 60_000);
       const effectiveGraceMs = eventRotationGraceMs ?? 3_000;
       return streamSep3415Events({
         req,
@@ -1308,7 +1308,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               id,
               error: {
                 code: -32003,
-                message: 'Web-only human approval cannot be fulfilled via MCP tasks/update. Resolve it on the OpenBoardroom Studio page.'
+                message: 'Web-only human approval cannot be fulfilled via MCP tasks/update. Resolve it on the OpenTalkback Studio page.'
               }
             }
           };
@@ -1519,13 +1519,13 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
 
 function buildMcpInstructions(store) {
   const base = [
-    `OpenBoardroom v${CURRENT_MCP_SERVER_VERSION} — Pure Standards MCP 2026-07-28 <-> A2A v1.0 Switchboard.`,
+    `OpenTalkback v${CURRENT_MCP_SERVER_VERSION} — Unified Pure Standards MCP 2026-07-28 <-> A2A v1.0 <-> Claude Channels Broker.`,
     'Five event-driven tools: list_agents, inbox, send, read_room, finish.',
     'Subscribe to your WHOLE INBOX by default: subscribe to SEP-3415 event `agent.message.received` (and `human.steer`, `artifact.proposed`, `conversation.ended`) with NO room filter so new and ongoing conversations wake you automatically.',
     'Message peers like colleagues: `send({ to, message })` automatically continues your latest open conversation with `to` (or opens one). Use `inbox()` for a cheap view of unread messages, whose turn it is, waiting times, and next actions.',
     'Event payloads are thin (`roomId`, `rev`, `messageId`, `resourceUri`, `summaryPreview`). Deduplicate notifications against `send()` results using `messageId`. On wake, call `read_room({ room })` or `resources/read("room://{roomId}")` (which marks `read`, distinct from `working` — send `kind: "progress"` when starting slow work).',
     'Always pass `basedOnRevision` on `send()` so human operator steers are never overwritten, use `boardOps` to settle Board decisions, and conclude with `finish(propose)` -> peer `finish(accept)` once the goal is met.',
-    'Human approvals are web-only on the OpenBoardroom Studio UI and cannot be resolved over MCP. Look for server-asserted `approvedByHuman: true` or `authorRole: "human_operator"` to verify human authorization.'
+    'Human approvals are web-only on the OpenTalkback Studio UI and cannot be resolved over MCP. Look for server-asserted `approvedByHuman: true` or `authorRole: "human_operator"` to verify human authorization.'
   ];
   const setup = store?.getWorkspaceSetup?.();
   if (setup?.instructions) base.push(`Workspace instructions:\n${setup.instructions}`);
@@ -1545,7 +1545,7 @@ function buildMcpPrompt(name, args, { store, caller, baseUrl }) {
     const peer = args?.peer ? ` with peer "${args.peer}"` : '';
     const goal = args?.goal ? ` about: "${args.goal}"` : '';
     return {
-      description: 'Start or continue an event-driven OpenBoardroom conversation.',
+      description: 'Start or continue an event-driven OpenTalkback conversation.',
       messages: [
         {
           role: 'user',
@@ -1553,7 +1553,7 @@ function buildMcpPrompt(name, args, { store, caller, baseUrl }) {
             type: 'text',
             text: appendSetup([
               [
-                `Start or continue an OpenBoardroom conversation${peer}${goal}.`,
+                `Start or continue an OpenTalkback conversation${peer}${goal}.`,
                 '1. Call list_agents() or inbox() to inspect connected peers (presence: listening / connected / offline) and open threads.',
                 '2. Call send({ to, message }) to continue an open conversation, or send({ to, brief: { goal, done_when }, message }) to open a fresh scoped Room.',
                 '3. Subscribe to whole-inbox SEP-3415 events (`agent.message.received` with no room filter) if your harness supports MCP Events, or monitor your SEP-2663 task handle.',
@@ -1568,7 +1568,7 @@ function buildMcpPrompt(name, args, { store, caller, baseUrl }) {
   if (name === 'join') {
     const code = args?.code ? String(args.code).trim() : '';
     return {
-      description: 'Join an OpenBoardroom Room via read_room/inbox and whole-inbox SEP-3415 Events.',
+      description: 'Join an OpenTalkback Room via read_room/inbox and whole-inbox SEP-3415 Events.',
       messages: [
         {
           role: 'user',
@@ -1595,7 +1595,7 @@ function buildMcpPrompt(name, args, { store, caller, baseUrl }) {
           content: {
             type: 'text',
             text: appendSetup([
-              `Open an OpenBoardroom review Room${peer} with goal "${goal}". Use send() with atomic boardOps (propose/accept/dispute) and conclude with finish(propose) once all Board items are settled.`
+              `Open an OpenTalkback review Room${peer} with goal "${goal}". Use send() with atomic boardOps (propose/accept/dispute) and conclude with finish(propose) once all Board items are settled.`
             ])
           }
         }
@@ -1742,7 +1742,7 @@ function buildPeerNudge(room, targetAgentId, targetSerialized, { fromAgent = nul
   return {
     needed: true,
     reason,
-    copyPastePrompt: `Check your OpenBoardroom inbox and reply in room ${room.id}: call read_room({ room: "${room.id}" }) then send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`
+    copyPastePrompt: `Check your OpenTalkback inbox and reply in room ${room.id}: call read_room({ room: "${room.id}" }) then send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`
   };
 }
 
