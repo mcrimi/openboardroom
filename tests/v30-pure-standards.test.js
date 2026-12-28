@@ -145,26 +145,76 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     const pingRes = await mcpPost(baseUrl, { agent: 'p1', method: 'ping' });
     assert.equal(pingRes.json.error.code, -32601);
 
-    // server/discover succeeds with strict 2026-07-28 metadata, extensions, and serverInfo _meta
+    // server/discover succeeds with strict 2026-07-28 DiscoverResult schema (supportedVersions, ttlMs, cacheScope, _meta serverInfo)
     const disc = await mcpPost(baseUrl, { agent: 'modern-client', method: 'server/discover' });
     assert.equal(disc.status, 200);
     assert.equal(disc.headers.get('mcp-protocol-version'), '2026-07-28');
     assert.equal(disc.headers.get('mcp-session-id'), null, 'Stateless MCP 2026-07-28 must not emit Mcp-Session-Id');
-    assert.equal(disc.json.result.protocolVersion, '2026-07-28');
-    assert.equal(disc.json.result.serverInfo.version, '3.0.0');
+    assert.deepEqual(disc.json.result.supportedVersions, ['2026-07-28']);
+    assert.equal(disc.json.result.protocolVersion, undefined, 'DiscoverResult must use supportedVersions, not top-level protocolVersion');
+    assert.equal(disc.json.result.serverInfo, undefined, 'DiscoverResult must place serverInfo in _meta per MCP 2026-07-28 PR #3002');
+    assert.equal(typeof disc.json.result.ttlMs, 'number');
+    assert.ok(['public', 'private'].includes(disc.json.result.cacheScope));
     assert.equal(disc.json.result._meta['io.modelcontextprotocol/serverInfo'].version, '3.0.0');
-    assert.ok(disc.json.result.capabilities.extensions['io.modelcontextprotocol/events']);
-    assert.ok(disc.json.result.capabilities.extensions['io.modelcontextprotocol/tasks']);
-    assert.ok(disc.json.result.capabilities.extensions['io.modelcontextprotocol/skills']);
+    assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/events'], { listChanged: false });
+    assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/tasks'], {});
+    assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/skills'], { directoryRead: true });
 
-    // tools/list exposes ONLY the 4 pure event-driven tools
+    // SEP-2243 Streamable HTTP header consistency validation (-32020 HeaderMismatch) + Base64 Mcp-Name sentinel decoding
+    const badMethodHeader = await mcpPost(baseUrl, {
+      agent: 'modern-client',
+      method: 'tools/list',
+      headers: { 'mcp-method': 'prompts/list' }
+    });
+    assert.equal(badMethodHeader.status, 400);
+    assert.equal(badMethodHeader.json.error.code, -32020);
+
+    const badNameHeader = await mcpPost(baseUrl, {
+      agent: 'modern-client',
+      method: 'tools/call',
+      params: { name: 'list_agents', arguments: {} },
+      headers: { 'mcp-method': 'tools/call', 'mcp-name': 'send' }
+    });
+    assert.equal(badNameHeader.status, 400);
+    assert.equal(badNameHeader.json.error.code, -32020);
+
+    const b64NameOk = await mcpPost(baseUrl, {
+      agent: 'modern-client',
+      method: 'tools/call',
+      params: { name: 'list_agents', arguments: {} },
+      headers: {
+        'mcp-method': 'tools/call',
+        'mcp-name': `=?base64?${Buffer.from('list_agents', 'utf8').toString('base64')}?=`
+      }
+    });
+    assert.equal(b64NameOk.status, 200);
+
+    // tools/list exposes ONLY the 4 pure event-driven tools with required SEP-2549 caching hints
     const tools = await mcpPost(baseUrl, { agent: 'modern-client', method: 'tools/list' });
     assert.equal(tools.status, 200);
+    assert.equal(typeof tools.json.result.ttlMs, 'number');
+    assert.equal(tools.json.result.cacheScope, 'public');
     assert.equal(tools.json.result._meta['io.modelcontextprotocol/serverInfo'].name, 'openboardroom-cloud-switchboard');
     assert.deepEqual(
       tools.json.result.tools.map((tool) => tool.name),
       ['list_agents', 'send', 'read_room', 'finish']
     );
+
+    // resources/list succeeds (including skill files) and resources/directory/read works per SEP-2640
+    const resList = await mcpPost(baseUrl, { agent: 'modern-client', method: 'resources/list' });
+    assert.equal(resList.status, 200);
+    assert.equal(typeof resList.json.result.ttlMs, 'number');
+    assert.equal(resList.json.result.cacheScope, 'private');
+    assert.ok(resList.json.result.resources.some((r) => r.uri === 'ui://openboardroom/room-card.html'));
+    assert.ok(resList.json.result.resources.some((r) => r.uri === 'skill://openboardroom/cross-provider-delegation/SKILL.md'));
+
+    const dirRead = await mcpPost(baseUrl, {
+      agent: 'modern-client',
+      method: 'resources/directory/read',
+      params: { uri: 'skill://openboardroom/cross-provider-delegation' }
+    });
+    assert.equal(dirRead.status, 200);
+    assert.ok(dirRead.json.result.resources.some((r) => r.name === 'SKILL.md'));
 
     // wait(), resolve_approval(), and send({ waitMs }) are cleanly rejected
     for (const removed of ['wait', 'resolve_approval', 'register_self']) {
@@ -367,6 +417,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     });
     assert.equal(streamRes.status, 200);
     assert.match(streamRes.headers.get('content-type') || '', /text\/event-stream/);
+    assert.equal(streamRes.headers.get('x-accel-buffering'), 'no');
 
     // Verify Bob appears subscribed in deliveryMode
     await new Promise((r) => setTimeout(r, 40));
@@ -423,7 +474,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
 
     const termFrame = sseFrames.find((e) => e.method === 'notifications/events/terminated');
     assert.ok(termFrame, 'Revoking agent token must emit notifications/events/terminated on live events/stream');
-    assert.equal(termFrame.params.error?.code, -32003);
+    assert.equal(termFrame.params.error?.code, -32024);
 
     // Verify Carol's webhook received Standard Webhooks signed thin payload + signed termination on revocation
     await new Promise((r) => setTimeout(r, 120));
@@ -462,6 +513,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
       signal: subListenCtrl.signal
     });
     assert.equal(resStream.status, 200);
+    assert.equal(resStream.headers.get('x-accel-buffering'), 'no');
     setTimeout(() => {
       fetch(`${baseUrl}/api/rooms/${encodeURIComponent(roomId)}/steer`, {
         method: 'POST',
@@ -490,6 +542,8 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
       params: { uri: `room://${encodeURIComponent(roomId)}` }
     });
     assert.equal(readRes.status, 200);
+    assert.equal(readRes.json.result.ttlMs, 0);
+    assert.equal(readRes.json.result.cacheScope, 'private');
     const snap = JSON.parse(readRes.json.result.contents[0].text);
     assert.equal(snap.id, roomId);
     assert.ok(snap.events.some((e) => e.type === 'human.steer'));
@@ -555,9 +609,21 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     });
     assert.equal(approve.status, 200);
 
-    // Poll SEP-3415 event for agent-b and read_room
+    // Poll SEP-3415 event for agent-b and verify nextPollMs/hasMore + explicit cursor: null start-from-now + -32023 notFound
+    const unknownEv = await mcpPost(baseUrl, { token: b.bearerToken, method: 'events/poll', params: { name: 'does.not.exist', cursor: null } });
+    assert.equal(unknownEv.status, 404);
+    assert.equal(unknownEv.json.error.code, -32023);
+
+    const bootstrapPoll = await mcpPost(baseUrl, { token: b.bearerToken, method: 'events/poll', params: { name: 'agent.message.received', cursor: null } });
+    assert.equal(bootstrapPoll.status, 200);
+    assert.deepEqual(bootstrapPoll.json.result.events, [], 'Explicit cursor: null must start from now with empty events per SEP-3415');
+    assert.equal(typeof bootstrapPoll.json.result.nextPollMs, 'number');
+    assert.equal(typeof bootstrapPoll.json.result.hasMore, 'boolean');
+
     const polledB = await mcpPost(baseUrl, { token: b.bearerToken, method: 'events/poll', params: { name: 'agent.message.received' } });
     assert.ok(polledB.json.result.events.length >= 1);
+    assert.equal(typeof polledB.json.result.nextPollMs, 'number');
+    assert.equal(polledB.json.result.hasMore, false);
     const roomId = polledB.json.result.events[0].data.roomId;
 
     const readB = await mcpPost(baseUrl, { token: b.bearerToken, method: 'tools/call', params: { name: 'read_room', arguments: { room: roomId } } });

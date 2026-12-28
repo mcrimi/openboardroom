@@ -15,6 +15,18 @@ export const MCP_CLIENT_INFO_META_KEY = 'io.modelcontextprotocol/clientInfo';
 export const MCP_PROTOCOL_VERSION_META_KEY = 'io.modelcontextprotocol/protocolVersion';
 export const MCP_SERVER_INFO_META_KEY = 'io.modelcontextprotocol/serverInfo';
 
+/**
+ * SEP-3415 Events extension JSON-RPC error codes (`io.modelcontextprotocol/events`).
+ */
+export const MCP_EVENTS_ERROR_CODES = {
+  INVALID_PARAMS: -32602,
+  NOT_FOUND: -32023,
+  FORBIDDEN: -32024,
+  RESOURCE_EXHAUSTED: -32025,
+  UNSUPPORTED: -32026,
+  CALLBACK_ENDPOINT_ERROR: -32027
+};
+
 export function getServerInfo() {
   return {
     name: 'openboardroom-cloud-switchboard',
@@ -288,7 +300,6 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
     return {
       ...base,
       result: {
-        resultType: 'complete',
         content: [{ type: 'text', text: replyText }],
         structuredContent: {
           status: 'reply_received',
@@ -385,13 +396,14 @@ export class McpWebhookManager {
   async subscribe({ principal, agentId, name, args = {}, delivery = {}, cursor = null, maxAgeMs = null, ttlMs = undefined }) {
     if (!principal || principal === 'anonymous') {
       const err = new Error('Forbidden: events/subscribe requires an authenticated principal.');
-      err.code = -32003;
+      err.code = MCP_EVENTS_ERROR_CODES.FORBIDDEN;
       err.httpStatus = 403;
       throw err;
     }
     if (!name || !VALID_EVENT_NAMES.has(name)) {
       const err = new Error(`Event type '${name || ''}' not found.`);
-      err.code = -32002;
+      err.code = MCP_EVENTS_ERROR_CODES.NOT_FOUND;
+      err.data = { kind: 'event' };
       err.httpStatus = 404;
       throw err;
     }
@@ -446,8 +458,9 @@ export class McpWebhookManager {
       expiresAtMs,
       refreshBefore,
       active: true,
-      lastSuccessAt: existing?.lastSuccessAt || null,
+      lastDeliveryAt: existing?.lastDeliveryAt || null,
       lastError: existing?.lastError || null,
+      failedSince: existing?.failedSince || null,
       failureCount: 0
     };
     this.subscriptions.set(key, sub);
@@ -473,8 +486,9 @@ export class McpWebhookManager {
       truncated,
       deliveryStatus: {
         active: sub.active,
-        lastSuccessAt: sub.lastSuccessAt,
-        lastError: sub.lastError
+        lastDeliveryAt: sub.lastDeliveryAt,
+        lastError: sub.lastError,
+        ...(sub.failedSince ? { failedSince: sub.failedSince } : {})
       }
     };
   }
@@ -482,7 +496,7 @@ export class McpWebhookManager {
   unsubscribe({ principal, agentId = null, name, args = {}, delivery = {} }) {
     if (!principal || principal === 'anonymous') {
       const err = new Error('Forbidden: events/unsubscribe requires an authenticated principal.');
-      err.code = -32003;
+      err.code = MCP_EVENTS_ERROR_CODES.FORBIDDEN;
       err.httpStatus = 403;
       throw err;
     }
@@ -504,7 +518,7 @@ export class McpWebhookManager {
       await this.postSignedPayload(sub, {
         type: 'terminated',
         subscriptionId: sub.id,
-        error: { code: -32003, message: reason }
+        error: { code: MCP_EVENTS_ERROR_CODES.FORBIDDEN, message: reason }
       }).catch(() => {});
     }
   }
@@ -565,17 +579,27 @@ export class McpWebhookManager {
     try {
       const res = await this.postSignedPayload(sub, toEventOccurrence(item, { includeCursor: true }));
       if (res.ok) {
-        sub.lastSuccessAt = new Date().toISOString();
+        sub.lastDeliveryAt = new Date().toISOString();
         sub.lastError = null;
+        sub.failedSince = null;
         sub.failureCount = 0;
       } else {
         sub.failureCount += 1;
-        sub.lastError = `HTTP ${res.status}`;
+        sub.lastError = res.status >= 500 ? 'http_5xx' : 'http_4xx';
+        if (!sub.failedSince) sub.failedSince = new Date().toISOString();
         if (sub.failureCount >= 5) sub.active = false;
       }
     } catch (err) {
       sub.failureCount += 1;
-      sub.lastError = err.message;
+      const msg = String(err?.message || '').toLowerCase();
+      if (err?.name === 'TimeoutError' || msg.includes('timeout') || msg.includes('aborted')) {
+        sub.lastError = 'timeout';
+      } else if (msg.includes('tls') || msg.includes('cert') || msg.includes('ssl')) {
+        sub.lastError = 'tls_error';
+      } else {
+        sub.lastError = 'connection_refused';
+      }
+      if (!sub.failedSince) sub.failedSince = new Date().toISOString();
       if (sub.failureCount >= 5) sub.active = false;
     }
   }
@@ -628,17 +652,14 @@ export function streamSep3415Events({
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
+    'x-accel-buffering': 'no',
     connection: 'keep-alive',
     'mcp-protocol-version': protocolVersion
   });
 
-  const writeFrame = (obj, { id = null, event = null } = {}) => {
+  const writeFrame = (obj) => {
     if (res.writableEnded) return;
-    let out = '';
-    if (id) out += `id: ${id}\n`;
-    if (event) out += `event: ${event}\n`;
-    out += `data: ${JSON.stringify(obj)}\n\n`;
-    res.write(out);
+    res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
 
   // 1. Spec-exact SEP-3415 confirmation notification
@@ -655,17 +676,14 @@ export function streamSep3415Events({
 
   const emitOccurrence = (item) => {
     const occurrence = toEventOccurrence(item, { includeCursor: true });
-    writeFrame(
-      {
-        jsonrpc: '2.0',
-        method: 'notifications/events/event',
-        params: {
-          ...occurrence,
-          ...(subMeta ? { _meta: subMeta } : {})
-        }
-      },
-      { id: item.cursor, event: item.type }
-    );
+    writeFrame({
+      jsonrpc: '2.0',
+      method: 'notifications/events/event',
+      params: {
+        ...occurrence,
+        ...(subMeta ? { _meta: subMeta } : {})
+      }
+    });
   };
 
   for (const ev of replayEvents) {
@@ -707,7 +725,7 @@ export function streamSep3415Events({
         jsonrpc: '2.0',
         method: 'notifications/events/terminated',
         params: {
-          error: { code: -32003, message: 'Agent credentials revoked.' },
+          error: { code: MCP_EVENTS_ERROR_CODES.FORBIDDEN, message: 'Agent credentials revoked.' },
           ...(subMeta ? { _meta: subMeta } : {})
         }
       });
@@ -821,6 +839,7 @@ export function streamMcpSubscriptions({
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
+    'x-accel-buffering': 'no',
     connection: 'keep-alive',
     'mcp-protocol-version': protocolVersion
   });

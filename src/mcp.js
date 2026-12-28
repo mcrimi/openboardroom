@@ -36,11 +36,11 @@ import {
 import {
   MCP_CLIENT_INFO_META_KEY,
   MCP_EVENTS_CATALOG,
+  MCP_EVENTS_ERROR_CODES,
   MCP_PROTOCOL_VERSION_META_KEY,
   VALID_EVENT_NAMES,
   clientDeclaresExtension,
   formatSep2663Task,
-  getServerInfo,
   matchesEventFilter,
   streamMcpSubscriptions,
   streamSep3415Events,
@@ -306,8 +306,10 @@ const AUTO_REGISTER_METHODS = new Set([
   'events/subscribe',
   'subscriptions/listen',
   'skills/list',
+  'skills/get',
   'resources/list',
-  'resources/read'
+  'resources/read',
+  'resources/directory/read'
 ]);
 
 const REMOVED_LEGACY_TOOLS = {
@@ -321,6 +323,21 @@ const REMOVED_LEGACY_TOOLS = {
     'inspect_agent_card has moved to the OpenBoardroom Studio web UI and /.well-known/agent-card.json.'
 };
 
+const MCP_NAME_SOURCE_FIELD = {
+  'tools/call': 'name',
+  'prompts/get': 'name',
+  'resources/read': 'uri',
+  'resources/directory/read': 'uri',
+  'skills/get': 'uri',
+  'events/poll': 'name',
+  'events/stream': 'name',
+  'events/subscribe': 'name',
+  'events/unsubscribe': 'name',
+  'tasks/get': 'taskId',
+  'tasks/update': 'taskId',
+  'tasks/cancel': 'taskId'
+};
+
 function extractRequestedProtocolVersion(req, params) {
   const fromMeta = params?._meta?.[MCP_PROTOCOL_VERSION_META_KEY];
   if (typeof fromMeta === 'string' && fromMeta.trim()) return fromMeta.trim();
@@ -330,6 +347,102 @@ function extractRequestedProtocolVersion(req, params) {
     return params.protocolVersion.trim();
   }
   return null;
+}
+
+function decodeMcpHeaderValue(raw) {
+  if (typeof raw !== 'string') return { ok: false };
+  if (raw.startsWith('=?base64?') && raw.endsWith('?=')) {
+    const inner = raw.slice('=?base64?'.length, -2);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(inner)) return { ok: false };
+    return { ok: true, value: Buffer.from(inner, 'base64').toString('utf8') };
+  }
+  return { ok: true, value: raw };
+}
+
+function headerMismatchError(id, message) {
+  return {
+    status: 400,
+    headers: { 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+    payload: {
+      jsonrpc: '2.0',
+      id: id ?? null,
+      error: {
+        code: -32020,
+        message
+      }
+    }
+  };
+}
+
+/**
+ * Validates Streamable HTTP mirrored headers against the JSON-RPC body per MCP 2026-07-28 (SEP-2243).
+ */
+function validateStreamableHttpHeaders(req, body) {
+  const params = body?.params;
+  const headerProto = typeof req.headers['mcp-protocol-version'] === 'string'
+    ? req.headers['mcp-protocol-version'].trim()
+    : '';
+  const metaProto = typeof params?._meta?.[MCP_PROTOCOL_VERSION_META_KEY] === 'string'
+    ? params._meta[MCP_PROTOCOL_VERSION_META_KEY].trim()
+    : '';
+  if (headerProto && metaProto && headerProto !== metaProto) {
+    return headerMismatchError(
+      body?.id,
+      `Header mismatch: MCP-Protocol-Version header '${headerProto}' does not match _meta protocolVersion '${metaProto}'.`
+    );
+  }
+
+  const headerMethod = typeof req.headers['mcp-method'] === 'string'
+    ? req.headers['mcp-method'].trim()
+    : '';
+  if (headerMethod && headerMethod !== body.method) {
+    return headerMismatchError(
+      body?.id,
+      `Header mismatch: Mcp-Method header '${headerMethod}' does not match body method '${body.method}'.`
+    );
+  }
+
+  const headerNameRaw = typeof req.headers['mcp-name'] === 'string'
+    ? req.headers['mcp-name']
+    : '';
+  if (headerNameRaw) {
+    const decoded = decodeMcpHeaderValue(headerNameRaw);
+    if (!decoded.ok) {
+      return headerMismatchError(body?.id, 'Header mismatch: malformed Base64 sentinel in Mcp-Name header.');
+    }
+    const sourceKey = MCP_NAME_SOURCE_FIELD[body.method];
+    if (sourceKey) {
+      const bodyTarget = params?.[sourceKey];
+      if (typeof bodyTarget === 'string' && decoded.value !== bodyTarget) {
+        return headerMismatchError(
+          body?.id,
+          `Header mismatch: Mcp-Name header '${decoded.value}' does not match body params.${sourceKey} '${bodyTarget}'.`
+        );
+      }
+    }
+  }
+
+  return null;
+}
+
+function logMcpDiagnostic({ method, requestedVersion = null, status, errorCode = null }) {
+  if (process.env.NODE_ENV === 'test') return;
+  const shouldLog =
+    status >= 400 ||
+    method === 'server/discover' ||
+    method === 'initialize' ||
+    method === 'events/stream' ||
+    method === 'subscriptions/listen';
+  if (!shouldLog) return;
+  console.info(
+    JSON.stringify({
+      component: 'mcp',
+      method: method || 'unknown',
+      requestedVersion: requestedVersion || null,
+      status,
+      ...(errorCode !== null ? { errorCode } : {})
+    })
+  );
 }
 
 function unsupportedVersionError(id, requested) {
@@ -490,14 +603,21 @@ export async function handleMcpRequest({
     }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
   }
 
-  // Strict MCP 2026-07-28 version gate BEFORE streaming or RPC dispatch
+  // Strict MCP 2026-07-28 version & Streamable HTTP header gate BEFORE streaming or RPC dispatch
   const requestedVersion = extractRequestedProtocolVersion(req, body.params);
   if (body.method === 'initialize') {
     const errOut = unsupportedVersionError(body.id, requestedVersion || '2025-11-25');
+    logMcpDiagnostic({ method: body.method, requestedVersion: requestedVersion || '2025-11-25', status: errOut.status, errorCode: -32022 });
     return sendJson(res, errOut.status, errOut.payload, errOut.headers);
+  }
+  const headerErr = validateStreamableHttpHeaders(req, body);
+  if (headerErr) {
+    logMcpDiagnostic({ method: body.method, requestedVersion, status: headerErr.status, errorCode: -32020 });
+    return sendJson(res, headerErr.status, headerErr.payload, headerErr.headers);
   }
   if (requestedVersion && requestedVersion !== MCP_PROTOCOL_VERSION) {
     const errOut = unsupportedVersionError(body.id, requestedVersion);
+    logMcpDiagnostic({ method: body.method, requestedVersion, status: errOut.status, errorCode: -32022 });
     return sendJson(res, errOut.status, errOut.payload, errOut.headers);
   }
 
@@ -515,13 +635,15 @@ export async function handleMcpRequest({
     const caller = resolveMcpCaller({ req, url, params, store, trust, requireMcpAuth });
     if (caller.error) {
       const status = caller.status || 401;
+      const errorCode = status === 403 ? -32003 : -32001;
+      logMcpDiagnostic({ method: body.method, requestedVersion, status, errorCode });
       return sendJson(
         res,
         status,
         {
           jsonrpc: '2.0',
           id: body.id,
-          error: { code: status === 403 ? -32003 : -32001, message: caller.error }
+          error: { code: errorCode, message: caller.error }
         },
         status === 401
           ? {
@@ -545,12 +667,14 @@ export async function handleMcpRequest({
     if (body.method === 'events/stream') {
       const eventName = params.name || null;
       if (eventName && !eventName.endsWith('*') && !VALID_EVENT_NAMES.has(eventName)) {
+        logMcpDiagnostic({ method: body.method, requestedVersion, status: 404, errorCode: MCP_EVENTS_ERROR_CODES.NOT_FOUND });
         return sendJson(res, 404, {
           jsonrpc: '2.0',
           id: body.id,
-          error: { code: -32002, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
+          error: { code: MCP_EVENTS_ERROR_CODES.NOT_FOUND, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
         }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
       }
+      logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
       return streamSep3415Events({
         req,
         res,
@@ -566,6 +690,7 @@ export async function handleMcpRequest({
       });
     }
 
+    logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
     return streamMcpSubscriptions({
       req,
       res,
@@ -588,6 +713,12 @@ export async function handleMcpRequest({
   try {
     const outcome = await processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal: ac.signal, requireMcpAuth, webhookManager });
     if (res.writableEnded || ac.signal.aborted) return;
+    logMcpDiagnostic({
+      method: body.method,
+      requestedVersion,
+      status: outcome.status,
+      errorCode: outcome.payload?.error?.code ?? null
+    });
     return sendJson(res, outcome.status, outcome.payload, outcome.headers);
   } finally {
     res.off('close', onResClose);
@@ -598,10 +729,14 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
   const { id = null, method, params = {} } = body;
   const responseHeaders = { 'mcp-protocol-version': MCP_PROTOCOL_VERSION };
 
-  // Strict 2026-07-28 protocol version enforcement inside batches too
+  // Strict 2026-07-28 protocol version & header enforcement inside batches too
   const requestedVersion = extractRequestedProtocolVersion(req, params);
   if (method === 'initialize') {
     return unsupportedVersionError(id, requestedVersion || '2025-11-25');
+  }
+  const headerErr = validateStreamableHttpHeaders(req, body);
+  if (headerErr) {
+    return headerErr;
   }
   if (requestedVersion && requestedVersion !== MCP_PROTOCOL_VERSION) {
     return unsupportedVersionError(id, requestedVersion);
@@ -652,32 +787,21 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             jsonrpc: '2.0',
             id,
             result: finalizeResult({
-              protocolVersion: MCP_PROTOCOL_VERSION,
-              protocolVersions: SUPPORTED_MCP_VERSIONS,
+              supportedVersions: SUPPORTED_MCP_VERSIONS,
               capabilities: {
                 tools: { listChanged: true },
                 prompts: { listChanged: false },
                 resources: { subscribe: true, listChanged: false },
                 extensions: {
                   [MCP_APPS_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME_TYPE] },
-                  [MCP_SKILLS_EXTENSION_ID]: {},
-                  'io.modelcontextprotocol/tasks': {
-                    list: {},
-                    cancel: {},
-                    update: {},
-                    requests: { tools: { call: {} } }
-                  },
-                  'io.modelcontextprotocol/events': {
-                    list: {},
-                    poll: {},
-                    stream: {},
-                    subscribe: {},
-                    unsubscribe: {}
-                  }
+                  [MCP_SKILLS_EXTENSION_ID]: { directoryRead: true },
+                  'io.modelcontextprotocol/tasks': {},
+                  'io.modelcontextprotocol/events': { listChanged: false }
                 }
               },
-              serverInfo: getServerInfo(),
-              instructions: buildMcpInstructions(store)
+              instructions: buildMcpInstructions(store),
+              ttlMs: 60000,
+              cacheScope: 'private'
             })
           }
         };
@@ -693,7 +817,11 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           payload: {
             jsonrpc: '2.0',
             id,
-            result: finalizeResult({ tools: MCP_TOOLS })
+            result: finalizeResult({
+              tools: MCP_TOOLS,
+              ttlMs: 300000,
+              cacheScope: 'public'
+            })
           }
         };
       }
@@ -705,7 +833,11 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           payload: {
             jsonrpc: '2.0',
             id,
-            result: finalizeResult({ prompts: MCP_PROMPTS })
+            result: finalizeResult({
+              prompts: MCP_PROMPTS,
+              ttlMs: 300000,
+              cacheScope: 'public'
+            })
           }
         };
 
@@ -747,7 +879,9 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                 ...roomResources,
                 ...listMcpAppResources(),
                 ...defaultSkillsRegistry.listSkillFileResources()
-              ]
+              ],
+              ttlMs: 30000,
+              cacheScope: 'private'
             })
           }
         };
@@ -776,7 +910,9 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                   description: 'Read a pinned Room Brief attachment by ID (also available via read_room({ room, attachmentId })).',
                   mimeType: 'text/plain'
                 }
-              ]
+              ],
+              ttlMs: 300000,
+              cacheScope: 'public'
             })
           }
         };
@@ -832,7 +968,9 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     text: JSON.stringify(snapshot, null, 2),
                     _meta: { roomId: room.id, revision: room.revision, closed: Boolean(room.closed) }
                   }
-                ]
+                ],
+                ttlMs: 0,
+                cacheScope: 'private'
               })
             }
           };
@@ -879,7 +1017,9 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
                     text: att.content ?? att.summary ?? '',
                     _meta: { id: att.id, name: att.name, hash: att.hash, size: att.size }
                   }
-                ]
+                ],
+                ttlMs: 60000,
+                cacheScope: 'private'
               })
             }
           };
@@ -896,12 +1036,20 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         return {
           status: 200,
           headers: responseHeaders,
-          payload: { jsonrpc: '2.0', id, result: finalizeResult(resource) }
+          payload: {
+            jsonrpc: '2.0',
+            id,
+            result: finalizeResult({
+              ...resource,
+              ttlMs: 300000,
+              cacheScope: 'public'
+            })
+          }
         };
       }
 
-      case 'resources/directory': {
-        const dirResult = defaultSkillsRegistry.readDirectory(params?.uri);
+      case 'resources/directory/read': {
+        const dirResult = defaultSkillsRegistry.readDirectory(params?.uri, { cursor: params?.cursor ?? null });
         if (!dirResult) {
           return {
             status: 400,
@@ -1154,16 +1302,18 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             payload: {
               jsonrpc: '2.0',
               id,
-              error: { code: -32002, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
+              error: { code: MCP_EVENTS_ERROR_CODES.NOT_FOUND, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
             }
           };
         }
         const maxEvents = Math.max(1, Math.min(100, Number(params.maxEvents) || 25));
+        // SEP-3415: explicit `cursor: null` means "start from now" (empty events + fresh cursor).
+        // Omitting `cursor` entirely retains one-shot backlog retrieval for direct callers.
         const pollResult = store.pollInboxEvents(caller.agentId, {
           cursor: params.cursor ?? null,
           eventType: eventName,
           maxEvents,
-          includeBacklogOnNull: true
+          includeBacklogOnNull: params.cursor === undefined
         });
         const filtered = pollResult.events.filter((ev) =>
           matchesEventFilter(ev, {
@@ -1182,7 +1332,8 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               events: filtered.map((ev) => toEventOccurrence(ev, { includeCursor: true })),
               cursor: pollResult.cursor,
               truncated: pollResult.truncated,
-              pollIntervalMs: 3000
+              hasMore: Boolean(pollResult.hasMore),
+              nextPollMs: pollResult.nextPollMs || 3000
             })
           }
         };

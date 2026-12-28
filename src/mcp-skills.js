@@ -282,6 +282,23 @@ export class McpSkillsRegistry {
     };
   }
 
+  listSkillFileResources() {
+    const out = [];
+    for (const file of this.filesByUri.values()) {
+      const skillEntry = this.skillsByUri.get(file.uri);
+      const segments = file.uri.split('/');
+      const fallbackName = segments[segments.length - 1] || file.uri;
+      out.push({
+        uri: file.uri,
+        name: skillEntry?.frontmatter?.name || fallbackName,
+        ...(skillEntry?.frontmatter?.description ? { description: skillEntry.frontmatter.description } : {}),
+        mimeType: file.mimeType,
+        size: file.size
+      });
+    }
+    return out;
+  }
+
   readDirectory(uri, { cursor = null, pageSize = 100 } = {}) {
     // SEP-2640: directory URIs MUST NOT have a trailing slash
     if (!uri || typeof uri !== 'string' || uri.endsWith('/')) return null;
