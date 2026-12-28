@@ -880,7 +880,7 @@ export function streamSep3415Events({
     });
     if (wrote && item?.type === 'agent.message.received') {
       if (item?.data?.taskId) {
-        store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+        store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true, incrementAttempt: true });
       }
       const rId = item?.data?.roomId || item?.data?.contextId;
       if (rId) {

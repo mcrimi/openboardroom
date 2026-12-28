@@ -18,7 +18,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       organization: 'OpenTalkback',
       url: origin
     },
-    version: '4.0.0',
+    version: '4.0.1',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -80,7 +80,7 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       organization: agent.provider || 'OpenTalkback',
       url: origin
     },
-    version: agent.card?.version || '4.0.0',
+    version: agent.card?.version || '4.0.1',
     capabilities: {
       streaming: true,
       pushNotifications: true,

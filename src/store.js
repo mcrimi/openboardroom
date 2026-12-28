@@ -17,7 +17,7 @@ import {
   turnExtensionBlocker
 } from './rooms.js';
 
-export const CURRENT_MCP_SERVER_VERSION = '4.0.0';
+export const CURRENT_MCP_SERVER_VERSION = '4.0.1';
 const AGENT_CONNECTED_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_SUBSCRIPTION_TTL_MS = 90_000;
 
@@ -1500,12 +1500,21 @@ export class SwitchboardStore extends EventEmitter {
    * Records when an inbound task notification was delivered to the recipient
    * (pushed over an active SEP-3415 stream/webhook or accepted by an A2A endpoint).
    */
-  markTaskDelivered(taskId, { rev = null, at = new Date().toISOString(), emit = false } = {}) {
+  markTaskDelivered(taskId, { rev = null, at = new Date().toISOString(), emit = false, incrementAttempt = false } = {}) {
     const task = this.tasks.get(taskId);
     if (!task) return null;
-    if (task.deliveredAt) return task;
+    if (task.deliveredAt) {
+      if (incrementAttempt) {
+        task.deliveryAttempts = (task.deliveryAttempts || 0) + 1;
+        this.persistTask(task);
+      }
+      return task;
+    }
     const room = this.contexts.get(task.contextId);
     task.deliveredAt = at;
+    task.deliveryAttempts = incrementAttempt
+      ? (task.deliveryAttempts || 0) + 1
+      : Math.max(1, task.deliveryAttempts || 0);
     if (typeof rev === 'number') {
       task.deliveredRev = rev;
     } else if (task.deliveredRev === null || task.deliveredRev === undefined) {
@@ -2145,6 +2154,16 @@ export class SwitchboardStore extends EventEmitter {
     }
     if (state === TASK_STATE.COMPLETED && !task.repliedAt) {
       task.repliedAt = now;
+    }
+    if (TERMINAL_STATES.has(state)) {
+      const targetAck = state === TASK_STATE.COMPLETED ? 'completed' : 'failed';
+      if (task.ackState !== targetAck) {
+        task.ackState = targetAck;
+      }
+      task.ackedAt = task.ackedAt || now;
+      if (!task.ackedBy && task.toAgent) {
+        task.ackedBy = task.toAgent;
+      }
     }
     if (TERMINAL_STATES.has(state) && task.latencyMs === null) {
       task.latencyMs = Date.now() - task.createdAtMs;
@@ -2934,7 +2953,7 @@ export class SwitchboardStore extends EventEmitter {
         }
       : null;
 
-    const whoseTurn = this.getRoomWaitingOn(room);
+    const whoseTurn = room.closed ? null : this.getRoomWaitingOn(room);
     const peer = participants.find((p) => p !== agentId) || null;
     const peerAgent = peer ? this.agents.get(peer) : null;
     const peerPresence = peer ? this.getAgentPresence(peer) : 'offline';
@@ -3067,6 +3086,7 @@ export class SwitchboardStore extends EventEmitter {
     let nudge = null;
     if (
       isParticipant &&
+      !room.closed &&
       peer &&
       whoseTurn === peer &&
       turnsRemaining > 0 &&
@@ -3089,7 +3109,7 @@ export class SwitchboardStore extends EventEmitter {
       nudge = {
         needed: true,
         reason,
-        copyPastePrompt: `Check your OpenBoardroom inbox and reply in room ${room.id}: call read_room({ room: "${room.id}" }) then send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`
+        copyPastePrompt: `Check your OpenTalkback inbox and reply in room ${room.id}: call read_room({ room: "${room.id}" }) then send({ room: "${room.id}", message: "...", basedOnRevision: ${room.revision || 0} }).`
       };
     }
 
@@ -3109,6 +3129,8 @@ export class SwitchboardStore extends EventEmitter {
     let nextAction;
     if (!isParticipant) {
       nextAction = 'Observing room (you are not a participant).';
+    } else if (room.closed) {
+      nextAction = 'Room is closed; no further action required.';
     } else if (room.paused) {
       nextAction = 'Conversation is paused by the human operator; wait for room.resumed.';
     } else if (deliveryState === 'waiting_for_approval') {

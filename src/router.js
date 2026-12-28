@@ -1307,7 +1307,7 @@ export class SwitchboardRouter {
    * Receiver-only, idempotent application-level task acknowledgment.
    * Only `task.toAgent` may acknowledge receipt/progress/unacknowledged status.
    */
-  ackTask(taskId, { callerAgentId, state = 'received', note = null, requestId = null } = {}) {
+  ackTask(taskId, { callerAgentId, state = 'received', note = null, requestId = null, deliveryAttempts = undefined } = {}) {
     const task = this.store.getTask(taskId);
     if (!task) {
       const err = new Error(`Task '${taskId}' not found.`);
@@ -1327,6 +1327,9 @@ export class SwitchboardRouter {
       err.httpStatus = 400;
       err.code = -32602;
       throw err;
+    }
+    if (typeof deliveryAttempts === 'number' && Number.isFinite(deliveryAttempts) && deliveryAttempts > 0) {
+      task.deliveryAttempts = Math.max(task.deliveryAttempts || 0, Math.floor(deliveryAttempts));
     }
     if (TERMINAL_STATES.has(task.status.state)) {
       return this.store.serializeA2ATask(task);

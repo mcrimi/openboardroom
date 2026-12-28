@@ -54,15 +54,15 @@ function tryOpenBrowser(url) {
 
 export function formatHelpText() {
   return [
-    'OpenTalkback v4.0.0 — Pure Standards A2A v1.0 + MCP 2026-07-28 + Claude Code Channels',
+    'OpenTalkback v4.0.1 — Pure Standards A2A v1.0 + MCP 2026-07-28 + Claude Code Channels',
     '',
     'Usage:',
     '  opentalkback channel --broker <url> --agent <id> --token <tok> [options]',
     '      Run the local stdio MCP server implementing notifications/claude/channel for one Claude Code session.',
-    '      Options: --state-file <path> --allow-from <a,b> --allowlist-file <path> --strict-allowlist',
+    '      Options: --state-file <path> --log-file <path> --allow-from <a,b> --allowlist-file <path> --strict-allowlist',
     '               --retry-ms <ms> --max-retries <n>',
     '      Env vars: OPENTALKBACK_BROKER, OPENTALKBACK_AGENT_ID, OPENTALKBACK_TOKEN, OPENTALKBACK_STATE_FILE,',
-    '                OPENTALKBACK_ALLOW_FROM, OPENTALKBACK_ALLOWLIST_FILE (falls back to OPENBOARDROOM_*)',
+    '                OPENTALKBACK_LOG_FILE, OPENTALKBACK_ALLOW_FROM, OPENTALKBACK_ALLOWLIST_FILE (falls back to OPENBOARDROOM_*)',
     '',
     '  opentalkback --demo [--port 3456] [--no-open] [--goal "..."]',
     '      Start local OpenTalkback broker with two standard A2A v1.0 demo agents and open a live Room.',
@@ -188,6 +188,7 @@ export async function runChannelMode(flags, env = process.env) {
   const agentId = flags.agent || flags.id || env.OPENTALKBACK_AGENT_ID || env.OPENBOARDROOM_AGENT_ID || '';
   const bearerToken = flags.token || env.OPENTALKBACK_TOKEN || env.OPENBOARDROOM_TOKEN || '';
   const stateFile = flags['state-file'] || env.OPENTALKBACK_STATE_FILE || env.OPENBOARDROOM_STATE_FILE || null;
+  const logFile = flags['log-file'] || env.OPENTALKBACK_LOG_FILE || env.OPENBOARDROOM_LOG_FILE || null;
   const allowFromRaw = flags['allow-from'] || env.OPENTALKBACK_ALLOW_FROM || env.OPENBOARDROOM_ALLOW_FROM || '';
   const allowlistFile = flags['allowlist-file'] || env.OPENTALKBACK_ALLOWLIST_FILE || env.OPENBOARDROOM_ALLOWLIST_FILE || null;
   const strictAllowlist = Boolean(
@@ -211,6 +212,7 @@ export async function runChannelMode(flags, env = process.env) {
     agentId,
     bearerToken,
     stateFile,
+    logFile,
     allowedSenders,
     strictAllowlist,
     allowlistFile,
@@ -279,7 +281,7 @@ export async function main(argv = process.argv.slice(2)) {
     connectDemoAgents: process.env.CONNECT_DEMO_AGENTS !== '0'
   });
   const info = await sw.start({ port });
-  console.log(`OpenTalkback v4.0.0 listening on ${info.url}`);
+  console.log(`OpenTalkback v4.0.1 listening on ${info.url}`);
   const shutdown = async () => {
     await sw.stop();
     process.exit(0);

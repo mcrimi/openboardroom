@@ -53,7 +53,7 @@ test('Official @modelcontextprotocol/client@2.6.0 (Claude Code v2 runtime) Full 
     assert.equal(client.getProtocolEra(), 'modern');
     assert.equal(client.getNegotiatedProtocolVersion(), '2026-07-28');
     assert.equal(client.getServerVersion()?.name, 'opentalkback-broker');
-    assert.equal(client.getServerVersion()?.version, '4.0.0');
+    assert.equal(client.getServerVersion()?.version, '4.0.1');
 
     const tools = await client.listTools();
     assert.deepEqual(

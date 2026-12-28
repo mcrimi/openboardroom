@@ -240,6 +240,23 @@ export class ChannelStateStore {
     this.save();
   }
 
+  markRoomResolved(roomId, { ackState = 'completed', note = 'room_closed', at = new Date().toISOString() } = {}) {
+    if (!roomId) return 0;
+    let count = 0;
+    for (const entry of Object.values(this.inbound)) {
+      if (!entry || entry.roomId !== roomId) continue;
+      if (entry.state !== 'queued' && entry.state !== 'pushed') continue;
+      entry.state = 'acked';
+      entry.ackState = ackState;
+      entry.ackedAt = entry.ackedAt || at;
+      entry.ackNote = String(note || 'room_closed').slice(0, 400);
+      entry.droppedSuspected = false;
+      count += 1;
+    }
+    if (count > 0) this.save();
+    return count;
+  }
+
   hasSeenEvent(key) {
     return Boolean(key && this.seenEvents[key]);
   }
@@ -262,6 +279,7 @@ export class ChannelStateStore {
       ackedCount: entries.filter((e) => e.state === 'acked').length,
       repliedCount: entries.filter((e) => e.state === 'replied').length,
       unacknowledgedCount: entries.filter((e) => e.state === 'unacknowledged').length,
+      seenEventsCount: Object.keys(this.seenEvents).length,
       outboundTotal: Object.keys(this.outbound).length,
       blockedCount: this.blockedCount,
       recentBlocked: this.recentBlocked.slice(-10)

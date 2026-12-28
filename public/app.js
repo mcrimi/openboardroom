@@ -1856,7 +1856,7 @@ function buildAgentRulesSnippet() {
   const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
   const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
   const lines = [
-    '# OpenTalkback v4.0.0 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
+    '# OpenTalkback v4.0.1 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
     '',
     `MCP 2026-07-28 Server: ${mcpUrl}`,
     `A2A v1.0 Agent Directory: ${location.origin}/a2a/agents`,

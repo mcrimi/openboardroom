@@ -1,6 +1,6 @@
 {
   "name": "opentalkback",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "OpenTalkback — unified pure-standards A2A v1.0 + MCP 2026-07-28 + per-session Claude Code Channels broker for seamless cross-session AI collaboration.",
   "type": "module",
   "main": "server.js",

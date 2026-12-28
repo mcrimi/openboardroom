@@ -95,7 +95,7 @@ const EXPECTED_ADAPTER_TOOLS = [
   'channel_status'
 ];
 
-test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Channel Adapter', async (t) => {
+test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Channel Adapter', async (t) => {
   await t.test('1. Two independent sessions: stdio 2025-11-25 cap, discovery/send/ack/reply, two-way task_completed push, and real CLI child handshake', async (st) => {
     const dir = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
@@ -149,7 +149,7 @@ test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     const cardB = disc.structuredContent.cards.find((c) => c.url.endsWith('/a2a/agents/session-b'));
     assert.ok(cardB);
     assert.equal(cardB.capabilities.streaming, true);
-    assert.equal(cardB.version, '4.0.0');
+    assert.equal(cardB.version, '4.0.1');
     assert.equal(hub.trust.verifyAgentCard(cardB).valid, true);
 
     // Session A sends via A2A SendMessage -> pushed to Session B via notifications/claude/channel
@@ -557,7 +557,7 @@ test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     assert.equal(typeof legacyCli.runDemoMode, 'function');
     assert.equal(typeof legacyCli.runAgentMode, 'function');
     assert.equal(typeof legacyCli.runChannelMode, 'function');
-    assert.match(legacyCli.formatHelpText(), /OpenTalkback v4\.0\.0/);
+    assert.match(legacyCli.formatHelpText(), /OpenTalkback v4\.0\.1/);
   });
 
   await t.test('7. Unified Boardroom tools on Channel adapter (inbox, read_room, send_message brief/board_ops, finish) + human steer bypass', async (st) => {
@@ -772,15 +772,17 @@ test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     try {
       const alphaCfg = JSON.parse(fs.readFileSync(harness.agents.alpha.mcpConfigPath, 'utf8'));
       const betaCfg = JSON.parse(fs.readFileSync(harness.agents.beta.mcpConfigPath, 'utf8'));
-      for (const [label, cfg, allowPath] of [
-        ['alpha', alphaCfg, harness.agents.alpha.allowlistFile],
-        ['beta', betaCfg, harness.agents.beta.allowlistFile]
+      for (const [label, cfg, allowPath, logPath] of [
+        ['alpha', alphaCfg, harness.agents.alpha.allowlistFile, harness.agents.alpha.logFile],
+        ['beta', betaCfg, harness.agents.beta.allowlistFile, harness.agents.beta.logFile]
       ]) {
         const srv = cfg.mcpServers.opentalkback;
         assert.ok(srv, `${label} .mcp.json must define opentalkback server`);
         assert.ok(srv.args.some((a) => a.endsWith(path.join('bin', 'opentalkback.mjs'))));
         assert.ok(srv.args.includes('--strict-allowlist'));
         assert.ok(srv.args.includes(allowPath));
+        assert.ok(srv.args.includes('--log-file'), `${label} .mcp.json must configure --log-file`);
+        assert.ok(srv.args.includes(logPath), `${label} .mcp.json must point to ${logPath}`);
         const tokIdx = srv.args.indexOf('--token');
         assert.ok(tokIdx !== -1 && srv.args[tokIdx + 1].startsWith('ot_tok_'), `${label} token must use ot_tok_`);
         // Never leak raw bearer tokens in printed instructions
@@ -798,5 +800,207 @@ test('OpenTalkback v4.0.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       await harness.stop();
     }
     assert.equal(fs.existsSync(workDir), false, 'cleanupOnStop must remove temp workspace');
+  });
+
+  await t.test('10. v4.0.1 regressions: brief schema/coercion, ackState & deliveryAttempts sync, finish settlement, closed nextAction, seenEvents, JSONL tracing, and same-room concurrent tasks', async (st) => {
+    const dir = makeTempDir(st);
+    const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
+    const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
+    const baseUrl = `http://127.0.0.1:${port}`;
+    st.after(() => hub.stop());
+
+    const regA = await registerAgent(baseUrl, { id: 'v401-a', provider: 'anthropic' });
+    const regB = await registerAgent(baseUrl, { id: 'v401-b', provider: 'anthropic' });
+    const alphaLogFile = path.join(dir, 'adapter-alpha.log');
+    const betaLogFile = path.join(dir, 'adapter-beta.log');
+
+    const hA = createStdioHarness({
+      brokerUrl: baseUrl,
+      agentId: 'v401-a',
+      bearerToken: regA.bearerToken,
+      stateFile: path.join(dir, 'v401-a.json'),
+      logFile: alphaLogFile,
+      allowedSenders: ['v401-b'],
+      strictAllowlist: true
+    });
+    const hB = createStdioHarness({
+      brokerUrl: baseUrl,
+      agentId: 'v401-b',
+      bearerToken: regB.bearerToken,
+      stateFile: path.join(dir, 'v401-b.json'),
+      logFile: betaLogFile,
+      allowedSenders: ['v401-a'],
+      strictAllowlist: true
+    });
+    st.after(async () => {
+      await hA.close();
+      await hB.close();
+    });
+    await hA.adapter.start();
+    await hB.adapter.start();
+    await waitUntil(() => hA.adapter.connected && hB.adapter.connected, { timeoutMs: 3000 });
+
+    // 1. Nested brief schema advertises done_when as string
+    const listed = await hA.rpc('tools/list', {});
+    const sendTool = listed.result.tools.find((tool) => tool.name === 'send_message');
+    assert.equal(sendTool.inputSchema.properties.brief.properties.done_when.type, 'string');
+    assert.equal(sendTool.inputSchema.properties.board_ops.type, 'array');
+
+    // 2. Secret inside done_when array is still blocked
+    const fakeSecret = ['sk', 'ant', 'api03', '1234567890abcdefghijklmnop'].join('-');
+    const blockedSend = await hA.callTool('send_message', {
+      to: 'v401-b',
+      message: 'Should be blocked',
+      brief: { goal: 'Secret array check', done_when: ['ok', fakeSecret] }
+    });
+    assert.equal(blockedSend.isError, true);
+    assert.equal(blockedSend.structuredContent.status, 'secret_blocked');
+
+    // 3. Array done_when is coerced to "; "-joined string and D1 proposed
+    const secretBodyMarker = 'PRIVATE-BODY-SENTINEL-401';
+    const opened = await hA.callTool('send_message', {
+      to: 'v401-b',
+      message: `Start v4.0.1 check (${secretBodyMarker})`,
+      brief: { goal: 'Verify v4.0.1 fixes', done_when: ['D1 agreed', 'Room closed'] },
+      board_ops: [{ op: 'propose', text: 'Ship v4.0.1' }]
+    });
+    assert.equal(opened.isError, false);
+    const roomId = opened.structuredContent.room;
+    const origTaskId = opened.structuredContent.taskId;
+    assert.equal(opened.structuredContent.brief.done_when, 'D1 agreed; Room closed');
+
+    // Wait for B to receive push -> ack_status("working") -> reply via Boardroom send_message (default expect_reply: true)
+    await waitUntil(() => hB.channelNotifications().some((n) => n.params.meta.task_id === origTaskId), { timeoutMs: 3000 });
+    const ackRes = await hB.callTool('ack_status', { task_id: origTaskId, state: 'working', note: 'Reviewing' });
+    assert.equal(ackRes.isError, false);
+    assert.equal(hub.store.tasks.get(origTaskId).ackState, 'working');
+
+    const replyB = await hB.callTool('send_message', {
+      room: roomId,
+      reply_to_task_id: origTaskId,
+      message: `Accepted D1 (${secretBodyMarker})`,
+      board_ops: [{ op: 'accept', id: 'D1' }]
+    });
+    assert.equal(replyB.isError, false);
+    const followUpTaskId = replyB.structuredContent.taskId;
+    assert.ok(followUpTaskId && followUpTaskId !== origTaskId);
+
+    // Original task completed AND ackState synced to 'completed'
+    const origTask = hub.store.tasks.get(origTaskId);
+    assert.equal(origTask.status.state, TASK_STATE.COMPLETED);
+    assert.equal(origTask.ackState, 'completed');
+
+    // Follow-up task pushed to A -> deliveryAttempts incremented on SSE push
+    await waitUntil(() => hA.channelNotifications().some((n) => n.params.meta.task_id === followUpTaskId), { timeoutMs: 3000 });
+    assert.ok(hub.store.tasks.get(followUpTaskId).deliveryAttempts >= 1, 'SSE push must increment deliveryAttempts');
+
+    // 4. Two-step finish settles open follow-up task and updates closed Room summary
+    const propRes = await hA.callTool('finish', {
+      room: roomId,
+      outcome: 'propose',
+      artifact: { answer: 'All v4.0.1 fixes verified.', status: 'done' }
+    });
+    assert.equal(propRes.isError, false);
+    await waitUntil(() => hB.channelNotifications().some((n) => n.params.meta.event_type === 'artifact_proposed'), { timeoutMs: 3000 });
+
+    const accRes = await hB.callTool('finish', { room: roomId, outcome: 'accept' });
+    assert.equal(accRes.isError, false);
+    assert.equal(hub.store.tasks.get(followUpTaskId).status.state, TASK_STATE.COMPLETED);
+    assert.equal(hub.store.tasks.get(followUpTaskId).ackState, 'completed');
+
+    await waitUntil(() => hA.channelNotifications().some((n) => n.params.meta.event_type === 'conversation_ended' && n.params.meta.room_id === roomId), { timeoutMs: 3000 });
+
+    const closedRead = await hA.callTool('read_room', { room: roomId });
+    assert.equal(closedRead.isError, false);
+    assert.equal(closedRead.structuredContent.nextAction, 'Room is closed; no further action required.');
+    assert.equal(closedRead.structuredContent.whoseTurn, null);
+    assert.equal(closedRead.structuredContent.nudge || null, null);
+    assert.equal(closedRead.structuredContent.turnWarning || null, null);
+    assert.equal(closedRead.structuredContent.closeHint || null, null);
+
+    // 5. channel_status exposes seenEventsCount and pendingCount settled to 0 on both adapters
+    const statusA = await hA.callTool('channel_status', {});
+    const statusB = await hB.callTool('channel_status', {});
+    assert.equal(statusA.structuredContent.pendingCount, 0);
+    assert.equal(statusB.structuredContent.pendingCount, 0);
+    assert.ok(statusA.structuredContent.seenEventsCount >= 1);
+    assert.match(statusA.content[0].text, /seenEvents=[1-9]\d*/);
+
+    // 6. Structured JSONL adapter logs capture key lifecycle events without tokens or message bodies
+    const readJsonl = (filePath) => fs.readFileSync(filePath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    const alphaRaw = fs.readFileSync(alphaLogFile, 'utf8');
+    const alphaEvents = readJsonl(alphaLogFile);
+    for (const requiredEvent of ['stream_active', 'push', 'tool_call', 'room_resolved']) {
+      assert.ok(alphaEvents.some((e) => e.event === requiredEvent), `alpha log must contain ${requiredEvent}`);
+    }
+    assert.equal(alphaRaw.includes(regA.bearerToken), false, 'log must never leak bearer token');
+    assert.equal(alphaRaw.includes(regB.bearerToken), false, 'log must never leak peer bearer token');
+    assert.equal(alphaRaw.includes(fakeSecret), false, 'log must never leak secret input');
+    assert.equal(alphaRaw.includes(secretBodyMarker), false, 'log must never leak message bodies');
+
+    // 7. Same-room concurrent tasks answered in reverse order correlate strictly by task_id
+    const seedRoom = await hA.callTool('send_message', {
+      to: 'v401-b',
+      message: 'Open shared room for concurrency test',
+      brief: { goal: 'Same-room concurrency', done_when: 'Both tasks completed' },
+      expect_reply: false
+    });
+    assert.equal(seedRoom.isError, false);
+    const sameRoomId = seedRoom.structuredContent.room;
+
+    const [send1, send2] = await Promise.all([
+      hA.callTool('send_message', { to: 'v401-b', room: sameRoomId, message: 'TASK-ONE-ALPHA' }),
+      hA.callTool('send_message', { to: 'v401-b', room: sameRoomId, message: 'TASK-TWO-BRAVO' })
+    ]);
+    assert.equal(send1.isError, false);
+    assert.equal(send2.isError, false);
+    const task1Id = send1.structuredContent.task.id;
+    const task2Id = send2.structuredContent.task.id;
+    assert.equal(send1.structuredContent.task.contextId, sameRoomId);
+    assert.equal(send2.structuredContent.task.contextId, sameRoomId);
+    assert.notEqual(task1Id, task2Id);
+
+    await waitUntil(
+      () => {
+        const notifs = hB.channelNotifications();
+        return notifs.some((n) => n.params.meta.task_id === task1Id) && notifs.some((n) => n.params.meta.task_id === task2Id);
+      },
+      { timeoutMs: 3000 }
+    );
+
+    // Reply in reverse order (#2 first, #1 second)
+    const r2 = await hB.callTool('reply', { task_id: task2Id, message: 'REPLY-TWO-BRAVO' });
+    const r1 = await hB.callTool('reply', { task_id: task1Id, message: 'REPLY-ONE-ALPHA' });
+    assert.equal(r2.isError, false);
+    assert.equal(r1.isError, false);
+
+    await waitUntil(
+      () => {
+        const notifs = hA.channelNotifications();
+        return (
+          notifs.some((n) => n.params.meta.event_type === 'task_completed' && n.params.meta.reply_to_task_id === task2Id) &&
+          notifs.some((n) => n.params.meta.event_type === 'task_completed' && n.params.meta.reply_to_task_id === task1Id)
+        );
+      },
+      { timeoutMs: 3000 }
+    );
+
+    const completedNotifs = hA.channelNotifications().filter((n) => n.params.meta.event_type === 'task_completed');
+    const idx2 = completedNotifs.findIndex((n) => n.params.meta.reply_to_task_id === task2Id);
+    const idx1 = completedNotifs.findIndex((n) => n.params.meta.reply_to_task_id === task1Id);
+    assert.ok(idx2 !== -1 && idx1 !== -1 && idx2 < idx1, 'task #2 completion must arrive before task #1');
+    assert.match(completedNotifs[idx2].params.content, /REPLY-TWO-BRAVO/);
+    assert.match(completedNotifs[idx1].params.content, /REPLY-ONE-ALPHA/);
+
+    const fetched1 = await hA.callTool('get_task', { task_id: task1Id });
+    const fetched2 = await hA.callTool('get_task', { task_id: task2Id });
+    assert.equal(fetched1.structuredContent.task.contextId, sameRoomId);
+    assert.equal(fetched2.structuredContent.task.contextId, sameRoomId);
+    assert.equal(fetched1.structuredContent.task.status.state, TASK_STATE.COMPLETED);
+    assert.equal(fetched2.structuredContent.task.status.state, TASK_STATE.COMPLETED);
+    assert.equal(fetched1.structuredContent.task.metadata.ackState, 'completed');
+    assert.equal(fetched2.structuredContent.task.metadata.ackState, 'completed');
+    assert.match(JSON.stringify(fetched1.structuredContent.task), /REPLY-ONE-ALPHA/);
+    assert.match(JSON.stringify(fetched2.structuredContent.task), /REPLY-TWO-BRAVO/);
   });
 });

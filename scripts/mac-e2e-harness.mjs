@@ -17,7 +17,7 @@ function writePrivateFile(filePath, content, mode = 0o600) {
 
 function formatHelp() {
   return [
-    'OpenTalkback v4.0.0 — Isolated Local Mac E2E Harness for Claude Code Channels',
+    'OpenTalkback v4.0.1 — Isolated Local Mac E2E Harness for Claude Code Channels',
     '',
     'Usage:',
     '  npm run mac-e2e [-- --port 3941 --dir /tmp/my-e2e --cleanup]',
@@ -32,7 +32,7 @@ function formatHelp() {
   ].join('\n');
 }
 
-function buildMcpConfig({ baseUrl, agentId, bearerToken, stateFile, allowlistFile }) {
+function buildMcpConfig({ baseUrl, agentId, bearerToken, stateFile, allowlistFile, logFile }) {
   return {
     mcpServers: {
       opentalkback: {
@@ -45,6 +45,7 @@ function buildMcpConfig({ baseUrl, agentId, bearerToken, stateFile, allowlistFil
           '--token', bearerToken,
           '--state-file', stateFile,
           '--allowlist-file', allowlistFile,
+          ...(logFile ? ['--log-file', logFile] : []),
           '--strict-allowlist'
         ]
       }
@@ -143,6 +144,8 @@ export async function startMacE2EHarness({
 
   const alphaStateFile = path.join(dir, 'state-alpha.json');
   const betaStateFile = path.join(dir, 'state-beta.json');
+  const alphaLogFile = path.join(dir, 'adapter-alpha.log');
+  const betaLogFile = path.join(dir, 'adapter-beta.log');
   const alphaMcpPath = path.join(alphaDir, '.mcp.json');
   const betaMcpPath = path.join(betaDir, '.mcp.json');
 
@@ -153,7 +156,8 @@ export async function startMacE2EHarness({
       agentId: 'test-alpha',
       bearerToken: alphaReg.bearerToken,
       stateFile: alphaStateFile,
-      allowlistFile: allowAlphaFile
+      allowlistFile: allowAlphaFile,
+      logFile: alphaLogFile
     }), null, 2)}\n`,
     0o600
   );
@@ -164,7 +168,8 @@ export async function startMacE2EHarness({
       agentId: 'test-beta',
       bearerToken: betaReg.bearerToken,
       stateFile: betaStateFile,
-      allowlistFile: allowBetaFile
+      allowlistFile: allowBetaFile,
+      logFile: betaLogFile
     }), null, 2)}\n`,
     0o600
   );
@@ -179,12 +184,14 @@ export async function startMacE2EHarness({
 
   logger([
     '',
-    'OpenTalkback v4.0.0 Isolated Mac E2E Harness is running:',
+    'OpenTalkback v4.0.1 Isolated Mac E2E Harness is running:',
     `  Local Broker: ${baseUrl}`,
     `  Studio UI:    ${baseUrl}/#home`,
     `  Workspace:    ${dir} (mode 0700; tokens stored only in 0600 files)`,
     `  Alpha Dir:    ${alphaDir}`,
     `  Beta Dir:     ${betaDir}`,
+    `  Alpha Log:    ${alphaLogFile}`,
+    `  Beta Log:     ${betaLogFile}`,
     '',
     'Launch two independent interactive Claude Code sessions (separate terminals):',
     '',
@@ -228,8 +235,8 @@ export async function startMacE2EHarness({
     alphaDir,
     betaDir,
     agents: {
-      alpha: { id: 'test-alpha', mcpConfigPath: alphaMcpPath, allowlistFile: allowAlphaFile, stateFile: alphaStateFile },
-      beta: { id: 'test-beta', mcpConfigPath: betaMcpPath, allowlistFile: allowBetaFile, stateFile: betaStateFile },
+      alpha: { id: 'test-alpha', mcpConfigPath: alphaMcpPath, allowlistFile: allowAlphaFile, stateFile: alphaStateFile, logFile: alphaLogFile },
+      beta: { id: 'test-beta', mcpConfigPath: betaMcpPath, allowlistFile: allowBetaFile, stateFile: betaStateFile, logFile: betaLogFile },
       outsider: { id: 'test-outsider', tokenFile: outsiderTokenFile }
     },
     helperScripts: {

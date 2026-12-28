@@ -50,6 +50,15 @@ export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = nul
   return ctx;
 }
 
+export function coerceBriefText(val) {
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) {
+    return val.map((v) => String(v ?? '').trim()).filter(Boolean).join('; ');
+  }
+  if (val === undefined || val === null) return '';
+  return String(val).trim();
+}
+
 export function normalizeBrief(input = {}, existing = null) {
   const base = existing || { goal: '', done_when: '', known: '', constraints: '', attachments: [] };
   const rawAtts = Array.isArray(input.attachments) ? input.attachments : base.attachments;
@@ -75,10 +84,10 @@ export function normalizeBrief(input = {}, existing = null) {
   });
 
   return {
-    goal: input.goal !== undefined ? String(input.goal).trim().slice(0, 500) : base.goal,
-    done_when: input.done_when !== undefined ? String(input.done_when).trim().slice(0, 500) : base.done_when,
-    known: input.known !== undefined ? String(input.known).trim().slice(0, 4000) : base.known,
-    constraints: input.constraints !== undefined ? String(input.constraints).trim().slice(0, 2000) : base.constraints,
+    goal: input.goal !== undefined ? coerceBriefText(input.goal).slice(0, 500) : base.goal,
+    done_when: input.done_when !== undefined ? coerceBriefText(input.done_when).slice(0, 500) : base.done_when,
+    known: input.known !== undefined ? coerceBriefText(input.known).slice(0, 4000) : base.known,
+    constraints: input.constraints !== undefined ? coerceBriefText(input.constraints).slice(0, 2000) : base.constraints,
     attachments
   };
 }

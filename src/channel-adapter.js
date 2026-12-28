@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { ChannelStateStore } from './channel-state.js';
@@ -140,16 +141,77 @@ const ADAPTER_TOOLS = [
         room: { type: 'string', description: 'Optional Room/context ID to continue.' },
         new_room: { type: 'boolean', description: 'Force opening a new Room instead of continuing an existing one.' },
         newRoom: { type: 'boolean', description: 'Alias for new_room.' },
-        brief: { type: 'object', description: 'Optional shared Task/Room Brief ({ goal, done_when, known, constraints, attachments }).' },
-        board_ops: { type: 'array', description: 'Optional atomic Board updates (propose, accept, dispute, withdraw, resolve).' },
-        boardOps: { type: 'array', description: 'Alias for board_ops.' },
+        brief: {
+          type: 'object',
+          description: 'Optional shared Task/Room Brief (`goal` and `done_when` as strings). Passing a new `brief.goal` without `room` opens a fresh scoped Room.',
+          properties: {
+            goal: { type: 'string', description: 'One-sentence goal for the task or Room.' },
+            done_when: { type: 'string', description: 'Explicit exit criteria string (arrays are joined with "; ").' },
+            known: { type: 'string', description: 'Known facts, files, or context.' },
+            constraints: { type: 'string', description: 'Hard constraints or non-goals.' },
+            attachments: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['name'],
+                properties: {
+                  name: { type: 'string' },
+                  mediaType: { type: 'string' },
+                  summary: { type: 'string' },
+                  content: { type: 'string' },
+                  hash: { type: 'string' }
+                }
+              }
+            }
+          }
+        },
+        board_ops: {
+          type: 'array',
+          description: 'Optional atomic Board updates (propose, accept, dispute, withdraw, resolve).',
+          items: {
+            type: 'object',
+            required: ['op'],
+            properties: {
+              op: { type: 'string', enum: ['propose', 'accept', 'dispute', 'withdraw', 'resolve'] },
+              id: { type: 'string', description: 'Existing Board item short ID (e.g. D1, Q1).' },
+              text: { type: 'string', description: 'Decision text, objection/position, or resolution note.' }
+            }
+          }
+        },
+        boardOps: {
+          type: 'array',
+          description: 'Alias for board_ops.',
+          items: {
+            type: 'object',
+            required: ['op'],
+            properties: {
+              op: { type: 'string', enum: ['propose', 'accept', 'dispute', 'withdraw', 'resolve'] },
+              id: { type: 'string' },
+              text: { type: 'string' }
+            }
+          }
+        },
         based_on_revision: { type: 'integer', minimum: 0, description: 'Room revision this turn was drafted against (CAS guard).' },
         basedOnRevision: { type: 'integer', minimum: 0, description: 'Alias for based_on_revision.' },
         kind: { type: 'string', enum: ['turn', 'progress'], description: 'Defaults to "turn". Use "progress" for a working heartbeat.' },
         max_turns: { type: 'integer', minimum: 1, maximum: 50, description: 'Optional turn budget cap for the Room.' },
         maxTurns: { type: 'integer', minimum: 1, maximum: 50, description: 'Alias for max_turns.' },
-        attachments: { type: 'array', description: 'Optional attachments to pin onto the Room Brief.' },
-        expect_reply: { type: 'boolean', description: 'Whether a reply is expected (default true).' },
+        attachments: {
+          type: 'array',
+          description: 'Optional attachments to pin onto the Room Brief.',
+          items: {
+            type: 'object',
+            required: ['name'],
+            properties: {
+              name: { type: 'string' },
+              mediaType: { type: 'string' },
+              summary: { type: 'string' },
+              content: { type: 'string' },
+              hash: { type: 'string' }
+            }
+          }
+        },
+        expect_reply: { type: 'boolean', description: 'Whether a reply is expected (default true). Pass false on a Boardroom turn that needs no follow-up reply (e.g., accepting a decision before finish), otherwise a follow-up task is created for the peer.' },
         stream: { type: 'boolean', description: 'Use A2A SendStreamingMessage SSE (default false).' },
         request_id: { type: 'string', description: 'Optional caller idempotency key.' },
         reply_to_task_id: { type: 'string', description: 'Optional inbound task ID this message responds to.' },
@@ -293,8 +355,9 @@ export class ClaudeChannelAdapter {
     input = process.stdin,
     output = process.stdout,
     stderr = process.stderr,
+    logFile = null,
     serverName = 'opentalkback',
-    serverVersion = '4.0.0'
+    serverVersion = '4.0.1'
   } = {}) {
     if (!brokerUrl) throw new Error('brokerUrl is required for ClaudeChannelAdapter.');
     if (!agentId) throw new Error('agentId is required for ClaudeChannelAdapter.');
@@ -313,6 +376,7 @@ export class ClaudeChannelAdapter {
     this.input = input;
     this.output = output;
     this.stderr = stderr;
+    this.logFile = logFile || null;
     this.serverName = serverName;
     this.serverVersion = serverVersion;
 
@@ -330,6 +394,26 @@ export class ClaudeChannelAdapter {
       this.stderr.write(`[opentalkback:${this.agentId}] ${msg}\n`);
     } catch {
       // ignore stderr write failures
+    }
+  }
+
+  trace(event, fields = {}) {
+    if (!this.logFile) return;
+    try {
+      const dir = path.dirname(this.logFile);
+      if (dir && !fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      }
+      const line = `${JSON.stringify({
+        ts: new Date().toISOString(),
+        component: 'channel_adapter',
+        agentId: this.agentId,
+        event,
+        ...fields
+      })}\n`;
+      fs.appendFileSync(this.logFile, line, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore trace file write failures
     }
   }
 
@@ -430,16 +514,31 @@ export class ClaudeChannelAdapter {
       }
     });
     this.state.markPushed(entry.messageId);
+    this.trace('push', {
+      messageId: entry.messageId,
+      taskId: entry.taskId || null,
+      roomId: entry.roomId || null,
+      fromAgent: entry.fromAgent || null,
+      attempt
+    });
   }
 
   pushOneShotNotification({ content = '', meta = {} }) {
+    const sanitized = sanitizeChannelMeta(meta);
     this.writeMessage({
       jsonrpc: '2.0',
       method: 'notifications/claude/channel',
       params: {
         content: String(content || ''),
-        meta: sanitizeChannelMeta(meta)
+        meta: sanitized
       }
+    });
+    this.trace('one_shot_push', {
+      eventType: sanitized.event_type || null,
+      messageId: sanitized.message_id || null,
+      taskId: sanitized.task_id || null,
+      roomId: sanitized.room_id || null,
+      fromAgent: sanitized.from_agent || null
     });
   }
 
@@ -447,6 +546,7 @@ export class ClaudeChannelAdapter {
     if (!fromAgent || fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
     if (!this.isSenderAllowed(fromAgent)) {
       this.state.recordBlocked({ fromAgent, roomId, messageId, taskId, reason: 'sender_not_allowed' });
+      this.trace('blocked', { fromAgent, roomId, messageId: messageId || null, taskId: taskId || null, reason: 'sender_not_allowed' });
       this.log(`Blocked inbound message from unauthorized sender '${fromAgent}' (task=${taskId || 'none'}).`);
       return { accepted: false, reason: 'sender_not_allowed' };
     }
@@ -496,6 +596,7 @@ export class ClaudeChannelAdapter {
       if (!data.fromAgent || data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
       if (!this.isSenderAllowed(data.fromAgent)) {
         this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, reason: 'sender_not_allowed' });
+        this.trace('blocked', { fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId || null, reason: 'sender_not_allowed' });
         this.log(`Blocked no-reply message from unauthorized sender '${data.fromAgent}' (room=${roomId || 'none'}).`);
         return { accepted: false, reason: 'sender_not_allowed' };
       }
@@ -521,6 +622,7 @@ export class ClaudeChannelAdapter {
       if (!data.fromAgent || data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
       if (!this.isSenderAllowed(data.fromAgent)) {
         this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, taskId: data.taskId || null, reason: 'sender_not_allowed' });
+        this.trace('blocked', { fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId || null, taskId: data.taskId || null, reason: 'sender_not_allowed' });
         this.log(`Blocked ${eventName} from unauthorized sender '${data.fromAgent}' (task=${data.taskId || 'none'}).`);
         return { accepted: false, reason: 'sender_not_allowed' };
       }
@@ -575,6 +677,7 @@ export class ClaudeChannelAdapter {
         if (data.fromAgent === this.agentId) return { accepted: false, reason: 'self_or_missing_sender' };
         if (data.fromAgent && !this.isSenderAllowed(data.fromAgent)) {
           this.state.recordBlocked({ fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId, reason: 'sender_not_allowed' });
+          this.trace('blocked', { fromAgent: data.fromAgent, roomId, messageId: data.messageId || eventId || null, reason: 'sender_not_allowed' });
           this.log(`Blocked ${eventName} from unauthorized sender '${data.fromAgent}' (room=${roomId || 'none'}).`);
           return { accepted: false, reason: 'sender_not_allowed' };
         }
@@ -582,6 +685,10 @@ export class ClaudeChannelAdapter {
       const dedupKey = `evt:${eventId || `${eventName}:${roomId || ''}:${data.rev ?? ''}`}`;
       if (!this.state.markEventSeen(dedupKey, { eventName, roomId })) {
         return { accepted: false, reason: 'duplicate' };
+      }
+      if (eventName === 'conversation.ended' && roomId) {
+        const resolvedCount = this.state.markRoomResolved(roomId, { ackState: 'completed', note: 'conversation.ended' });
+        this.trace('room_resolved', { roomId, note: 'conversation.ended', ackState: 'completed', resolvedCount });
       }
       this.pushOneShotNotification({
         content: data.text || data.summaryPreview || eventName,
@@ -644,6 +751,12 @@ export class ClaudeChannelAdapter {
       if (nowMs - refMs < this.retryIntervalMs) continue;
       if ((entry.pushAttempts || 0) >= this.maxRetries) {
         this.state.markUnacknowledged(entry.messageId);
+        this.trace('unacknowledged', {
+          messageId: entry.messageId,
+          taskId: entry.taskId || null,
+          roomId: entry.roomId || null,
+          attempts: entry.pushAttempts || 0
+        });
         this.log(`Marked ${entry.messageId} (task=${entry.taskId || 'none'}) unacknowledged after ${entry.pushAttempts} attempts.`);
         if (entry.taskId) {
           try {
@@ -654,6 +767,7 @@ export class ClaudeChannelAdapter {
                 headers: this.authHeaders({ 'content-type': 'application/json' }),
                 body: JSON.stringify({
                   state: 'unacknowledged',
+                  deliveryAttempts: entry.pushAttempts,
                   note: `No application-level ack received after ${entry.pushAttempts} delivery attempts; channel may not be loaded.`
                 })
               }
@@ -708,6 +822,7 @@ export class ClaudeChannelAdapter {
           this.connected = true;
           this.lastError = null;
           if (frame.params?.cursor) this.state.setCursor(frame.params.cursor);
+          this.trace('stream_active', { hasCursor: Boolean(frame.params?.cursor) });
           await this.reconcileOpenTasks();
         } else if (frame.method === 'notifications/events/heartbeat') {
           if (frame.params?.cursor) this.state.setCursor(frame.params.cursor);
@@ -715,7 +830,9 @@ export class ClaudeChannelAdapter {
           if (frame.params?.cursor) this.state.setCursor(frame.params.cursor);
           await this.handleBrokerEvent(frame.params);
         } else if (frame.method === 'notifications/events/terminated') {
-          this.log(`events/stream terminated: ${frame.params?.error?.message || 'unknown'}`);
+          const reason = frame.params?.error?.message || 'unknown';
+          this.trace('stream_disconnected', { reason });
+          this.log(`events/stream terminated: ${reason}`);
           this.connected = false;
           return;
         }
@@ -734,6 +851,7 @@ export class ClaudeChannelAdapter {
       } catch (err) {
         if (!this.running || ac.signal.aborted) break;
         this.lastError = err.message;
+        this.trace('stream_disconnected', { reason: err.message });
         this.log(`events/stream disconnected: ${err.message}`);
       } finally {
         this.connected = false;
@@ -865,6 +983,25 @@ export class ClaudeChannelAdapter {
   }
 
   async executeTool(name, args) {
+    const startedAt = Date.now();
+    let result;
+    try {
+      result = await this.executeToolInner(name, args);
+    } catch (err) {
+      result = this.toolErr(err.message);
+    }
+    const sc = result?.structuredContent || {};
+    this.trace('tool_call', {
+      tool: name,
+      isError: Boolean(result?.isError),
+      durationMs: Date.now() - startedAt,
+      roomId: sc.room || sc.task?.contextId || args?.room || null,
+      taskId: sc.taskId || sc.task?.id || args?.task_id || args?.taskId || null
+    });
+    return result;
+  }
+
+  async executeToolInner(name, args) {
     try {
       if (name === 'discover_agents') {
         const res = await this.fetchImpl(`${this.brokerUrl}/a2a/agents`, {
@@ -907,13 +1044,32 @@ export class ClaudeChannelAdapter {
       }
 
       if (name === 'finish') {
-        return this.brokerMcpToolCall('finish', {
+        const taskId = args.task_id ?? args.taskId;
+        const res = await this.brokerMcpToolCall('finish', {
           room: args.room,
           outcome: args.outcome,
           artifact: args.artifact,
           reason: args.reason,
-          taskId: args.task_id ?? args.taskId
+          taskId
         });
+        if (
+          !res.isError &&
+          args.room &&
+          (args.outcome === 'accept' || args.outcome === 'propose' || (args.outcome === 'cancel' && !taskId))
+        ) {
+          const ackState = args.outcome === 'accept' ? 'completed' : 'received';
+          const resolvedCount = this.state.markRoomResolved(args.room, {
+            ackState,
+            note: `finish:${args.outcome}`
+          });
+          this.trace('room_resolved', {
+            roomId: args.room,
+            note: `finish:${args.outcome}`,
+            ackState,
+            resolvedCount
+          });
+        }
+        return res;
       }
 
       if (name === 'send_message') {
@@ -1115,7 +1271,7 @@ export class ClaudeChannelAdapter {
           ...this.state.summary()
         };
         return this.toolOk(
-          `OpenTalkback channel ${this.agentId} (${this.connected ? 'connected' : 'disconnected'}): pending=${status.pendingCount}, replied=${status.repliedCount}, unacked=${status.unacknowledgedCount}, blocked=${status.blockedCount}.`,
+          `OpenTalkback channel ${this.agentId} (${this.connected ? 'connected' : 'disconnected'}): pending=${status.pendingCount}, replied=${status.repliedCount}, unacked=${status.unacknowledgedCount}, blocked=${status.blockedCount}, seenEvents=${status.seenEventsCount}.`,
           status
         );
       }

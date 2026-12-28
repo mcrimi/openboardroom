@@ -1370,7 +1370,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'opentalkback-room-card', version: '4.0.0' },
+    appInfo: { name: 'opentalkback-room-card', version: '4.0.1' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

@@ -66,6 +66,15 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml'
 };
 
+function emitTrace(component, fields = {}) {
+  if (process.env.NODE_ENV === 'test' && process.env.OPENTALKBACK_TRACE_IN_TEST !== '1') return;
+  console.info(JSON.stringify({
+    ts: new Date().toISOString(),
+    component,
+    ...fields
+  }));
+}
+
 export function createSwitchboardServer({
   signingSecret = process.env.SWITCHBOARD_SECRET,
   defaultMaxTurns = 12,
@@ -335,6 +344,12 @@ export function createSwitchboardServer({
           const full = store.getAgent(a.id);
           return buildPerAgentCard({ trust, baseUrl, agent: full || a });
         });
+        emitTrace('a2a', {
+          method: 'GET /a2a/agents',
+          agentId: authorizedAgentId || null,
+          count: visibleAgents.length,
+          status: 200
+        });
         return sendA2AJson(res, 200, { agents: visibleAgents, cards });
       }
 
@@ -382,11 +397,14 @@ export function createSwitchboardServer({
         const targetAgentId = decodeURIComponent(perAgentTaskActionMatch[1]);
         const taskId = decodeURIComponent(perAgentTaskActionMatch[2]);
         const action = perAgentTaskActionMatch[3];
+        const startedAt = Date.now();
         const caller = resolveCallerIdentity(req, trust, null, store);
         if (caller.error || caller.authMethod === 'anonymous' || (effectiveRequireMcpAuth && caller.authMethod !== 'verified-bearer')) {
+          emitTrace('a2a', { method: `task_${action}`, targetAgentId, taskId, status: 401, durationMs: Date.now() - startedAt });
           return sendA2AJson(res, 401, { error: caller.error || 'Unauthorized: Bearer token required for task ack/reply.' });
         }
         if (caller.agentId !== targetAgentId) {
+          emitTrace('a2a', { method: `task_${action}`, agentId: caller.agentId, targetAgentId, taskId, status: 403, durationMs: Date.now() - startedAt });
           return sendA2AJson(res, 403, { error: `Forbidden: caller '${caller.agentId}' cannot ${action} tasks for '${targetAgentId}'.` });
         }
         const body = await readJsonBody(req);
@@ -396,7 +414,8 @@ export function createSwitchboardServer({
                 callerAgentId: caller.agentId,
                 state: body.state || body.ackState || 'received',
                 note: body.note || null,
-                requestId: body.requestId || null
+                requestId: body.requestId || null,
+                deliveryAttempts: body.deliveryAttempts
               })
             : router.replyToTask(taskId, {
                 callerAgentId: caller.agentId,
@@ -406,8 +425,26 @@ export function createSwitchboardServer({
                 requestId: body.requestId || null,
                 messageId: body.messageId || null
               });
+          emitTrace('a2a', {
+            method: `task_${action}`,
+            agentId: caller.agentId,
+            targetAgentId,
+            taskId,
+            roomId: result?.contextId || null,
+            state: action === 'ack' ? (body.state || body.ackState || 'received') : (result?.status?.state || null),
+            status: 200,
+            durationMs: Date.now() - startedAt
+          });
           return sendA2AJson(res, 200, result);
         } catch (err) {
+          emitTrace('a2a', {
+            method: `task_${action}`,
+            agentId: caller.agentId,
+            targetAgentId,
+            taskId,
+            status: err.httpStatus || 500,
+            durationMs: Date.now() - startedAt
+          });
           return sendA2AJson(res, err.httpStatus || 500, {
             error: err.message,
             ...(err.task ? { task: err.task } : {})
@@ -419,7 +456,9 @@ export function createSwitchboardServer({
       if (req.method === 'POST' && perAgentRpcMatch) {
         const fixedTargetAgent = decodeURIComponent(perAgentRpcMatch[1]);
         const body = await readJsonBody(req);
-        return await handleA2AJsonRpc({
+        const startedAt = Date.now();
+        const callerHint = resolveCallerIdentity(req, trust, null, store);
+        const out = await handleA2AJsonRpc({
           body,
           req,
           res,
@@ -431,12 +470,24 @@ export function createSwitchboardServer({
           requireA2AAuth: effectiveRequireMcpAuth,
           enforceOwnerIsolation: effectiveOwnerIsolation
         });
+        emitTrace('a2a', {
+          method: body?.method || 'unknown',
+          agentId: callerHint?.agentId || null,
+          targetAgentId: fixedTargetAgent,
+          roomId: body?.params?.contextId || null,
+          taskId: body?.params?.id || null,
+          status: res.statusCode,
+          durationMs: Date.now() - startedAt
+        });
+        return out;
       }
 
       // --- A2A v1.0.1 / v0.3 JSON-RPC 2.0 Binding ---
       if (req.method === 'POST' && pathname === '/a2a') {
         const body = await readJsonBody(req);
-        return await handleA2AJsonRpc({
+        const startedAt = Date.now();
+        const callerHint = resolveCallerIdentity(req, trust, null, store);
+        const out = await handleA2AJsonRpc({
           body,
           req,
           res,
@@ -447,6 +498,15 @@ export function createSwitchboardServer({
           requireA2AAuth: effectiveRequireMcpAuth,
           enforceOwnerIsolation: effectiveOwnerIsolation
         });
+        emitTrace('a2a', {
+          method: body?.method || 'unknown',
+          agentId: callerHint?.agentId || null,
+          roomId: body?.params?.contextId || null,
+          taskId: body?.params?.id || null,
+          status: res.statusCode,
+          durationMs: Date.now() - startedAt
+        });
+        return out;
       }
 
       const resolveA2ARestCaller = (fallbackId = 'rest-client') => {
@@ -921,6 +981,13 @@ export function createSwitchboardServer({
             text: body.text,
             targetAgentId: typeof body.targetAgentId === 'string' && body.targetAgentId.trim() ? body.targetAgentId.trim() : null
           });
+          emitTrace('room_api', {
+            action: 'steer',
+            roomId,
+            targetAgentId: typeof body.targetAgentId === 'string' && body.targetAgentId.trim() ? body.targetAgentId.trim() : null,
+            rev: out.event?.rev ?? null,
+            status: 200
+          });
           const refreshed = store.contexts.get(roomId);
           return sendJson(res, 200, {
             ...out,
@@ -931,7 +998,9 @@ export function createSwitchboardServer({
         if (req.method === 'POST' && action === 'pause') {
           roomRunner.pauseRoom(roomId);
           const out = humanPauseRoom(store, roomId, { operator: auth.user, reason: body.reason });
-          return out ? sendJson(res, 200, out) : sendJson(res, 404, { error: 'Room not found.' });
+          if (!out) return sendJson(res, 404, { error: 'Room not found.' });
+          emitTrace('room_api', { action: 'pause', roomId, rev: out.event?.rev ?? null, status: 200 });
+          return sendJson(res, 200, out);
         }
         if (req.method === 'POST' && action === 'resume') {
           const out = humanResumeRoom(store, roomId, { operator: auth.user, steerNote: body.steerNote });
@@ -940,6 +1009,7 @@ export function createSwitchboardServer({
             operator: auth.user,
             steerNote: body.steerNote || ''
           });
+          emitTrace('room_api', { action: 'resume', roomId, rev: out.event?.rev ?? null, status: 200 });
           const refreshed = store.contexts.get(roomId);
           return sendJson(res, 200, {
             ...out,
@@ -957,6 +1027,13 @@ export function createSwitchboardServer({
           if (targetRoom?.liveRelay && !targetRoom.paused && !targetRoom.closed) {
             await roomRunner.resumeLiveRoom(roomId, { operator: auth.user });
           }
+          emitTrace('room_api', {
+            action: 'extend-turns',
+            roomId,
+            maxTurns: targetRoom?.maxTurns ?? null,
+            rev: out.event?.rev ?? null,
+            status: 200
+          });
           return sendJson(res, 200, {
             ...out,
             room: targetRoom ? serializeRoomForUi(store, targetRoom) : out.room

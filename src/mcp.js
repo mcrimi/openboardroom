@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { resolveCallerIdentity, sendJson } from './a2a.js';
 import {
   CURRENT_MCP_SERVER_VERSION,
+  OPEN_STATES,
   ROLE,
   TASK_STATE,
   computeTaskDeliveryState,
@@ -21,6 +22,7 @@ import {
   analyzeBriefConstraints,
   appendRoomEvent,
   applyBoardOps,
+  coerceBriefText,
   ensureRoomFields,
   findMissedHumanInterventions,
   getOpenBoardItems,
@@ -56,7 +58,7 @@ export const MCP_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MCP_VERSIONS = ['2026-07-28'];
 
 /**
- * OpenTalkback v4.0.0 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
+ * OpenTalkback v4.0.1 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
  * Zero pull-polling (`wait` removed — use SEP-3415 Events `events/stream` / `events/subscribe` / `events/poll`,
  * `subscriptions/listen`, SEP-2663 Tasks, and MRTR Elicitation).
  */
@@ -449,21 +451,41 @@ function validateStreamableHttpHeaders(req, body) {
   return null;
 }
 
-function logMcpDiagnostic({ method, requestedVersion = null, status, errorCode = null }) {
-  if (process.env.NODE_ENV === 'test') return;
+function logMcpDiagnostic({
+  method,
+  requestedVersion = null,
+  status,
+  errorCode = null,
+  agentId = null,
+  tool = null,
+  roomId = null,
+  taskId = null,
+  durationMs = null
+}) {
+  if (process.env.NODE_ENV === 'test' && process.env.OPENTALKBACK_TRACE_IN_TEST !== '1') return;
   const shouldLog =
     status >= 400 ||
     method === 'server/discover' ||
     method === 'initialize' ||
     method === 'events/stream' ||
-    method === 'subscriptions/listen';
+    method === 'subscriptions/listen' ||
+    method === 'tools/call' ||
+    method === 'tasks/get' ||
+    method === 'tasks/update' ||
+    method === 'tasks/cancel';
   if (!shouldLog) return;
   console.info(
     JSON.stringify({
+      ts: new Date().toISOString(),
       component: 'mcp',
       method: method || 'unknown',
       requestedVersion: requestedVersion || null,
       status,
+      ...(agentId ? { agentId } : {}),
+      ...(tool ? { tool } : {}),
+      ...(roomId ? { roomId } : {}),
+      ...(taskId ? { taskId } : {}),
+      ...(typeof durationMs === 'number' ? { durationMs } : {}),
       ...(errorCode !== null ? { errorCode } : {})
     })
   );
@@ -700,14 +722,14 @@ export async function handleMcpRequest({
     if (body.method === 'events/stream') {
       const eventName = params.name || null;
       if (eventName && !eventName.endsWith('*') && !VALID_EVENT_NAMES.has(eventName)) {
-        logMcpDiagnostic({ method: body.method, requestedVersion, status: 404, errorCode: MCP_EVENTS_ERROR_CODES.NOT_FOUND });
+        logMcpDiagnostic({ method: body.method, requestedVersion, status: 404, errorCode: MCP_EVENTS_ERROR_CODES.NOT_FOUND, agentId: caller.agentId });
         return sendJson(res, 404, {
           jsonrpc: '2.0',
           id: body.id,
           error: { code: MCP_EVENTS_ERROR_CODES.NOT_FOUND, message: `Unknown MCP event type: '${eventName}'.`, data: { kind: 'event' } }
         }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
       }
-      logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
+      logMcpDiagnostic({ method: body.method, requestedVersion, status: 200, agentId: caller.agentId });
       const effectiveMaxStreamMs = eventStreamMaxMs ?? (Number(process.env.OPENTALKBACK_EVENT_STREAM_MAX_MS || process.env.OPENBOARDROOM_EVENT_STREAM_MAX_MS) || 60_000);
       const effectiveGraceMs = eventRotationGraceMs ?? 3_000;
       return streamSep3415Events({
@@ -725,13 +747,21 @@ export async function handleMcpRequest({
         rpcId: body.id,
         protocolVersion: MCP_PROTOCOL_VERSION,
         onLifecycle: ({ event, reason, durationMs }) => {
-          if (process.env.NODE_ENV === 'test') return;
-          console.info(JSON.stringify({ component: 'mcp_stream', method: 'events/stream', event, reason, durationMs }));
+          if (process.env.NODE_ENV === 'test' && process.env.OPENTALKBACK_TRACE_IN_TEST !== '1') return;
+          console.info(JSON.stringify({
+            ts: new Date().toISOString(),
+            component: 'mcp_stream',
+            method: 'events/stream',
+            agentId: caller.agentId,
+            event,
+            reason,
+            durationMs
+          }));
         }
       });
     }
 
-    logMcpDiagnostic({ method: body.method, requestedVersion, status: 200 });
+    logMcpDiagnostic({ method: body.method, requestedVersion, status: 200, agentId: caller.agentId });
     return streamMcpSubscriptions({
       req,
       res,
@@ -751,14 +781,22 @@ export async function handleMcpRequest({
     if (!res.writableEnded) ac.abort();
   };
   res.on('close', onResClose);
+  const startedAt = Date.now();
   try {
     const outcome = await processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal: ac.signal, requireMcpAuth, webhookManager });
     if (res.writableEnded || ac.signal.aborted) return;
+    const callerHint = resolveCallerIdentity(req, trust, null, store);
+    const sc = outcome.payload?.result?.structuredContent || null;
     logMcpDiagnostic({
       method: body.method,
       requestedVersion,
       status: outcome.status,
-      errorCode: outcome.payload?.error?.code ?? null
+      errorCode: outcome.payload?.error?.code ?? null,
+      agentId: callerHint?.agentId || null,
+      tool: body.method === 'tools/call' ? (body.params?.name || null) : null,
+      roomId: sc?.room || body.params?.arguments?.room || null,
+      taskId: sc?.taskId || body.params?.taskId || body.params?.arguments?.taskId || body.params?.arguments?.task_id || null,
+      durationMs: Date.now() - startedAt
     });
     return sendJson(res, outcome.status, outcome.payload, outcome.headers);
   } finally {
@@ -1685,6 +1723,9 @@ function buildTurnGuidance(room, openBoardItemsCount, { baseUrl = '' } = {}) {
   const turnCount = room.turnCount ?? 0;
   const maxTurns = room.maxTurns ?? 12;
   const turnsRemaining = Math.max(0, maxTurns - turnCount);
+  if (room.closed) {
+    return { turnCount, maxTurns, turnsRemaining, turnWarning: null, closeHint: null };
+  }
   const { forbidsClosing, forbidsExtending } = analyzeBriefConstraints(room.brief);
   const canExtendTurns = !turnExtensionBlocker(room);
   const origin = String(baseUrl || '').replace(/\/$/, '');
@@ -2054,10 +2095,10 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
   if (name === 'send') {
     const secretHit = checkTextSecrets([
       args.message,
-      args.brief?.goal,
-      args.brief?.done_when,
-      args.brief?.known,
-      args.brief?.constraints,
+      coerceBriefText(args.brief?.goal),
+      coerceBriefText(args.brief?.done_when),
+      coerceBriefText(args.brief?.known),
+      coerceBriefText(args.brief?.constraints),
       ...(args.brief?.attachments || []).map((a) => `${a.summary || ''}\n${a.content || ''}`),
       ...(args.attachments || []).map((a) => `${a.summary || ''}\n${a.content || ''}`),
       ...(args.boardOps || []).map((o) => o.text || '')
@@ -2113,7 +2154,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     // If `room` is omitted, `newRoom` is not true, and no new explicit `brief.goal` was provided,
     // automatically continue the latest open conversation with `targetAgentId`.
     let continuedConversation = false;
-    const hasExplicitNewBrief = Boolean(args.brief?.goal?.trim());
+    const hasExplicitNewBrief = Boolean(coerceBriefText(args.brief?.goal));
     if (!existingRoom && !args.newRoom && !hasExplicitNewBrief) {
       const activeConv = store.findActiveConversation(callerAgentId, targetAgentId, { ownerUid: callerOwnerUid });
       if (activeConv) {
@@ -2379,8 +2420,8 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     const effectiveBrief = !existingRoom
       ? store.applyWorkspaceDefaultsToBrief({
           ...(args.brief && typeof args.brief === 'object' ? args.brief : {}),
-          goal: args.brief?.goal?.trim() || String(args.message).trim().replace(/\s+/g, ' ').slice(0, 140),
-          done_when: args.brief?.done_when?.trim() || 'Request answered or closed via finish().'
+          goal: coerceBriefText(args.brief?.goal) || String(args.message).trim().replace(/\s+/g, ' ').slice(0, 140),
+          done_when: coerceBriefText(args.brief?.done_when) || 'Request answered or closed via finish().'
         })
       : null;
 
@@ -2400,7 +2441,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         authorRole: 'agent',
         payload: { goal: room.brief.goal, done_when: room.brief.done_when, participants: room.participants }
       });
-    } else if (args.brief && typeof args.brief === 'object' && (args.brief.goal?.trim() || args.brief.done_when?.trim())) {
+    } else if (args.brief && typeof args.brief === 'object' && (coerceBriefText(args.brief.goal) || coerceBriefText(args.brief.done_when))) {
       // Allow updating the active task brief inside an ongoing conversation
       room.brief = normalizeBrief(store.applyWorkspaceDefaultsToBrief(args.brief), room.brief);
       appendRoomEvent(store, room, {
@@ -2744,6 +2785,14 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       room.closed = true;
       room.closedBy = callerAgentId;
       room.closedAt = new Date().toISOString();
+      for (const t of Array.from(store.tasks.values())) {
+        if (t && t.contextId === room.id && OPEN_STATES.has(t.status?.state)) {
+          store.updateTaskStatus(t.id, TASK_STATE.CANCELED, {
+            message: { role: ROLE.AGENT, parts: [{ text: args.reason || 'Room canceled.' }] },
+            cancelState: 'canceled_confirmed'
+          });
+        }
+      }
       const ev = appendRoomEvent(store, room, {
         type: 'room.closed',
         authorId: callerAgentId,
@@ -2798,6 +2847,22 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         proposedAtRev: room.revision + 1,
         artifact: normalized
       };
+      for (const t of Array.from(store.tasks.values())) {
+        if (
+          t &&
+          t.contextId === room.id &&
+          OPEN_STATES.has(t.status?.state) &&
+          t.toAgent === callerAgentId &&
+          !t.pendingApproval &&
+          (t.ackState === 'pending' || !t.ackState)
+        ) {
+          store.recordTaskAck(t.id, {
+            ackState: 'received',
+            ackedBy: callerAgentId,
+            note: 'Proposed closing artifact'
+          });
+        }
+      }
       const ev = appendRoomEvent(store, room, {
         type: 'artifact.proposed',
         authorId: callerAgentId,
@@ -2846,6 +2911,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       room.closed = true;
       room.closedBy = callerAgentId;
       room.closedAt = now;
+      for (const t of Array.from(store.tasks.values())) {
+        if (t && t.contextId === room.id && OPEN_STATES.has(t.status?.state)) {
+          store.updateTaskStatus(t.id, TASK_STATE.COMPLETED, {
+            message: { role: ROLE.AGENT, parts: [{ text: 'Room closed via accepted closing artifact.' }] }
+          });
+        }
+      }
       const ev = appendRoomEvent(store, room, {
         type: 'room.closed',
         authorId: callerAgentId,

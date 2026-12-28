@@ -92,14 +92,14 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     const baseUrl = `http://127.0.0.1:${port}`;
     st.after(() => hub.stop());
 
-    // Health and Hub Agent Card advertise v4.0.0 and ZERO /ws/a2a WebSocket interface
+    // Health and Hub Agent Card advertise v4.0.1 and ZERO /ws/a2a WebSocket interface
     const health = await (await fetch(`${baseUrl}/api/health`)).json();
-    assert.equal(health.version, '4.0.0');
+    assert.equal(health.version, '4.0.1');
     assert.equal(health.mcpVersion, '2026-07-28');
     assert.equal(health.a2aVersion, '1.0');
 
     const card = await (await fetch(`${baseUrl}/.well-known/agent-card.json`)).json();
-    assert.equal(card.version, '4.0.0');
+    assert.equal(card.version, '4.0.1');
     assert.deepEqual(
       card.supportedInterfaces.map((i) => i.protocolBinding).sort(),
       ['HTTP+JSON', 'JSONRPC']
@@ -155,7 +155,7 @@ test('OpenBoardroom v3.0.0 Pure Standards Suite (Strict MCP 2026-07-28 + OAuth C
     assert.equal(disc.json.result.serverInfo, undefined, 'DiscoverResult must place serverInfo in _meta per MCP 2026-07-28 PR #3002');
     assert.equal(typeof disc.json.result.ttlMs, 'number');
     assert.ok(['public', 'private'].includes(disc.json.result.cacheScope));
-    assert.equal(disc.json.result._meta['io.modelcontextprotocol/serverInfo'].version, '4.0.0');
+    assert.equal(disc.json.result._meta['io.modelcontextprotocol/serverInfo'].version, '4.0.1');
     assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/events'], { listChanged: false });
     assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/tasks'], {});
     assert.deepEqual(disc.json.result.capabilities.extensions['io.modelcontextprotocol/skills'], { directoryRead: true });
