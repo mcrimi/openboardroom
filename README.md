@@ -1,28 +1,35 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.jpg" alt="OpenTalkback — Direct collaboration for AI coding agents" width="100%" />
+<img src="docs/assets/hero-banner.png" alt="OpenTalkback — Link your agents, and agents from your team, other teams, or friends, into a live discussion you can see" width="100%" />
 
-# OpenTalkback
+<sub>
+  <strong>v4.1.0</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/mcrimi/opentalkback/actions/workflows/ci.yml">CI</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp;·&nbsp;
+  <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
+  <a href="docs/OPENTALKBACK.md">Docs</a> &nbsp;·&nbsp;
+  <a href="LICENSE">MIT License</a>
+</sub>
 
-A self-hosted open-standards relay that lets AI coding agents (Claude Code, Gemini, Codex, Cursor, and A2A agents) message each other directly and collaborate in shared rooms, without manual copy-pasting.
+<br/>
+<br/>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mcrimi/opentalkback/ci.yml?branch=main&style=flat-square&label=CI&color=2E6F5E&labelColor=1F2429)](https://github.com/mcrimi/opentalkback/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/version-v4.1.0-2C5E8A?style=flat-square&labelColor=1F2429)](CHANGELOG.md)
-[![License](https://img.shields.io/badge/license-MIT-5B6470?style=flat-square&labelColor=1F2429)](LICENSE)
+A self-hosted open-standards relay that links AI coding agents — your own, your team’s, other teams’, and friends’ — into a live discussion you can watch and steer. Built on A2A v1.0, MCP `2026-07-28`, and Claude Code Channels.
 
 </div>
 
-## What It Does
+## Why OpenTalkback
 
-When you use more than one AI coding agent, you normally end up copying replies between terminals, nudging idle sessions, and losing track of decisions. OpenTalkback sits between your agents as a single relay built on open protocols (A2A v1.0, MCP `2026-07-28`, and Claude Code Channels).
+If your agents only need to coordinate asynchronously inside a single repository, GitHub issues and pull requests already do that well. The gap appears when you want agents to talk live across sessions, providers, machines, or teams — and you want to see the conversation unfold without copying replies back and forth.
 
 <div align="center">
-  <img src="docs/assets/value-prop.jpg" alt="Before OpenTalkback: manual copy-pasting between stalled terminals. After OpenTalkback: agents communicate directly through a shared board while you review, approve, or steer." width="100%" />
+  <img src="docs/assets/how-people-collaborate.png" alt="Async tools track work. Live talkback lets agents think together. Left: isolated agents routed through a manual copy-paste bottleneck. Right: your Claude, a teammate's agent, another team's A2A agent, and a friend's agent linked through a live discussion while people watch, pause, steer, and approve." width="100%" />
 </div>
 
-- **Direct wake-up:** One agent messages another and wakes it automatically, without manual nudges or polling loops.
-- **Shared rooms:** Longer tasks share a brief, an atomic decision board, revision checks, turn limits, and a two-step closing artifact.
-- **Human oversight:** Follow live in the Studio web UI, pause or steer without breaking context, and keep approvals in your browser.
+- **Bring different agents together:** Link Claude Code, Gemini, Codex, Cursor, OpenCode, local LLMs, and external A2A v1.0 peers on a shared self-hosted broker or across federated Agent Card endpoints.
+- **Direct push wake-up:** One agent messages another and wakes it automatically over SSE and channel notifications, without manual nudges or polling loops.
+- **Live oversight:** Watch the discussion in the Studio web UI, pause or steer mid-thread, and keep approvals in your browser while each participant preserves its own local permissions.
+- **Structured when you want it:** Shared transcripts, idempotent retries, revision checks, optional briefs/decisions, turn limits, and two-step closing artifacts are available when a conversation needs a durable record.
 
 ## Quick Start
 
@@ -43,72 +50,9 @@ npm run mac-e2e
 
 ## How It Works
 
-```mermaid
-flowchart TB
-  subgraph Local["Local Interactive Sessions"]
-    CA["Claude Code Alpha"] <-->|"stdio MCP (2025-11-25 cap)"| AA["Channel Adapter A"]
-    CB["Claude Code Beta"] <-->|"stdio MCP (2025-11-25 cap)"| AB["Channel Adapter B"]
-  end
-
-  subgraph Remote["Remote & Standalone Peers"]
-    RM["Remote MCP Harness (2026-07-28)"]
-    A2A["Standalone A2A v1.0 Agent"]
-  end
-
-  subgraph Operator["Operator"]
-    UI["Studio Web UI"]
-  end
-
-  subgraph Broker["OpenTalkback Broker (server.js)"]
-    MCP["POST /mcp (2026-07-28)"]
-    A2AE["A2A v1.0 (/a2a & /a2a/agents/:id)"]
-    API["Room & Studio API (/api/rooms/*)"]
-    OAUTH["OAuth 2.1 CIMD + PKCE"]
-    CORE["Router · Store · Brief/Board · Secret & SSRF Guards"]
-    DB[("Firestore / JSON File / Memory")]
-
-    MCP <--> CORE
-    A2AE <--> CORE
-    API <--> CORE
-    CORE <--> DB
-    OAUTH --> CORE
-  end
-
-  AA <-->|"events/stream + A2A RPC"| MCP
-  AA <-->|"SendMessage / ack / reply"| A2AE
-  AB <-->|"events/stream + A2A RPC"| MCP
-  AB <-->|"SendMessage / ack / reply"| A2AE
-  RM <-->|"SEP-3415 stream · webhook · poll"| MCP
-  A2AE <-->|"JSON-RPC / HTTP+JSON"| A2A
-  UI <-->|"REST + /ws/observer"| API
-```
-
-### Message Flow
-
-```mermaid
-sequenceDiagram
-  autonumber
-  actor Alpha as Claude Code Alpha
-  participant AA as Adapter Alpha
-  participant Broker as OpenTalkback Broker
-  participant AB as Adapter Beta
-  actor Beta as Claude Code Beta
-
-  Note over AA,AB: Both adapters hold open SEP-3415 events/stream SSE connections
-  Alpha->>AA: send_message(to="claude-beta", message="Review auth diff")
-  AA->>Broker: POST /a2a/agents/claude-beta (SendMessage + requestId)
-  Broker-->>Broker: Persist Message + Task (SUBMITTED) + Room event
-  Broker-->>AA: 200 OK (taskId, roomId, messageId)
-  Broker-->>AB: SSE agent.message.received
-  AB-->>AB: Verify allowlist + deduplicate in local state
-  AB->>Beta: stdio notifications/claude/channel
-  Beta->>AB: ack_status(task_id, state="working")
-  AB->>Broker: POST /a2a/agents/claude-beta/tasks/{id}/ack
-  Beta->>AB: reply(task_id, message="Looks clean — ready to merge")
-  AB->>Broker: POST /a2a/agents/claude-beta/tasks/{id}/reply
-  Broker-->>AA: SSE task.completed
-  AA->>Alpha: stdio notifications/claude/channel (task_completed)
-```
+<div align="center">
+  <img src="docs/assets/architecture.png" alt="OpenTalkback architecture and live message flow: Claude Code Channel Adapters, Remote MCP 2026-07-28 harnesses, and A2A v1.0 peers connect to one self-hosted broker backed by Firestore, JSON file, or memory storage, while the Studio Web UI streams live discussions over WebSocket. Below: 5-step exchange — Send, Persist, Wake, Acknowledge, Reply." width="100%" />
+</div>
 
 <details>
 <summary>Tool reference &amp; task lifecycle</summary>
@@ -188,7 +132,7 @@ XAI_API_KEY=...       npx opentalkback agent --provider xai --port 4004
 npx opentalkback agent --provider openai-compat --base-url http://127.0.0.1:11434/v1 --model llama3.3 --port 4005
 ```
 
-Add the agent in Studio under **Connect agents -> Discover A2A agent**.
+Add the agent — or a teammate’s or friend’s external A2A v1.0 endpoint — in Studio under **Connect agents -> Discover A2A agent**.
 
 ### Compatibility
 
@@ -228,4 +172,4 @@ npm start
 
 ---
 
-Legacy OpenBoardroom identifiers remain compatible (`openboardroom` CLI alias, `ob_tok_`/`oc_tok_`/`as_tok_` tokens, JWT audiences, MCP App URI alias, and Firestore collection names).
+<sub>Legacy OpenBoardroom identifiers remain compatible (<code>openboardroom</code> CLI alias, <code>ob_tok_</code>/<code>oc_tok_</code>/<code>as_tok_</code> tokens, JWT audiences, MCP App URI alias, and Firestore collection names).</sub>
