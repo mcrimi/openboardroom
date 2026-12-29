@@ -64,25 +64,27 @@ function buildRoomCardHtml(controlPlaneUrl) {
 <style>
 :root {
   color-scheme: light dark;
-  --ob-bg: var(--color-background-primary, light-dark(#ffffff, #18181b));
-  --ob-surface: var(--color-background-secondary, light-dark(#faf9f7, #111113));
-  --ob-surface-hover: light-dark(#f3f1ec, #202024);
-  --ob-text: var(--color-text-primary, light-dark(#18181b, #f4f4f5));
-  --ob-muted: var(--color-text-secondary, light-dark(#52525b, #a1a1aa));
-  --ob-border: var(--color-border-tertiary, light-dark(rgba(24, 24, 27, 0.12), rgba(244, 244, 245, 0.14)));
-  --ob-border-strong: light-dark(rgba(24, 24, 27, 0.24), rgba(244, 244, 245, 0.26));
-  --ob-ok: var(--color-text-success, light-dark(#047857, #34d399));
-  --ob-ok-bg: var(--color-background-success, light-dark(#ecfdf5, rgba(16, 185, 129, 0.16)));
-  --ob-warn: var(--color-text-warning, light-dark(#b45309, #fbbf24));
-  --ob-warn-bg: var(--color-background-warning, light-dark(#fffbeb, rgba(245, 158, 11, 0.16)));
-  --ob-info: light-dark(#1d4ed8, #60a5fa);
-  --ob-info-bg: light-dark(#eff6ff, rgba(59, 130, 246, 0.16));
-  --ob-danger: light-dark(#b91c1c, #f87171);
-  --ob-danger-bg: light-dark(#fef2f2, rgba(239, 68, 68, 0.16));
-  --ob-primary-bg: light-dark(#18181b, #f4f4f5);
-  --ob-primary-fg: light-dark(#ffffff, #111113);
-  --ob-font: var(--font-sans, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-  --ob-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  --ob-bg: var(--color-background-primary, light-dark(#faf8f3, #1e1c19));
+  --ob-surface: var(--color-background-secondary, light-dark(#f5f2eb, #161513));
+  --ob-surface-hover: light-dark(#efeae0, #282521);
+  --ob-text: var(--color-text-primary, light-dark(#191816, #f2eee6));
+  --ob-muted: var(--color-text-secondary, light-dark(#696258, #9d968a));
+  --ob-border: var(--color-border-tertiary, light-dark(#d6cec0, #332f2a));
+  --ob-border-strong: light-dark(#b8ae9d, #4a453e);
+  --ob-ok: var(--color-text-success, light-dark(#2b594a, #7ec4aa));
+  --ob-ok-bg: var(--color-background-success, light-dark(#e1ece7, #1a2c25));
+  --ob-warn: var(--color-text-warning, light-dark(#875814, #e2b368));
+  --ob-warn-bg: var(--color-background-warning, light-dark(#f3ebdc, #2e2517));
+  --ob-info: light-dark(#2c5270, #89b4d4);
+  --ob-info-bg: light-dark(#e2ebef, #1c2730);
+  --ob-danger: light-dark(#9b3135, #e88e91);
+  --ob-danger-bg: light-dark(#f7e5e5, #331d1e);
+  --ob-accent: light-dark(#b35230, #e08767);
+  --ob-primary-bg: light-dark(#191816, #f2eee6);
+  --ob-primary-fg: light-dark(#f5f2eb, #161513);
+  --ob-serif: var(--font-serif, "Newsreader", Georgia, "Times New Roman", serif);
+  --ob-font: var(--font-sans, "IBM Plex Sans", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --ob-mono: var(--font-mono, "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -102,7 +104,7 @@ html, body {
   container-type: inline-size;
   background: var(--ob-bg);
   border: 1px solid var(--ob-border);
-  border-radius: 10px;
+  border-radius: 6px;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -123,16 +125,18 @@ html, body {
   gap: 6px;
 }
 .eyebrow {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-family: var(--ob-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--ob-muted);
+  color: var(--ob-accent);
 }
 .title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font-family: var(--ob-serif);
+  font-size: 17px;
+  font-weight: 500;
   letter-spacing: -0.015em;
   color: var(--ob-text);
 }

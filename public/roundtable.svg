@@ -1,15 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 96" fill="none">
-  <g stroke="#383633" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-    <ellipse cx="105" cy="75" rx="75" ry="13" fill="#ded9cf" opacity=".28" stroke="none"/>
-    <path d="M78 54V38a26 26 0 0 1 52 0v16Z" fill="#a5cabe"/>
-    <path d="M41 64 31 51l12-4-3-13 14 3 4-13 10 10 10-7 2 14 13-1-6 13 10 5-13 11Z" fill="#f0a47d"/>
-    <rect x="124" y="26" width="45" height="43" rx="10" transform="rotate(11 124 26)" fill="#b7b3e2"/>
-    <path d="M37 64v5c0 21 136 21 136 0v-5" fill="#d6cfc5"/>
-    <ellipse cx="105" cy="64" rx="68" ry="15" fill="#fffdf8"/>
-    <path d="m85 59 27-3 13 10-28 4Z" fill="#f1eee7"/>
-    <path d="m96 61 13-1m-9 4 12-1" stroke-width="1.2"/>
-    <path d="M51 55c0-7 12-9 14-2 2 7-14 10-14 2Zm94-3c3-6 15-3 14 3s-17 4-14-3Z" fill="#fffdf8"/>
-    <path d="M64 42v3m8-4v3m28-13v3m9-3v3m26 6-.5 3m9-2-.5 3" stroke-width="3"/>
-    <path d="m24 30 5 3m-8 8 5-1m152-16 4-4m-2 13 7-2M67 13l-3-5m10 6 2-6M141 12l2-6m4 11 6-3" stroke="#a29c91"/>
+  <!-- Delicate architectural drafting frame & meridian circle -->
+  <circle cx="105" cy="48" r="40" stroke="#9e9587" stroke-opacity=".55" stroke-width=".75" stroke-dasharray="2 4" />
+  <circle cx="105" cy="48" r="28" stroke="#9e9587" stroke-opacity=".42" stroke-width=".65" />
+  <line x1="105" y1="3" x2="105" y2="93" stroke="#9e9587" stroke-opacity=".35" stroke-width=".6" stroke-dasharray="1.5 4.5" />
+  <line x1="56" y1="48" x2="154" y2="48" stroke="#9e9587" stroke-opacity=".35" stroke-width=".6" stroke-dasharray="1.5 4.5" />
+  <!-- Cardinal registration ticks -->
+  <line x1="105" y1="6" x2="105" y2="11" stroke="#857c6f" stroke-width=".9" />
+  <line x1="105" y1="85" x2="105" y2="90" stroke="#857c6f" stroke-width=".9" />
+  <line x1="63" y1="48" x2="68" y2="48" stroke="#857c6f" stroke-width=".9" />
+  <line x1="142" y1="48" x2="147" y2="48" stroke="#857c6f" stroke-width=".9" />
+
+  <!-- Four poised mineral-ink shapes echoing Plate 00 -->
+  <!-- Terracotta quarter-arc band (top-left) -->
+  <path d="M 73 43 A 29 29 0 0 1 97 19 L 97 26 A 22 22 0 0 0 80 43 Z" fill="#c15f3c" />
+  <!-- Prussian slate semicircle (top-right) -->
+  <path d="M 114 20 A 18 18 0 0 1 139 45 Z" fill="#2c5270" />
+  <!-- Oxidized sage stepped form (bottom-left) -->
+  <path d="M 73 61 a 6.5 6.5 0 0 1 6.5 -6.5 h 9 a 6.5 6.5 0 0 1 0 13 h -1.5 a 6.5 6.5 0 0 1 6.5 6.5 v 6 h -20.5 v -6 a 6.5 6.5 0 0 1 6.5 -6.5 h -0.5 a 6.5 6.5 0 0 1 -6 -6.5 z" fill="#3b6a5a" />
+  <!-- Warm ochre hollow meridian ring (bottom-right) -->
+  <circle cx="129" cy="67" r="12.5" stroke="#ae7a2c" stroke-width="4.2" fill="none" />
+
+  <!-- Interlocking elliptical orbital curves (balanced contrast on both light and dark paper) -->
+  <g stroke="#7e7568" stroke-width="1.05" fill="none">
+    <ellipse cx="105" cy="48" rx="34" ry="15" transform="rotate(-32 105 48)" />
+    <ellipse cx="105" cy="48" rx="34" ry="15" transform="rotate(32 105 48)" />
   </g>
+
+  <!-- Exact ellipse vertex anchor dots (rx=34, angle=±32°) -->
+  <circle cx="76.2" cy="30" r="2.2" fill="#7e7568" />
+  <circle cx="133.8" cy="30" r="2.2" fill="#7e7568" />
+  <circle cx="76.2" cy="66" r="2.2" fill="#7e7568" />
+  <circle cx="133.8" cy="66" r="2.2" fill="#7e7568" />
+  <circle cx="105" cy="48" r="1.5" fill="#c15f3c" />
 </svg>

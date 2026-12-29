@@ -944,12 +944,17 @@ export function renderOAuthAuthorizePage({ client, request, authInfo }) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <title>Authorize ${safeClientName} — OpenTalkback</title>
+  <link rel="icon" href="/roundtable.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400%3B500&family=IBM+Plex+Sans:ital,wght@0,400%3B0,500%3B0,600%3B1,400&family=Newsreader:ital,opsz,wght@0,6..72,400..500%3B1,6..72,400&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
   <style>
-    .oauth-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
-    .oauth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 26px 24px; box-shadow: var(--shadow-md); display: flex; flex-direction: column; gap: 14px; }
-    .oauth-card h1 { margin: 0; font-size: 19px; letter-spacing: -0.02em; }
-    .oauth-meta { padding: 10px 12px; background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
+    body { display: block; }
+    .oauth-shell { min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+    .oauth-card { width: 100%; max-width: 460px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); padding: 28px 26px; display: flex; flex-direction: column; gap: 14px; }
+    .oauth-card h1 { margin: 0; font-family: var(--font-serif); font-optical-sizing: auto; font-size-adjust: from-font; font-size: 1.5rem; font-weight: 400; letter-spacing: -0.022em; line-height: 1.15; }
+    .oauth-meta { padding: 11px 13px; background: var(--surface-muted); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: 0.78125rem; display: flex; flex-direction: column; gap: 5px; }
   </style>
 </head>
 <body>

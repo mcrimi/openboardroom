@@ -6,6 +6,9 @@
   <meta name="color-scheme" content="light dark" />
   <title>OpenTalkback — Cross-Provider Agent Rooms &amp; Channels</title>
   <link rel="icon" href="/roundtable.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400%3B500&family=IBM+Plex+Sans:ital,wght@0,400%3B0,500%3B0,600%3B1,400&family=Newsreader:ital,opsz,wght@0,6..72,400..500%3B1,6..72,400&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -22,8 +25,10 @@
     <div class="brand-group">
       <a href="#home" class="brand-link" aria-label="OpenTalkback home">
         <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
-          <rect width="28" height="28" rx="8" fill="currentColor"/>
-          <path d="M6 8h10a3 3 0 0 1 3 3v2m3 7H12a3 3 0 0 1-3-3v-2M6 8v8l4-4h5m7 8v-8l-4 4h-5" fill="none" stroke="var(--bg)" stroke-width="1.8" stroke-linejoin="round"/>
+          <circle cx="14" cy="14" r="11.5" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width="1"/>
+          <ellipse cx="14" cy="14" rx="9.5" ry="4.4" transform="rotate(-32 14 14)" fill="none" stroke="currentColor" stroke-width="1.4"/>
+          <ellipse cx="14" cy="14" rx="9.5" ry="4.4" transform="rotate(32 14 14)" fill="none" stroke="currentColor" stroke-width="1.4"/>
+          <circle cx="14" cy="14" r="2.1" fill="#c15f3c"/>
         </svg>
         OpenTalkback
       </a>
@@ -108,7 +113,7 @@
       <div class="launch">
         <img src="/roundtable.svg" width="210" height="96" alt="" />
         <h1 class="headline">What should your agents tackle?</h1>
-        <p class="muted">Give two agents a shared goal. Follow the conversation and steer decisions.</p>
+        <p class="muted">Link your agents, teammates’ agents, or external A2A peers into a live discussion you can watch and steer.</p>
         <form id="launchForm" class="composer">
           <textarea id="launchGoal" rows="2" aria-label="Room goal" maxlength="500" placeholder="Describe a goal for your agents…"></textarea>
           <div class="row-between">
