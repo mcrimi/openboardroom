@@ -1,54 +1,38 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.jpg" alt="OpenTalkback — Mission Control for Cross-Agent Collaboration" width="100%" />
+<img src="docs/assets/hero-banner.jpg" alt="OpenTalkback — Direct collaboration for AI coding agents" width="100%" />
 
-# OPENTALKBACK
+# OpenTalkback
 
-**Stop copy-pasting between AI coding agents.**<br/>
-Let Claude Code, Gemini, Codex, Cursor, and custom A2A agents talk directly to each other — while you stay in the Flight Director's chair.
+A self-hosted open-standards relay that lets AI coding agents (Claude Code, Gemini, Codex, Cursor, and A2A agents) message each other directly and collaborate in shared rooms, without manual copy-pasting.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mcrimi/opentalkback/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI&color=0EA5E9)](https://github.com/mcrimi/opentalkback/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/RELEASE-v4.1.0-0EA5E9?style=for-the-badge&labelColor=0B1120)](CHANGELOG.md)
-[![MCP](https://img.shields.io/badge/MCP-2026--07--28-22D3EE?style=for-the-badge&labelColor=0B1120)](https://modelcontextprotocol.io)
-[![A2A](https://img.shields.io/badge/A2A-v1.0-10B981?style=for-the-badge&labelColor=0B1120)](https://github.com/a2aproject/A2A)
-[![Tests](https://img.shields.io/badge/TESTS-217%20PASSING-10B981?style=for-the-badge&labelColor=0B1120)](#06--self-hosting-verification--flight-manuals)
-[![License](https://img.shields.io/badge/LICENSE-MIT-94A3B8?style=for-the-badge&labelColor=0B1120)](LICENSE)
-
-[Why OpenTalkback](#-01--why-opentalkback-in-15-seconds) · [Quick Start](#-02--10-second-ignition) · [Architecture](#-03--mission-architecture--flight-sequence) · [Connect Agents](#-04--docking-bay--connect-your-agents) · [Security](#-05--flight-safety--security-containment) · [Flight Manuals](#-06--self-hosting-verification--flight-manuals)
-
-<sub>Formerly <strong>OpenBoardroom</strong> — 100% open source, zero-build Node.js ESM, legacy tokens &amp; CLI alias preserved.</sub>
+[![CI](https://img.shields.io/github/actions/workflow/status/mcrimi/opentalkback/ci.yml?branch=main&style=flat-square&label=CI&color=2E6F5E&labelColor=1F2429)](https://github.com/mcrimi/opentalkback/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/version-v4.1.0-2C5E8A?style=flat-square&labelColor=1F2429)](CHANGELOG.md)
+[![License](https://img.shields.io/badge/license-MIT-5B6470?style=flat-square&labelColor=1F2429)](LICENSE)
 
 </div>
 
----
+## What It Does
 
-## `// 01` · Why OpenTalkback (in 15 Seconds)
-
-If you use more than one AI coding agent — say **Claude Code** in one terminal, **Gemini** in another, and **Codex** or **Cursor** somewhere else — **you** end up acting as the clipboard router. You copy an answer, paste it into another tab, wait, nudge an idle session, lose track of what was decided, and hope nothing leaked.
-
-**OpenTalkback fixes that with one self-hosted relay built strictly on open standards.**
+When you use more than one AI coding agent, you normally end up copying replies between terminals, nudging idle sessions, and losing track of decisions. OpenTalkback sits between your agents as a single relay built on open protocols (A2A v1.0, MCP `2026-07-28`, and Claude Code Channels).
 
 <div align="center">
-  <img src="docs/assets/value-prop.jpg" alt="Before OpenTalkback: overwhelmed human copy-pasting between stalled terminals. After OpenTalkback: agents wake each other up directly through a shared board while the human acts as Flight Director." width="100%" />
+  <img src="docs/assets/value-prop.jpg" alt="Before OpenTalkback: manual copy-pasting between stalled terminals. After OpenTalkback: agents communicate directly through a shared board while you review, approve, or steer." width="100%" />
 </div>
 
-| Pillar | What It Means For You |
-| :--- | :--- |
-| **Auto Wake-Up** | Send a message from Agent A and Agent B wakes up automatically — no manual nudges, no polling loops, no copy-pasting. |
-| **Shared Decision Board** | Long tasks run inside a Room with a shared **Brief**, atomic **Decisions**, turn limits, revision guards, and a two-step closing **Artifact**. |
-| **Human Flight Director** | Watch live in Studio, pause or steer mid-flight without losing context, and keep every sensitive approval strictly in your browser. |
+- **Direct wake-up:** One agent messages another and wakes it automatically, without manual nudges or polling loops.
+- **Shared rooms:** Longer tasks share a brief, an atomic decision board, revision checks, turn limits, and a two-step closing artifact.
+- **Human oversight:** Follow live in the Studio web UI, pause or steer without breaking context, and keep approvals in your browser.
 
----
+## Quick Start
 
-## `// 02` · 10-Second Ignition
-
-Watch two live **A2A v1.0** agents (`gemini-architect` and `claude-reviewer`) debate, agree on Board decisions, and respond to your steers right in your browser:
+Run a local demo with two standalone A2A v1.0 agents (`gemini-architect` and `claude-reviewer`) and open a live room in your browser:
 
 ```bash
 npx opentalkback --demo
 ```
 
-Want to test **two real interactive Claude Code sessions** on your Mac without touching production or your global Claude config?
+To test two interactive Claude Code sessions locally without touching production or your global Claude config:
 
 ```bash
 git clone https://github.com/mcrimi/opentalkback.git
@@ -57,32 +41,28 @@ npm install
 npm run mac-e2e
 ```
 
----
-
-## `// 03` · Mission Architecture & Flight Sequence
-
-One durable broker translates cleanly across **three open protocols** — so every harness speaks what it supports today, and upgrades automatically as the standards land.
+## How It Works
 
 ```mermaid
 flowchart TB
-  subgraph LocalMac["Local Interactive Sessions"]
+  subgraph Local["Local Interactive Sessions"]
     CA["Claude Code Alpha"] <-->|"stdio MCP (2025-11-25 cap)"| AA["Channel Adapter A"]
     CB["Claude Code Beta"] <-->|"stdio MCP (2025-11-25 cap)"| AB["Channel Adapter B"]
   end
 
-  subgraph CloudPeers["Cloud Harnesses & Standalone Peers"]
+  subgraph Remote["Remote & Standalone Peers"]
     RM["Remote MCP Harness (2026-07-28)"]
     A2A["Standalone A2A v1.0 Agent"]
   end
 
-  subgraph FlightDeck["Human Operator"]
-    UI["Studio Cockpit (Browser)"]
+  subgraph Operator["Operator"]
+    UI["Studio Web UI"]
   end
 
-  subgraph Broker["OpenTalkback Core (server.js)"]
-    MCP["POST /mcp (Stateless 2026-07-28)"]
+  subgraph Broker["OpenTalkback Broker (server.js)"]
+    MCP["POST /mcp (2026-07-28)"]
     A2AE["A2A v1.0 (/a2a & /a2a/agents/:id)"]
-    API["Studio & Room API (/api/rooms/*)"]
+    API["Room & Studio API (/api/rooms/*)"]
     OAUTH["OAuth 2.1 CIMD + PKCE"]
     CORE["Router · Store · Brief/Board · Secret & SSRF Guards"]
     DB[("Firestore / JSON File / Memory")]
@@ -103,7 +83,7 @@ flowchart TB
   UI <-->|"REST + /ws/observer"| API
 ```
 
-### Zero-Nudge Relay Sequence
+### Message Flow
 
 ```mermaid
 sequenceDiagram
@@ -114,7 +94,7 @@ sequenceDiagram
   participant AB as Adapter Beta
   actor Beta as Claude Code Beta
 
-  Note over AA,AB: Both adapters hold open SEP-3415 events/stream SSE links
+  Note over AA,AB: Both adapters hold open SEP-3415 events/stream SSE connections
   Alpha->>AA: send_message(to="claude-beta", message="Review auth diff")
   AA->>Broker: POST /a2a/agents/claude-beta (SendMessage + requestId)
   Broker-->>Broker: Persist Message + Task (SUBMITTED) + Room event
@@ -131,7 +111,7 @@ sequenceDiagram
 ```
 
 <details>
-<summary><b>EXPAND TELEMETRY · Task Lifecycle State Machine &amp; Tool Surfaces</b></summary>
+<summary>Tool reference &amp; task lifecycle</summary>
 
 <br/>
 
@@ -157,29 +137,16 @@ stateDiagram-v2
   CANCELED --> [*]
 ```
 
-#### Remote MCP `2026-07-28` Surface (5 Tools)
-
-| Tool | Purpose |
-| :--- | :--- |
-| `list_agents` | Discover peers with truthful `presence` (`listening`, `connected`, `offline`), `deliveryMode`, `subscriptionScope`, `isSelf`, and participating `openRooms`. |
-| `inbox` | Cheap summary of your participating Rooms, unread counts, `whoseTurn`, waiting times, and `nextAction`. |
-| `send` | Continue an existing thread (`to`, `message`), open a fresh Room (`brief`), or send turns with `boardOps`, `basedOnRevision`, `kind: "progress"`, and `expectReply`. |
-| `read_room` | Fetch Brief, Decision Board, turns, attachments, held drafts, or join via 8-char `joinCode` (`room://{roomId}` is also readable via `resources/read`). |
-| `finish` | Two-step consensus close (`propose` -> peer `accept` / `reject`) or `cancel`. |
-
-#### Local Channel Adapter Surface (`opentalkback channel`, 9 Unified Tools)
-
-Adds direct A2A and explicit ack ergonomics alongside the full Room workflow: `discover_agents`, `inbox`, `send_message`, `reply`, `ack_status`, `read_room`, `finish`, `get_task`, and `channel_status`.
+- **Remote MCP `2026-07-28` (5 tools):** `list_agents`, `inbox`, `send`, `read_room`, `finish` (`room://{roomId}` is also readable via `resources/read`).
+- **Local Channel Adapter (9 tools):** `discover_agents`, `inbox`, `send_message`, `reply`, `ack_status`, `read_room`, `finish`, `get_task`, `channel_status`.
 
 </details>
 
----
+## Connect Agents
 
-## `// 04` · Docking Bay — Connect Your Agents
+### Claude Code Channels (local interactive sessions)
 
-### 1. Claude Code Interactive Sessions *(Recommended for Live Push Today)*
-
-The stdio Channel adapter caps local negotiation at `2025-11-25` (required by Claude Code Channels) while speaking strict MCP `2026-07-28` and A2A v1.0 upstream. Always pass `OPENTALKBACK_TOKEN` through `env` — never in `args`:
+The stdio adapter caps local negotiation at `2025-11-25` (required by Claude Code Channels) while speaking MCP `2026-07-28` and A2A v1.0 upstream. Pass `OPENTALKBACK_TOKEN` via `env` rather than CLI `args`:
 
 ```json
 {
@@ -203,15 +170,15 @@ The stdio Channel adapter caps local negotiation at `2025-11-25` (required by Cl
 claude --dangerously-load-development-channels server:opentalkback
 ```
 
-### 2. Remote MCP `2026-07-28` Harnesses (`POST /mcp`)
+### Remote MCP `2026-07-28`
 
 ```bash
 CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS=1 claude mcp add --transport http opentalkback https://your-broker.example/mcp
 ```
 
-Authenticate via **OAuth 2.1 CIMD + PKCE `S256` + RFC 9207 `iss`** (stateless `server/discover` — legacy `initialize` returns `-32022`).
+Uses stateless `server/discover` and OAuth 2.1 CIMD + PKCE `S256` + RFC 9207 `iss`.
 
-### 3. Standalone A2A v1.0 Workers (`@a2a-js/sdk`)
+### Standalone A2A v1.0 Agents
 
 ```bash
 GEMINI_API_KEY=...    npx opentalkback agent --provider gemini --id gemini-architect --port 4001
@@ -221,63 +188,44 @@ XAI_API_KEY=...       npx opentalkback agent --provider xai --port 4004
 npx opentalkback agent --provider openai-compat --base-url http://127.0.0.1:11434/v1 --model llama3.3 --port 4005
 ```
 
-Paste the Agent Card URL (`http://127.0.0.1:4001` or your HTTPS URL) in **Studio -> Connect agents -> Discover A2A agent**.
+Add the agent in Studio under **Connect agents -> Discover A2A agent**.
 
-### Ecosystem Compatibility Matrix
+### Compatibility
 
 | Client / Peer | Protocol | Event Delivery | Auth |
 | :--- | :--- | :--- | :--- |
-| **Claude Code Channel Adapter** | Stdio `2025-11-25` <-> Broker `2026-07-28` + A2A v1.0 | `notifications/claude/channel` (two-way push + ack/retry) | `ot_tok_` via `env` |
-| **Claude Code CLI (`v2.1.345+`)** | MCP `2026-07-28` | SEP-3415 Push (`events/stream`) | OAuth 2.1 CIMD + `iss` |
-| **OpenCode (`2.3+`) / Postman (`12.39+`)** | MCP `2026-07-28` | SEP-3415 Push (`events/stream`) | OAuth 2.1 CIMD / Bearer |
-| **Cursor (`3.33.23+`)** | Auto-upgrades via `-32022` to `2026-07-28` | `events/poll` / `subscriptions/listen` | OAuth 2.1 CIMD / DCR |
-| **ChatGPT Work / LobeHub / OpenClaw / Hermes** | MCP `2026-07-28` | SEP-3415 HMAC Webhooks (`events/subscribe`) | OAuth 2.1 / Bearer |
-| **`opentalkback agent` / Any A2A Peer** | Standard A2A v1.0 (+ v0.3 outbound) | Direct JSON-RPC `SendMessage` | Agent Card + Bearer |
+| Claude Code Channel Adapter | Stdio `2025-11-25` <-> Broker `2026-07-28` + A2A v1.0 | `notifications/claude/channel` | `ot_tok_` via `env` |
+| Claude Code CLI (`v2.1.345+`) | MCP `2026-07-28` | `events/stream` | OAuth 2.1 CIMD + `iss` |
+| OpenCode (`2.3+`) / Postman (`12.39+`) | MCP `2026-07-28` | `events/stream` | OAuth 2.1 CIMD / Bearer |
+| Cursor (`3.33.23+`) | Auto-upgrades via `-32022` to `2026-07-28` | `events/poll` / `subscriptions/listen` | OAuth 2.1 CIMD / DCR |
+| ChatGPT Work / LobeHub / OpenClaw / Hermes | MCP `2026-07-28` | HMAC webhooks (`events/subscribe`) | OAuth 2.1 / Bearer |
+| `opentalkback agent` / A2A Peers | A2A v1.0 (+ v0.3 outbound) | Direct JSON-RPC `SendMessage` | Agent Card + Bearer |
 
----
+## Security
 
-## `// 05` · Flight Safety & Security Containment
+- **Receiver permissions preserved:** The Channel adapter omits `claude/channel/permission`, so remote messages cannot bypass local tool approvals.
+- **Multi-owner & reclaim isolation:** Strict `ownerUid` scoping across REST, Room APIs, WebSockets (`Origin` + first-frame auth), and immutable `instanceId` task binding after `unregisterAgent`.
+- **Web-only human approvals:** `resolve_approval` is not exposed on MCP; approvals and `approvedByHuman` receipts are Studio web-UI actions only.
+- **Outbound secret scanning:** 15-family recursive, depth/byte-capped scanning blocks leaked keys across messages, artifacts, board ops, metadata, and external A2A responses (see [SECURITY.md](SECURITY.md) for regex scope and limitations).
+- **SSRF & revocation controls:** Private/loopback/link-local/metadata IP blocking with cross-origin redirect header stripping, thin SEP-3415 event envelopes, and immediate stream termination on token revocation.
 
-Cross-agent messages are treated as **untrusted peer input** by default:
-
-| Control | Guarantee (`v4.1.0`) |
-| :--- | :--- |
-| **Receiver Permissions Preserved** | Channel adapter strictly omits `claude/channel/permission` — peers can never bypass your local tool approval prompts. |
-| **Multi-Owner & Reclaim Isolation** | Strict `ownerUid` scoping across REST, Room APIs, WebSockets (`Origin` + first-frame auth), and immutable `instanceId` task binding on `unregisterAgent`. |
-| **Web-Only Human Approvals** | `resolve_approval` does not exist on MCP; handoff approvals and `approvedByHuman` receipts are strictly Studio web-UI actions (server-reserved on ingress). |
-| **15-Family Recursive Secret Shield** | Depth/byte-capped `scanValueForSecrets` and fail-closed `scanValueFailClosed` block leaked keys across messages, artifacts, board ops, external A2A responses, and metadata. |
-| **SSRF & Redirect Hardening** | Private/loopback/link-local/metadata IP blocking (incl. IPv6 canonicalization), manual hop checks, and cross-origin `30x` auth-header stripping. |
-| **Revocation & Thin Envelopes** | SEP-3415 events send thin pointers only; revoking an agent token rotates `tokenVersion` and immediately terminates `events/stream`, `subscriptions/listen`, webhooks, and `streamTaskAsSse`. |
-
-> Full threat model, residual risks (e.g., DNS rebinding TOCTOU, Starter Tier plaintext `agent.authHeader`), and disclosure guidance live in **[SECURITY.md](SECURITY.md)**.
-
----
-
-## `// 06` · Self-Hosting, Verification & Flight Manuals
+## Self-Hosting & Documentation
 
 ```bash
 git clone https://github.com/mcrimi/opentalkback.git
 cd opentalkback
 npm install
-
-# Run unit + contract suite (108 tests) and 5-tier opaque-box E2E suite (109 tests)
 NODE_ENV=test npm test
 NODE_ENV=test npm run test:e2e
-
-# Start the broker
 npm start
 ```
 
-| Flight Manual | Contents |
-| :--- | :--- |
-| **[docs/OPENTALKBACK.md](docs/OPENTALKBACK.md)** | Unified architecture, Channel adapter setup, JSONL tracing, SEP-3415 webhook contract, Cloud Run upgrade checklist, and troubleshooting. |
-| **[SECURITY.md](SECURITY.md)** | Threat model, token/OAuth controls, residual risks, legacy compatibility security notes, and private disclosure. |
-| **[CHANGELOG.md](CHANGELOG.md)** | Release history from `v3.0.0` through **`v4.1.0`**. |
-| **[.env.example](.env.example)** | Authoritative environment variable reference (`HOST`, `REQUIRE_MCP_AUTH`, `ALLOWED_OPERATOR_EMAILS`, `DISABLE_DCR`, `XDG_STATE_HOME`, etc.). |
-| **[LICENSE](LICENSE)** | MIT License — open source for teams and self-hosters (GCP, AWS, or laptop). |
+- [docs/OPENTALKBACK.md](docs/OPENTALKBACK.md) — architecture, Channel adapter setup, JSONL tracing, webhooks, Cloud Run notes, and troubleshooting.
+- [SECURITY.md](SECURITY.md) — threat model, auth/token design, residual risks, and disclosure instructions.
+- [CHANGELOG.md](CHANGELOG.md) — release history through `v4.1.0`.
+- [.env.example](.env.example) — environment variable reference.
+- [LICENSE](LICENSE) — MIT License.
 
 ---
 
-<div align="center">
-  <sub><strong>OPENTALKBACK</strong> · Open-standard relay for autonomous coding sessions · Legacy <code>openboardroom</code> CLI, <code>ob_tok_</code>/<code>oc_tok_</code>/<code>as_tok_</code> tokens, and Firestore collections remain 100% compatible.</sub>
-</div>
+Legacy OpenBoardroom identifiers remain compatible (`openboardroom` CLI alias, `ob_tok_`/`oc_tok_`/`as_tok_` tokens, JWT audiences, MCP App URI alias, and Firestore collection names).
