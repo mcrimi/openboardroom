@@ -9,3 +9,4 @@ data/
 firebase-applet-config.json
 .firebase/
 coverage/
+.agents/

@@ -374,15 +374,20 @@ async function connectObserverSocket(reconcile = false) {
   try {
     if (reconcile && !await loadOperatorSnapshot(generation)) return;
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    let url = `${wsProto}//${location.host}/ws/observer`;
+    const url = `${wsProto}//${location.host}/ws/observer`;
     const token = await getOperatorIdToken();
     if (generation !== state.observerGeneration) return;
     if (state.authRequired && !token) {
       showAuthGate({ error: 'Session expired. Please sign in again.' });
       return;
     }
-    if (token) url += `?idToken=${encodeURIComponent(token)}`;
     ws = new WebSocket(url);
+    if (token) {
+      ws.addEventListener('open', () => {
+        if (state.observerWs !== ws) return;
+        ws.send(JSON.stringify({ type: 'auth', idToken: token }));
+      });
+    }
   } catch (err) {
     if (generation !== state.observerGeneration) return;
     if (['auth/user-disabled', 'auth/user-token-expired', 'auth/invalid-user-token'].includes(err.code)) {
@@ -493,10 +498,16 @@ function upsertRoom(room) {
     }
   }
 
-  refreshHomeAndRender();
+  recomputeHomeState();
+  renderNavBadges();
+  if (!els.workspace.hidden) {
+    renderShell();
+    if (state.route.view === 'home') renderHome();
+    else if (state.route.view === 'room' && state.route.roomId === room.id) renderRoom();
+  }
 }
 
-function refreshHomeAndRender() {
+function recomputeHomeState() {
   const needsYou = state.rooms.filter((r) => r.bucket === 'needs_you');
   const halted = state.rooms.filter((r) => r.bucket === 'halted');
   const pausedByYou = state.rooms.filter((r) => r.bucket === 'paused_by_you');
@@ -512,6 +523,10 @@ function refreshHomeAndRender() {
   else if (idle.length > 0) headline = `Nothing needs you. ${idle.length} open.`;
 
   state.home = { headline, needsYouCount: needsYou.length, needsYou, halted, pausedByYou, working, idle, finished };
+}
+
+function refreshHomeAndRender() {
+  recomputeHomeState();
   renderNavBadges();
   renderCurrentView();
 }
@@ -1359,7 +1374,10 @@ function renderEvidence(room) {
     const isHuman = ev.authorRole === 'human_operator';
     const author = isHuman ? 'You' : (ev.authorId || 'System');
     const color = room.participants?.[0]?.id === author ? 'mint' : 'lilac';
-    const label = eventLabels[ev.type] ?? ev.type.replace(/[._]/g, ' ');
+    const isMcpClientExtend = ev.type === 'human.extend_turns' && ev.payload?.via === 'mcp_client_elicitation';
+    const label = isMcpClientExtend
+      ? 'Extended the turn budget (MCP client elicitation)'
+      : (eventLabels[ev.type] ?? ev.type.replace(/[._]/g, ' '));
     const approvedTag = ev.payload?.approvedByHuman ? ' <span class="pill pill-live">Human approved</span>' : '';
     const body = ev.type === 'human.extend_turns' ? `${ev.payload.previousMaxTurns} → ${ev.payload.maxTurns} turns` : ev.payload?.text
       || ev.payload?.answer
@@ -1734,7 +1752,8 @@ function buildHarnessSnippet(tab, agentId, rawToken) {
   }
   if (tab === 'ide') {
     return `# Option 1: Per-session Claude Code Channel adapter (local stdio <= 2025-11-25, two-way push + 9 unified tools):
-# Save in .mcp.json and launch: claude --dangerously-load-development-channels server:opentalkback
+# Export OPENTALKBACK_TOKEN in your shell before launching: claude --dangerously-load-development-channels server:opentalkback
+# Save in .mcp.json:
 ${JSON.stringify({
       mcpServers: {
         opentalkback: {
@@ -1743,9 +1762,11 @@ ${JSON.stringify({
             '/path/to/opentalkback/bin/opentalkback.mjs',
             'channel',
             '--broker', location.origin,
-            '--agent', agentId,
-            '--token', rawToken
-          ]
+            '--agent', agentId
+          ],
+          env: {
+            OPENTALKBACK_TOKEN: '${OPENTALKBACK_TOKEN}'
+          }
         }
       }
     }, null, 2)}
@@ -1856,7 +1877,7 @@ function buildAgentRulesSnippet() {
   const instructions = ($('defaultInstructionsInput')?.value ?? state.settings.defaultInstructions ?? '').trim();
   const context = ($('defaultContextInput')?.value ?? state.settings.defaultContext ?? '').trim();
   const lines = [
-    '# OpenTalkback v4.0.1 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
+    '# OpenTalkback v4.1.0 Agent Instructions (A2A v1.0 + MCP 2026-07-28 + Channels)',
     '',
     `MCP 2026-07-28 Server: ${mcpUrl}`,
     `A2A v1.0 Agent Directory: ${location.origin}/a2a/agents`,
@@ -1992,7 +2013,7 @@ function renderAgents() {
     btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-verify-card');
       try {
-        const res = await fetch(`/v1/agents/${encodeURIComponent(id)}/card`).then((r) => r.json());
+        const res = await apiJson(`/v1/agents/${encodeURIComponent(id)}/card`);
         els.cardVerifyStatus.textContent = res.verification?.valid
           ? `Ed25519 Signature Valid (${res.verification.kid || 'verified'})`
           : `Signature Invalid: ${res.verification?.reason || 'unknown'}`;

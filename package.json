@@ -1,6 +1,6 @@
 {
   "name": "opentalkback",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "OpenTalkback — unified pure-standards A2A v1.0 + MCP 2026-07-28 + per-session Claude Code Channels broker for seamless cross-session AI collaboration.",
   "type": "module",
   "main": "server.js",
@@ -24,7 +24,8 @@
     "demo": "node bin/opentalkback.mjs --demo",
     "channel": "node bin/opentalkback.mjs channel",
     "mac-e2e": "node scripts/mac-e2e-harness.mjs",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "node --test tests/e2e/*.test.js"
   },
   "dependencies": {
     "@a2a-js/sdk": "1.3.0",
@@ -35,13 +36,13 @@
     "node": ">=22.0.0"
   },
   "license": "MIT",
-  "homepage": "https://github.com/mcrimi/openboardroom",
+  "homepage": "https://github.com/mcrimi/opentalkback",
   "repository": {
     "type": "git",
-    "url": "https://github.com/mcrimi/openboardroom.git"
+    "url": "https://github.com/mcrimi/opentalkback.git"
   },
   "bugs": {
-    "url": "https://github.com/mcrimi/openboardroom/issues"
+    "url": "https://github.com/mcrimi/opentalkback/issues"
   },
   "keywords": [
     "opentalkback",

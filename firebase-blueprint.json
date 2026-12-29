@@ -1,8 +1,9 @@
 {
+  "databaseId": "openboardroom-db",
   "entities": {
     "Agent": {
       "title": "Cloud Agent",
-      "description": "Registered cloud agent with hashed per-agent Bearer token, model/harness identity, and A2A v1.0.1 signed Agent Card (server-only via firebase-admin).",
+      "description": "Registered cloud agent with hashed per-agent Bearer token, model/harness identity, and A2A v1.0 signed Agent Card (server-only via firebase-admin). Raw `token` is never persisted (optional `authHeader` is stored in plaintext on Starter Tier — see SECURITY.md).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 48 },
@@ -12,11 +13,32 @@
         "model": { "type": "string", "maxLength": 120 },
         "harness": { "type": "string", "maxLength": 120 },
         "workspace": { "type": "string", "maxLength": 240 },
-        "binding": { "type": "string", "enum": ["websocket", "a2a-http", "webhook-wake", "mcp-pull"] },
+        "binding": {
+          "type": "string",
+          "enum": ["a2a-http", "mcp", "websocket"],
+          "description": "Runtime normalizes bindings to `a2a-http` or `mcp`; `websocket` is retained only for legacy compatibility."
+        },
         "status": { "type": "string", "enum": ["online", "offline"] },
         "tokenHash": { "type": "string", "maxLength": 128 },
         "tokenPrefix": { "type": "string", "maxLength": 24 },
+        "tokenVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional monotonic version incremented on token rotation and revocation in v4.1.0+ (introduced in v4.1.0)."
+        },
         "revoked": { "type": "boolean" },
+        "webhookUrl": { "type": "string", "maxLength": 512 },
+        "authHeader": {
+          "type": ["string", "null"],
+          "maxLength": 2048,
+          "description": "Optional outbound Authorization header stored in plaintext on Starter Tier (v4.0.0, v4.0.1, and v4.1.0+) (no Secret Manager) — see SECURITY.md."
+        },
+        "eventSubscriptions": {
+          "type": "object",
+          "description": "In-memory only map of active SEP-3415 event subscriptions keyed by subscription ID (not persisted on the Agent Firestore document)."
+        },
+        "a2aVersion": { "type": "string", "maxLength": 16 },
+        "a2aBinding": { "type": "string", "maxLength": 32 },
         "lastSeenAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["id", "ownerUid", "binding", "status"]
@@ -33,7 +55,12 @@
         "maxTurns": { "type": "integer", "minimum": 1, "maximum": 50 },
         "paused": { "type": "boolean" },
         "closed": { "type": "boolean" },
-        "retentionDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+        "retentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365,
+          "description": "Defaults to 14; runtime does not strictly enforce the [1, 365] bounds."
+        },
         "createdAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "maxLength": 64 }
       },
@@ -54,8 +81,8 @@
       "required": ["rev", "type", "authorId", "authorRole", "createdAt"]
     },
     "Task": {
-      "title": "A2A v1.0.1 Task",
-      "description": "Per-turn A2A task with idempotency hash, approval receipt, and honest cancel state (server-only via firebase-admin).",
+      "title": "A2A v1.0 Task",
+      "description": "Per-turn A2A v1.0 task with idempotency hash, delivery/ack lifecycle, approval receipt, and honest cancel state (server-only via firebase-admin).",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 64 },
@@ -63,9 +90,40 @@
         "ownerUid": { "type": "string", "maxLength": 128 },
         "fromAgent": { "type": "string", "maxLength": 64 },
         "toAgent": { "type": "string", "maxLength": 64 },
-        "createdAt": { "type": "string", "maxLength": 64 }
+        "status": {
+          "type": "object",
+          "description": "A2A task status object ({ state, message, timestamp }).",
+          "properties": {
+            "state": { "type": "string", "maxLength": 48 },
+            "timestamp": { "type": "string", "maxLength": 64 }
+          }
+        },
+        "ackState": {
+          "type": "string",
+          "enum": ["pending", "received", "working", "input_required", "completed", "failed", "unacknowledged"]
+        },
+        "deliveryAttempts": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "createdAtMs": { "type": "integer", "minimum": 0 }
       },
       "required": ["id", "contextId", "fromAgent", "toAgent"]
+    },
+    "IdempotencyRecord": {
+      "title": "Idempotency Ledger Entry",
+      "description": "Strict (callerId, clientRequestId) deduplication record mapping request keys to task IDs or response snapshots (server-only via firebase-admin). Document IDs use base64url (truncated to 120 chars) in v4.0.0/v4.0.1 and SHA-256 hashes in v4.1.0+.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 256 },
+        "taskId": { "type": ["string", "null"], "maxLength": 64 },
+        "roomId": { "type": ["string", "null"], "maxLength": 64 },
+        "rev": { "type": ["integer", "null"], "minimum": 0 },
+        "messageId": { "type": ["string", "null"], "maxLength": 64 },
+        "payloadHash": { "type": "string", "maxLength": 128 },
+        "responseSnapshot": { "type": ["object", "null"] },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["payloadHash", "createdAt"]
     },
     "Inbox": {
       "title": "Agent SEP-3415 Inbox",
@@ -79,8 +137,9 @@
       "required": ["agentId", "scope", "nextSeq"]
     },
     "McpSession": {
-      "title": "MCP Session Binding",
-      "description": "Persisted Mcp-Session-Id to agent/owner/tool-version mapping (server-only via firebase-admin).",
+      "title": "MCP Session Binding (Legacy / Deprecated)",
+      "description": "Deprecated legacy Mcp-Session-Id mapping. No longer populated at runtime under stateless MCP 2026-07-28; boot hydration query is dropped in v4.1.0+ (collection retained for backward compatibility).",
+      "deprecated": true,
       "type": "object",
       "properties": {
         "sessionId": { "type": "string", "maxLength": 64 },
@@ -89,6 +148,68 @@
         "toolVersion": { "type": "string", "maxLength": 32 }
       },
       "required": ["sessionId", "agentId"]
+    },
+    "OAuthClient": {
+      "title": "OAuth 2.1 DCR / CIMD Client",
+      "description": "Registered OAuth 2.1 Dynamic Client Registration or cached CIMD metadata record (server-only via firebase-admin). `client_secret` is hashed in v4.1.0+ (with 1-release plaintext fallback for existing v4.0.0/v4.0.1 rows).",
+      "type": "object",
+      "properties": {
+        "client_id": { "type": "string", "maxLength": 256 },
+        "client_id_issued_at": { "type": "integer", "minimum": 0 },
+        "client_name": { "type": "string", "maxLength": 80 },
+        "redirect_uris": { "type": "array", "items": { "type": "string" } },
+        "grant_types": { "type": "array", "items": { "type": "string" } },
+        "response_types": { "type": "array", "items": { "type": "string" } },
+        "token_endpoint_auth_method": { "type": "string", "enum": ["none", "client_secret_post", "client_secret_basic"] },
+        "scope": { "type": "string", "maxLength": 256 },
+        "client_secret": { "type": "string", "maxLength": 128 },
+        "client_secret_hash": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Hashed client secret stored in v4.1.0+."
+        },
+        "client_secret_expires_at": { "type": "integer", "minimum": 0 },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional registration epoch ms used for unused DCR client pruning on v4.1.0+."
+        },
+        "lastUsedAt": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional first-use epoch ms preventing unused DCR client pruning on v4.1.0+."
+        }
+      },
+      "required": ["client_id", "redirect_uris", "token_endpoint_auth_method"]
+    },
+    "RemoteA2ALink": {
+      "title": "Outbound Remote A2A Correlation Link",
+      "description": "Maps (ownerUid, peerAgentId, roomId) to external A2A context/task identifiers (server-only via firebase-admin). Document IDs use base64url (truncated to 120 chars) in v4.0.0/v4.0.1 and SHA-256 hashes in v4.1.0+.",
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "maxLength": 256 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "peerAgentId": { "type": "string", "maxLength": 64 },
+        "roomId": { "type": "string", "maxLength": 64 },
+        "remoteContextId": { "type": ["string", "null"], "maxLength": 128 },
+        "remoteTaskId": { "type": ["string", "null"], "maxLength": 128 },
+        "remoteTaskState": { "type": ["string", "null"], "maxLength": 48 },
+        "localTaskId": { "type": ["string", "null"], "maxLength": 64 },
+        "a2aVersion": { "type": ["string", "null"], "maxLength": 16 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerUid", "peerAgentId", "roomId", "updatedAt"]
+    },
+    "SystemState": {
+      "title": "Broker System State",
+      "description": "Singleton broker settings and key-version document stored at /system/state (server-only via firebase-admin).",
+      "type": "object",
+      "properties": {
+        "settings": { "type": "object" },
+        "keyVersion": { "type": "integer", "minimum": 1 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["updatedAt"]
     }
   },
   "firestore": {
@@ -106,11 +227,11 @@
     },
     "/tasks/{taskId}": {
       "schema": "Task",
-      "description": "A2A v1.0.1 per-turn tasks (server-only Admin SDK)."
+      "description": "A2A v1.0 per-turn tasks (server-only Admin SDK)."
     },
     "/idempotency/{keyHash}": {
-      "schema": "Task",
-      "description": "Strict (callerId, clientRequestId) deduplication ledger (server-only Admin SDK)."
+      "schema": "IdempotencyRecord",
+      "description": "Strict (callerId, clientRequestId) deduplication ledger; base64url doc IDs (truncated to 120 chars) in v4.0.0/v4.0.1, SHA-256 doc IDs in v4.1.0+ (server-only Admin SDK)."
     },
     "/inboxes/{agentId}": {
       "schema": "Inbox",
@@ -118,10 +239,18 @@
     },
     "/mcpSessions/{sessionId}": {
       "schema": "McpSession",
-      "description": "Persisted MCP sessions and negotiated tool version (server-only Admin SDK)."
+      "description": "Legacy/deprecated MCP sessions collection retained for backward compatibility (server-only Admin SDK)."
+    },
+    "/oauthClients/{clientId}": {
+      "schema": "OAuthClient",
+      "description": "OAuth 2.1 DCR/CIMD client registrations (server-only Admin SDK)."
+    },
+    "/remoteA2ALinks/{linkKey}": {
+      "schema": "RemoteA2ALink",
+      "description": "Outbound A2A correlation records; base64url doc IDs (truncated to 120 chars) in v4.0.0/v4.0.1, SHA-256 doc IDs in v4.1.0+ (server-only Admin SDK)."
     },
     "/system/{docId}": {
-      "schema": "Room",
+      "schema": "SystemState",
       "description": "Broker settings and key rotation state (server-only Admin SDK)."
     }
   }

@@ -53,7 +53,7 @@ export function readMcpAppResource(uri, { controlPlaneUrl = '' } = {}) {
 }
 
 function buildRoomCardHtml(controlPlaneUrl) {
-  const escapedBase = JSON.stringify(controlPlaneUrl || '');
+  const escapedBase = JSON.stringify(controlPlaneUrl || '').replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -438,14 +438,14 @@ html, body {
 </head>
 <body>
 <main id="root" aria-live="polite">
-  <div class="tablist" id="studio-tabs" role="tablist" aria-label="OpenBoardroom views" focusgroup="tablist nomemory" hidden>
+  <div class="tablist" id="studio-tabs" role="tablist" aria-label="OpenTalkback views" focusgroup="tablist nomemory" hidden>
     <button type="button" class="tab" id="tab-inbox" role="tab" aria-selected="false" aria-controls="inbox-view">Inbox</button>
     <button type="button" class="tab" id="tab-compose" role="tab" aria-selected="true" aria-controls="launcher-view">Message peer</button>
   </div>
 
   <section id="inbox-view" role="tabpanel" aria-labelledby="tab-inbox" hidden>
     <div class="row">
-      <span class="eyebrow">OpenBoardroom Inbox</span>
+      <span class="eyebrow">OpenTalkback Inbox</span>
       <span class="pill" id="inbox-you-badge">Checking…</span>
     </div>
     <h1 class="title" id="inbox-title">Your conversations</h1>
@@ -475,7 +475,7 @@ html, body {
 
   <section id="launcher-view" role="tabpanel" aria-labelledby="tab-compose" hidden>
     <div class="row">
-      <span class="eyebrow">OpenBoardroom Studio</span>
+      <span class="eyebrow">OpenTalkback Studio</span>
       <span class="pill pill-ok" id="launcher-count">0 peers</span>
     </div>
     <h1 class="title">Message a peer agent</h1>
@@ -606,14 +606,24 @@ html, body {
     const vars = ctx.styles && ctx.styles.variables;
     if (vars && typeof vars === 'object' && document.documentElement?.style?.setProperty) {
       for (const [k, v] of Object.entries(vars)) {
-        if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
+        if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string') {
+          document.documentElement.style.setProperty(k, v);
+        }
       }
     }
   }
   function openWebLink(url) {
     if (!url) return;
-    requestHost('ui/open-link', { url }).catch(() => {
-      if (typeof window.open === 'function') window.open(url, '_blank', 'noopener,noreferrer');
+    let parsed;
+    try {
+      parsed = new URL(String(url));
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    const safeUrl = parsed.toString();
+    requestHost('ui/open-link', { url: safeUrl }).catch(() => {
+      if (typeof window.open === 'function') window.open(safeUrl, '_blank', 'noopener,noreferrer');
     });
   }
   function copyText(text, btn, defaultLabel) {
@@ -1341,6 +1351,7 @@ html, body {
   });
 
   window.addEventListener('message', (ev) => {
+    if (ev.source !== window.parent) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
     if (msg.id && pending.has(msg.id)) {
@@ -1370,7 +1381,7 @@ html, body {
 
   requestHost('ui/initialize', {
     protocolVersion: '${MCP_APPS_PROTOCOL_VERSION}',
-    appInfo: { name: 'opentalkback-room-card', version: '4.0.1' },
+    appInfo: { name: 'opentalkback-room-card', version: '4.1.0' },
     appCapabilities: {}
   }).then((res) => {
     applyHostContext(res && res.hostContext);

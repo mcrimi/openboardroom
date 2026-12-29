@@ -1030,8 +1030,8 @@ test('Milestone 1: Bidirectional A2A v1.0 & v0.3 Interop with Pinned Out-of-Proc
       authEnabled: true,
       allowedEmails: ['op-a@example.com', 'op-b@example.com'],
       verifyIdTokenFn: async (tok) => (tok === 'tok-a'
-        ? { uid: 'uid-a', email: 'op-a@example.com' }
-        : { uid: 'uid-b', email: 'op-b@example.com' }),
+        ? { uid: 'uid-a', email: 'op-a@example.com', email_verified: true }
+        : { uid: 'uid-b', email: 'op-b@example.com', email_verified: true }),
       allowLoopbackWebhooks: true
     });
     const { port: opPort } = await opSw.start({ port: 0 });

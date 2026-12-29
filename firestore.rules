@@ -1,8 +1,8 @@
 rules_version = '2';
 
 // Assumed Data Model:
-//   All OpenBoardroom collections (/agents, /rooms, /rooms/{roomId}/events, /tasks,
-//   /idempotency, /inboxes, /mcpSessions, /system) are accessed exclusively by the
+//   All OpenTalkback collections (/agents, /rooms, /rooms/{roomId}/events, /tasks,
+//   /idempotency, /inboxes, /mcpSessions, /oauthClients, /remoteA2ALinks, /system) are accessed exclusively by the
 //   Node.js Cloud Run backend using Firebase Admin SDK (`firebase-admin`).
 //   Browser clients authenticate via Firebase Auth Google Sign-In and communicate
 //   only with the backend's verified HTTP/WebSocket APIs — never directly with Firestore.
@@ -17,6 +17,8 @@ rules_version = '2';
 //   - /idempotency/{keyHash}: get/list/create/update/delete -> server only (Admin SDK)
 //   - /inboxes/{agentId}: get/list/create/update/delete -> server only (Admin SDK)
 //   - /mcpSessions/{sessionId}: get/list/create/update/delete -> server only (Admin SDK)
+//   - /oauthClients/{clientId}: get/list/create/update/delete -> server only (Admin SDK)
+//   - /remoteA2ALinks/{keyHash}: get/list/create/update/delete -> server only (Admin SDK)
 //   - /system/{docId}: get/list/create/update/delete -> server only (Admin SDK)
 
 service cloud.firestore {
@@ -40,6 +42,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
     match /mcpSessions/{sessionId} {
+      allow read, write: if false;
+    }
+    match /oauthClients/{clientId} {
+      allow read, write: if false;
+    }
+    match /remoteA2ALinks/{keyHash} {
       allow read, write: if false;
     }
     match /system/{docId} {

@@ -618,9 +618,10 @@ test('OpenBoardroom v3.1.0 Wave 1 + Wave 2 Suite', async (t) => {
     };
     let deliver;
     const posted = [], copied = [];
+    const parent = { postMessage(msg) { posted.push(msg); } };
     runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
       document: { getElementById: get, createElement: element, createTextNode: String },
-      window: { addEventListener(name, fn) { deliver = fn; }, parent: { postMessage(msg) { posted.push(msg); } } },
+      window: { addEventListener(name, fn) { deliver = fn; }, parent },
       navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
       setTimeout() {},
       clearTimeout() {}
@@ -628,6 +629,7 @@ test('OpenBoardroom v3.1.0 Wave 1 + Wave 2 Suite', async (t) => {
 
     // Render Inbox payload
     deliver({
+      source: parent,
       data: {
         method: 'ui/notifications/tool-result',
         params: {
@@ -657,6 +659,7 @@ test('OpenBoardroom v3.1.0 Wave 1 + Wave 2 Suite', async (t) => {
 
     // Render Room payload with turns, humanApprovals, and artifactProposal
     deliver({
+      source: parent,
       data: {
         method: 'ui/notifications/tool-result',
         params: {

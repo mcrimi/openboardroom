@@ -4,20 +4,80 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSwitchboardServer } from '../server.js';
-import { parseCliArgs } from '../bin/opentalkback.mjs';
+import { parseCliArgs, isTruthyFlag } from '../bin/opentalkback.mjs';
+import { CURRENT_MCP_SERVER_VERSION } from '../src/store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const BIN_PATH = path.join(REPO_ROOT, 'bin', 'opentalkback.mjs');
 
+function shellQuote(value) {
+  const str = String(value ?? '');
+  if (str.includes('\0')) {
+    throw new Error('Refusing to shell-quote string containing NUL byte.');
+  }
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
 function writePrivateFile(filePath, content, mode = 0o600) {
-  fs.writeFileSync(filePath, content, { encoding: 'utf8', mode });
-  try { fs.chmodSync(filePath, mode); } catch { /* ignore chmod issues on unusual fs */ }
+  let st = null;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (st && (st.isSymbolicLink() || !st.isFile())) {
+    throw new Error(`Refusing to write private file to symlink or non-file: ${filePath}`);
+  }
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(filePath, flags, mode);
+  try {
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`Refusing to write private file to non-file: ${filePath}`);
+    }
+    try {
+      fs.fchmodSync(fd, mode);
+    } catch (err) {
+      process.stderr.write(`Warning: failed to fchmod ${filePath}: ${err?.message || err}\n`);
+    }
+    fs.writeFileSync(fd, content, 'utf8');
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function ensurePrivateDir(dirPath, label = 'directory') {
+  let st = null;
+  let existed = false;
+  try {
+    st = fs.lstatSync(dirPath);
+    existed = true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (st) {
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to use symlink or non-directory ${label}: ${dirPath}`);
+    }
+  } else {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    st = fs.lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing to use symlink or non-directory ${label}: ${dirPath}`);
+    }
+  }
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch (err) {
+    process.stderr.write(`Warning: failed to set mode 0700 on ${label} '${dirPath}': ${err?.message || err}\n`);
+  }
+  return { created: !existed };
 }
 
 function formatHelp() {
   return [
-    'OpenTalkback v4.0.1 — Isolated Local Mac E2E Harness for Claude Code Channels',
+    `OpenTalkback v${CURRENT_MCP_SERVER_VERSION} — Isolated Local Mac E2E Harness for Claude Code Channels`,
     '',
     'Usage:',
     '  npm run mac-e2e [-- --port 3941 --dir /tmp/my-e2e --cleanup]',
@@ -42,31 +102,42 @@ function buildMcpConfig({ baseUrl, agentId, bearerToken, stateFile, allowlistFil
           'channel',
           '--broker', baseUrl,
           '--agent', agentId,
-          '--token', bearerToken,
           '--state-file', stateFile,
           '--allowlist-file', allowlistFile,
           ...(logFile ? ['--log-file', logFile] : []),
           '--strict-allowlist'
-        ]
+        ],
+        env: {
+          OPENTALKBACK_TOKEN: bearerToken
+        }
       }
     }
   };
 }
 
 function buildOutsiderProbeScript({ baseUrl, tokenFile }) {
+  const qTokenFile = shellQuote(tokenFile);
+  const qUrl = shellQuote(`${baseUrl}/a2a/agents/test-beta`);
+  const qNode = shellQuote(process.execPath);
   return `#!/usr/bin/env bash
 set -euo pipefail
-TOKEN="$(cat "${tokenFile}")"
+TOKEN="$(cat -- ${qTokenFile})"
+if [ -z "\${TOKEN}" ] || [[ "\${TOKEN}" == *$'\\r'* || "\${TOKEN}" == *$'\\n'* ]]; then
+  echo "Error: token file is empty or contains invalid CR/LF characters." >&2
+  exit 2
+fi
 MSG="\${1:-Unauthorized probe from test-outsider}"
-curl -sf -X POST "${baseUrl}/a2a/agents/test-beta" \\
+BODY="$(${qNode} -e 'const text = process.argv[1]; console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "SendMessage", params: { configuration: { returnImmediately: true }, message: { role: "ROLE_USER", parts: [{ text }] } } }));' -- "\${MSG}")"
+printf 'authorization: Bearer %s\\n' "\${TOKEN}" | curl -sf -g -H @- -X POST ${qUrl} \\
   -H "content-type: application/json" \\
-  -H "authorization: Bearer \${TOKEN}" \\
-  -d "$(node -e 'const text = process.argv[1]; console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "SendMessage", params: { configuration: { returnImmediately: true }, message: { role: "ROLE_USER", parts: [{ text }] } } }));' "\${MSG}")"
+  -d "\${BODY}"
 echo ""
 `;
 }
 
 function buildSteerScript({ baseUrl }) {
+  const qBaseUrl = shellQuote(baseUrl);
+  const qNode = shellQuote(process.execPath);
   return `#!/usr/bin/env bash
 set -euo pipefail
 if [ $# -lt 1 ]; then
@@ -74,10 +145,17 @@ if [ $# -lt 1 ]; then
   exit 1
 fi
 ROOM_ID="$1"
+if [ -z "\${ROOM_ID}" ] || [ "\${ROOM_ID}" = "." ] || [ "\${ROOM_ID}" = ".." ]; then
+  echo "Error: ROOM_ID must be non-empty and cannot be '.' or '..'." >&2
+  exit 2
+fi
 NOTE="\${2:-Human operator steer: confirm receipt and wrap up cleanly.}"
-curl -sf -X POST "${baseUrl}/api/rooms/\${ROOM_ID}/steer" \\
+BASE_URL=${qBaseUrl}
+ENCODED_ROOM_ID="$(${qNode} -e 'process.stdout.write(encodeURIComponent(process.argv[1] || ""))' -- "\${ROOM_ID}")"
+BODY="$(${qNode} -e 'console.log(JSON.stringify({ text: process.argv[1] }));' -- "\${NOTE}")"
+curl -sf -g --path-as-is -X POST "\${BASE_URL}/api/rooms/\${ENCODED_ROOM_ID}/steer" \\
   -H "content-type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ text: process.argv[1] }));' "\${NOTE}")"
+  -d "\${BODY}"
 echo ""
 `;
 }
@@ -98,16 +176,21 @@ export async function startMacE2EHarness({
   cleanupOnStop = false,
   logger = console.log
 } = {}) {
-  const dir = workDir
-    ? path.resolve(workDir)
-    : fs.mkdtempSync(path.join(os.tmpdir(), 'opentalkback-mac-e2e-'));
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try { fs.chmodSync(dir, 0o700); } catch { /* ignore */ }
+  let dir;
+  let createdDir = false;
+  if (workDir) {
+    dir = path.resolve(workDir);
+    createdDir = ensurePrivateDir(dir, 'workspace directory').created;
+  } else {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentalkback-mac-e2e-'));
+    createdDir = true;
+    ensurePrivateDir(dir, 'workspace directory');
+  }
 
   const alphaDir = path.join(dir, 'session-alpha');
   const betaDir = path.join(dir, 'session-beta');
-  fs.mkdirSync(alphaDir, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(betaDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDir(alphaDir, 'session-alpha directory');
+  ensurePrivateDir(betaDir, 'session-beta directory');
 
   const server = createSwitchboardServer({
     connectDemoAgents: false,
@@ -184,7 +267,7 @@ export async function startMacE2EHarness({
 
   logger([
     '',
-    'OpenTalkback v4.0.1 Isolated Mac E2E Harness is running:',
+    `OpenTalkback v${CURRENT_MCP_SERVER_VERSION} Isolated Mac E2E Harness is running:`,
     `  Local Broker: ${baseUrl}`,
     `  Studio UI:    ${baseUrl}/#home`,
     `  Workspace:    ${dir} (mode 0700; tokens stored only in 0600 files)`,
@@ -196,10 +279,10 @@ export async function startMacE2EHarness({
     'Launch two independent interactive Claude Code sessions (separate terminals):',
     '',
     '  # Terminal 1 (Personal or Team account — handle: test-alpha)',
-    `  cd "${alphaDir}" && claude --dangerously-load-development-channels server:opentalkback`,
+    `  cd ${shellQuote(alphaDir)} && claude --dangerously-load-development-channels server:opentalkback`,
     '',
     '  # Terminal 2 (Personal or Team account — handle: test-beta)',
-    `  cd "${betaDir}" && claude --dangerously-load-development-channels server:opentalkback`,
+    `  cd ${shellQuote(betaDir)} && claude --dangerously-load-development-channels server:opentalkback`,
     '',
     'Note: Org accounts (Team/Enterprise) require `channelsEnabled: true` in org policy.',
     'Keep this process running while testing; press Ctrl+C to stop the broker.',
@@ -216,14 +299,14 @@ export async function startMacE2EHarness({
     '  5. Offline/reconnect recovery: quit Beta, send from Alpha, restart Beta in the same dir ->',
     '     verify queued message arrives once via ListTasks and replied items do not replay.',
     '  6. Sender gating & human steer:',
-    `     - Run "${outsiderProbeScript}" -> confirm Beta does NOT receive push & blockedCount increments.`,
-    `     - Run "${steerRoomScript}" <roomId> "Wrap up" -> confirm human_steer arrives with human_authored="true".`,
+    `     - Run ${shellQuote(outsiderProbeScript)} -> confirm Beta does NOT receive push & blockedCount increments.`,
+    `     - Run ${shellQuote(steerRoomScript)} <roomId> "Wrap up" -> confirm human_steer arrives with human_authored="true".`,
     ''
   ].join('\n'));
 
   const stop = async () => {
     await server.stop();
-    if (cleanupOnStop) {
+    if (cleanupOnStop && createdDir) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   };
@@ -258,29 +341,47 @@ const isEntrypoint = (() => {
 
 if (isEntrypoint) {
   const { flags } = parseCliArgs(process.argv.slice(2));
-  if (flags.help) {
+  if (isTruthyFlag(flags.help)) {
     console.log(formatHelp());
     process.exit(0);
   }
-  const port = flags.port !== undefined ? Number(flags.port) : 3941;
+  const rawPort = flags.port;
+  const parsedPort = (typeof rawPort === 'string' || typeof rawPort === 'number') && String(rawPort).trim() !== ''
+    ? Number(rawPort)
+    : NaN;
+  const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 3941;
   const workDir = typeof flags.dir === 'string' && flags.dir.trim() ? flags.dir.trim() : null;
-  const cleanupOnStop = Boolean(flags.cleanup);
+  const cleanupOnStop = isTruthyFlag(flags.cleanup);
+
+  let harness = null;
+  let shutdownRequested = false;
+  let shuttingDown = false;
+  const shutdown = async () => {
+    shutdownRequested = true;
+    if (!harness || shuttingDown) return;
+    shuttingDown = true;
+    let exitCode = 0;
+    try {
+      await harness.stop();
+    } catch (err) {
+      exitCode = 1;
+      process.stderr.write(`Error during shutdown: ${err?.message || err}\n`);
+    }
+    process.exit(exitCode);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 
   startMacE2EHarness({
-    port: Number.isFinite(port) ? port : 3941,
+    port,
     workDir,
     cleanupOnStop
   })
-    .then((harness) => {
-      let stopping = false;
-      const shutdown = async () => {
-        if (stopping) return;
-        stopping = true;
-        await harness.stop();
-        process.exit(0);
-      };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
+    .then(async (started) => {
+      harness = started;
+      if (shutdownRequested) {
+        await shutdown();
+      }
     })
     .catch((err) => {
       process.stderr.write(`Error: ${err.message}\n`);

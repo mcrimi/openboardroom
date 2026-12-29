@@ -1,9 +1,59 @@
+import crypto from 'node:crypto';
 import { INTERRUPTED_STATES, TASK_STATE, TERMINAL_STATES } from './store.js';
 import { ROOMS_EXTENSION_URI } from './rooms.js';
-import { isAgentBearerToken } from './security.js';
+import { assertSafeOutboundUrl, isAgentBearerToken } from './security.js';
+import { parseBearerToken } from './auth.js';
 import { toCompatV03Task } from './a2a-bridge.js';
 
 export const A2A_VERSION = '1.0';
+const MAX_A2A_SSE_FRAME_BYTES = 1024 * 1024;
+
+async function validatePushConfigUrl(pushCfg, allowLoopbackWebhooks) {
+  if (!pushCfg?.url) return;
+  try {
+    await assertSafeOutboundUrl(pushCfg.url, { allowLoopback: allowLoopbackWebhooks });
+  } catch (err) {
+    const wrapped = new Error(`Invalid push notification URL: ${err.message}`);
+    wrapped.httpStatus = 400;
+    wrapped.code = -32602;
+    throw wrapped;
+  }
+}
+
+function isHumanOperatorCaller(caller) {
+  return Boolean(
+    caller &&
+    caller.authMethod !== 'verified-bearer' &&
+    caller.authMethod !== 'agent-token' &&
+    caller.authMethod !== 'unverified-header' &&
+    caller.authMethod !== 'anonymous' &&
+    (caller.authMethod === 'firebase-google-signin' || caller.authMethod === 'operator' || caller.operator)
+  );
+}
+
+export function canCallerMutateTask({ store, caller, task, enforceOwnerIsolation = false }) {
+  if (!task || !caller) return false;
+  const isolated = Boolean(enforceOwnerIsolation || store?.enforceOwnerIsolation || store?.operatorAuth?.enabled);
+  const isVerifiedAgent = caller.authMethod === 'verified-bearer' || caller.authMethod === 'agent-token';
+  if (isVerifiedAgent) {
+    if (typeof store?.doesAgentMatchTaskSide === 'function') {
+      return Boolean(store.doesAgentMatchTaskSide(caller, task, 'from') || store.doesAgentMatchTaskSide(caller, task, 'to'));
+    }
+    return Boolean(caller.agentId && (caller.agentId === task.fromAgent || caller.agentId === task.toAgent));
+  }
+  if (isHumanOperatorCaller(caller)) {
+    const room = store?.contexts?.get(task.contextId);
+    const taskOwner = room?.ownerUid || task.ownerUid || null;
+    if (typeof store?.canViewOwner === 'function') {
+      return store.canViewOwner(taskOwner, { ownerUid: caller.ownerUid, operator: caller.operator || caller });
+    }
+    return Boolean(taskOwner && taskOwner !== 'local-operator' && caller.ownerUid === taskOwner);
+  }
+  if (!isolated) {
+    return true;
+  }
+  return false;
+}
 
 export function buildHubAgentCard({ trust, baseUrl, agents }) {
   const origin = baseUrl.replace(/\/$/, '');
@@ -18,7 +68,7 @@ export function buildHubAgentCard({ trust, baseUrl, agents }) {
       organization: 'OpenTalkback',
       url: origin
     },
-    version: '4.0.1',
+    version: '4.1.0',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -80,7 +130,7 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
       organization: agent.provider || 'OpenTalkback',
       url: origin
     },
-    version: agent.card?.version || '4.0.1',
+    version: agent.card?.version || '4.1.0',
     capabilities: {
       streaming: true,
       pushNotifications: true,
@@ -109,15 +159,59 @@ export function buildPerAgentCard({ trust, baseUrl, agent }) {
   return trust.signAgentCard(unsigned);
 }
 
+const UNTRUSTED_CORRELATION_METADATA_KEYS = new Set([
+  'roomRev',
+  'messageId',
+  'outboundTurnRecorded',
+  'replyTurnRecorded',
+  'replyMessageId',
+  'replyRoomRev',
+  'liveRoomRelay'
+]);
+
+function stripUntrustedCorrelationMetadata(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return {};
+  const out = {};
+  for (const key of Object.keys(meta)) {
+    if (UNTRUSTED_CORRELATION_METADATA_KEYS.has(key)) continue;
+    Object.defineProperty(out, key, {
+      value: meta[key],
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  }
+  return out;
+}
+
 export function canCallerAccessTask({ store, caller, task, enforceOwnerIsolation = false }) {
-  if (!task) return false;
-  const mustCheck = enforceOwnerIsolation || (caller?.ownerUid && caller.ownerUid !== 'local-operator');
-  if (!mustCheck) return true;
-  if (caller.agentId === task.fromAgent || caller.agentId === task.toAgent) return true;
-  return store.canAgentAccessPeer(caller.agentId, task.toAgent, {
-    callerOwnerUid: caller.ownerUid,
-    roomId: task.contextId
-  });
+  if (!task || !caller) return false;
+  const isolated = Boolean(
+    enforceOwnerIsolation ||
+    store?.enforceOwnerIsolation ||
+    store?.operatorAuth?.enabled ||
+    (caller.ownerUid && caller.ownerUid !== 'local-operator')
+  );
+  const isVerifiedAgent = caller.authMethod === 'verified-bearer' || caller.authMethod === 'agent-token';
+  if (isVerifiedAgent) {
+    const matchesSide = typeof store?.doesAgentMatchTaskSide === 'function'
+      ? (store.doesAgentMatchTaskSide(caller, task, 'from') || store.doesAgentMatchTaskSide(caller, task, 'to'))
+      : Boolean(caller.agentId && (caller.agentId === task.fromAgent || caller.agentId === task.toAgent));
+    if (matchesSide) return true;
+    return false;
+  }
+  if (isHumanOperatorCaller(caller)) {
+    const room = store?.contexts?.get(task.contextId);
+    const taskOwner = room?.ownerUid || task.ownerUid || null;
+    if (typeof store?.canViewOwner === 'function') {
+      return store.canViewOwner(taskOwner, { ownerUid: caller.ownerUid, operator: caller.operator || caller });
+    }
+    return Boolean(taskOwner && taskOwner !== 'local-operator' && caller.ownerUid === taskOwner);
+  }
+  if (!isolated) {
+    return true;
+  }
+  return false;
 }
 
 export async function handleA2AJsonRpc({
@@ -130,7 +224,8 @@ export async function handleA2AJsonRpc({
   baseUrl,
   fixedTargetAgent = null,
   requireA2AAuth = false,
-  enforceOwnerIsolation = false
+  enforceOwnerIsolation = false,
+  allowLoopbackWebhooks = process.env.NODE_ENV === 'test'
 }) {
   const a2aHeaders = { 'a2a-version': A2A_VERSION };
   if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
@@ -217,12 +312,14 @@ export async function handleA2AJsonRpc({
           });
         }
         const cfg = params.configuration || {};
+        const pushCfg = cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null;
+        await validatePushConfigUrl(pushCfg, allowLoopbackWebhooks);
         const returnImmediately = typeof cfg.returnImmediately === 'boolean'
           ? cfg.returnImmediately
           : cfg.blocking === false;
         const clientRequestId = params.clientRequestId || params.metadata?.clientRequestId || null;
         const taskMetadata = {
-          ...(params.metadata || {}),
+          ...stripUntrustedCorrelationMetadata(params.metadata),
           ...(params.replyToTaskId ? { replyToTaskId: params.replyToTaskId } : {}),
           ...(params.replyToMessageId ? { replyToMessageId: params.replyToMessageId } : {}),
           ...(typeof params.expectReply === 'boolean' ? { expectReply: params.expectReply } : {}),
@@ -244,7 +341,7 @@ export async function handleA2AJsonRpc({
           timeoutMs: cfg.timeoutMs || 25000,
           maxTurns: cfg.maxTurns || params.metadata?.maxTurns,
           historyLength: cfg.historyLength,
-          pushNotificationConfig: cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null,
+          pushNotificationConfig: pushCfg,
           metadata: taskMetadata
         });
         const { _timedOut, _deduplicated, _duplicateWarning, ...cleanTask } = task;
@@ -262,8 +359,10 @@ export async function handleA2AJsonRpc({
           });
         }
         const cfg = params.configuration || {};
+        const pushCfg = cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null;
+        await validatePushConfigUrl(pushCfg, allowLoopbackWebhooks);
         const streamMetadata = {
-          ...(params.metadata || {}),
+          ...stripUntrustedCorrelationMetadata(params.metadata),
           ...(params.replyToTaskId ? { replyToTaskId: params.replyToTaskId } : {}),
           ...(params.replyToMessageId ? { replyToMessageId: params.replyToMessageId } : {}),
           ...(typeof params.expectReply === 'boolean' ? { expectReply: params.expectReply } : {}),
@@ -282,10 +381,10 @@ export async function handleA2AJsonRpc({
           originProtocol: 'a2a-http',
           returnImmediately: true,
           maxTurns: cfg.maxTurns || params.metadata?.maxTurns,
-          pushNotificationConfig: cfg.taskPushNotificationConfig || cfg.pushNotificationConfig || null,
+          pushNotificationConfig: pushCfg,
           metadata: streamMetadata
         });
-        return streamTaskAsSse({ req, res, store, taskId: task.id, rpcId: id });
+        return streamTaskAsSse({ req, res, store, taskId: task.id, rpcId: id, callerAgentId: caller.agentId });
       }
 
       case 'GetTask':
@@ -326,19 +425,30 @@ export async function handleA2AJsonRpc({
 
       case 'ListTasks':
       case 'tasks/list': {
-        let rawTasks = Array.from(store.tasks.values()).map((t) => store.checkTaskExpiration(t)).filter(Boolean);
+        let rawTasks = params.contextId && typeof store.getTasksForRoom === 'function'
+          ? store.getTasksForRoom(params.contextId)
+          : Array.from(store.tasks.values());
         if (params.contextId) rawTasks = rawTasks.filter((t) => t.contextId === params.contextId);
         if (fixedTargetAgent || params.tenant) {
           const wantTenant = fixedTargetAgent || params.tenant;
           rawTasks = rawTasks.filter((t) => t.toAgent === wantTenant);
         }
         if (params.agentId) rawTasks = rawTasks.filter((t) => t.fromAgent === params.agentId || t.toAgent === params.agentId);
-        if (params.status) rawTasks = rawTasks.filter((t) => t.status.state === params.status);
-        if (effectiveOwnerIsolation) {
-          rawTasks = rawTasks.filter((t) => canCallerAccessTask({ store, caller, task: t, enforceOwnerIsolation: true }));
+        const isVerifiedAgent = caller?.authMethod === 'verified-bearer' || caller?.authMethod === 'agent-token';
+        const applyIsolationFilter = Boolean(
+          effectiveOwnerIsolation ||
+          store?.enforceOwnerIsolation ||
+          store?.operatorAuth?.enabled ||
+          (caller?.ownerUid && caller.ownerUid !== 'local-operator')
+        );
+        if (applyIsolationFilter || isVerifiedAgent) {
+          rawTasks = rawTasks.filter((t) => canCallerAccessTask({ store, caller, task: t, enforceOwnerIsolation: applyIsolationFilter }));
         }
+        rawTasks = rawTasks.map((t) => store.checkTaskExpiration(t)).filter(Boolean);
+        if (params.status) rawTasks = rawTasks.filter((t) => t.status.state === params.status);
         rawTasks.sort((a, b) => b.createdAtMs - a.createdAtMs);
-        const limit = Number(params.pageSize || params.limit || 50);
+        const requestedLimit = Number(params.pageSize || params.limit || 50);
+        const limit = Number.isFinite(requestedLimit) ? Math.max(1, Math.min(200, Math.floor(requestedLimit))) : 50;
         const tasks = rawTasks.slice(0, limit).map((t) => {
           const s = store.serializeA2ATask(t);
           return isV03Method ? toCompatV03Task(s) : s;
@@ -360,8 +470,8 @@ export async function handleA2AJsonRpc({
         if (fixedTargetAgent && existing.toAgent !== fixedTargetAgent) {
           return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
         }
-        if (!canCallerAccessTask({ store, caller, task: existing, enforceOwnerIsolation: effectiveOwnerIsolation })) {
-          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        if (!canCallerMutateTask({ store, caller, task: existing, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: caller cannot cancel this task.' } });
         }
         const outcome = await router.cancelTask(taskId, params.reason);
         return replyJson(200, {
@@ -378,6 +488,9 @@ export async function handleA2AJsonRpc({
         if (!task) {
           return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
         }
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
         if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
           return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
         }
@@ -388,7 +501,7 @@ export async function handleA2AJsonRpc({
             error: { code: -32004, message: 'UnsupportedOperationError: task is already in a terminal state.' }
           });
         }
-        return streamTaskAsSse({ req, res, store, taskId, rpcId: id });
+        return streamTaskAsSse({ req, res, store, taskId, rpcId: id, callerAgentId: caller.agentId });
       }
 
       case 'CreateTaskPushNotificationConfig': {
@@ -396,17 +509,27 @@ export async function handleA2AJsonRpc({
         if (!task) {
           return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
         }
-        if (!canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
-          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
         }
+        if (!canCallerMutateTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: caller cannot modify push configs for this task.' } });
+        }
+        await validatePushConfigUrl(params, allowLoopbackWebhooks);
         const saved = store.createPushConfig(params.taskId, params);
         return replyJson(200, { jsonrpc: '2.0', id, result: saved });
       }
 
       case 'GetTaskPushNotificationConfig': {
         const task = store.getTask(params.taskId);
-        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
-          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        if (!task) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
+        }
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
+        if (!canCallerMutateTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: caller cannot access push configs for this task.' } });
         }
         const cfg = store.getPushConfig(params.taskId, params.id);
         if (!cfg) {
@@ -417,8 +540,14 @@ export async function handleA2AJsonRpc({
 
       case 'ListTaskPushNotificationConfigs': {
         const task = store.getTask(params.taskId);
-        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
-          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        if (!task) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
+        }
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
+        if (!canCallerMutateTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: caller cannot access push configs for this task.' } });
         }
         return replyJson(200, {
           jsonrpc: '2.0',
@@ -429,8 +558,14 @@ export async function handleA2AJsonRpc({
 
       case 'DeleteTaskPushNotificationConfig': {
         const task = store.getTask(params.taskId);
-        if (task && !canCallerAccessTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
-          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: task belongs to a different owner.' } });
+        if (!task) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found.' } });
+        }
+        if (fixedTargetAgent && task.toAgent !== fixedTargetAgent) {
+          return replyJson(404, { jsonrpc: '2.0', id, error: { code: -32001, message: 'Task not found for this agent.' } });
+        }
+        if (!canCallerMutateTask({ store, caller, task, enforceOwnerIsolation: effectiveOwnerIsolation })) {
+          return replyJson(403, { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: caller cannot delete push configs for this task.' } });
         }
         store.deletePushConfig(params.taskId, params.id);
         return replyJson(200, { jsonrpc: '2.0', id, result: {} });
@@ -444,7 +579,24 @@ export async function handleA2AJsonRpc({
         });
     }
   } catch (err) {
-    return replyJson(err.httpStatus || 500, {
+    const rawStatus = typeof err?.httpStatus === 'number' ? err.httpStatus : NaN;
+    const isClientError = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 500;
+    if (!isClientError) {
+      const traceId = crypto.randomBytes(6).toString('hex');
+      if (process.env.NODE_ENV !== 'test') {
+        console.error(`[A2A] Internal error traceId=${traceId}:`, err);
+      }
+      return replyJson(500, {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: 'Internal server error',
+          data: { traceId }
+        }
+      });
+    }
+    return replyJson(rawStatus, {
       jsonrpc: '2.0',
       id,
       error: {
@@ -459,7 +611,11 @@ export async function handleA2AJsonRpc({
   }
 }
 
-export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
+export function streamTaskAsSse({ req, res, store, taskId, rpcId = null, callerAgentId = null, maxStreamMs = 240_000 }) {
+  if (res.writableEnded || res.writableFinished || res.destroyed || req.socket?.destroyed) {
+    return;
+  }
+  const effectiveMaxStreamMs = Math.max(200, Math.min(240_000, Number(maxStreamMs) || 240_000));
   res.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache, no-transform',
@@ -468,27 +624,49 @@ export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
   });
 
   let cleaned = false;
+  let backpressured = false;
   let heartbeat = null;
+  let rotationTimer = null;
+  const onResDrain = () => { backpressured = false; };
   const onEvent = (streamResponse) => {
-    if (!writeFrame(streamResponse)) return;
+    const wrote = writeFrame(streamResponse);
     const st = streamResponse?.statusUpdate?.status?.state;
     if (st && (TERMINAL_STATES.has(st) || INTERRUPTED_STATES.has(st))) {
       cleanup();
-      if (!res.writableEnded && !res.destroyed) res.end();
+      if (!res.writableEnded && !res.destroyed) {
+        if (wrote) res.end();
+        else res.destroy();
+      }
     }
+  };
+  const onRevoked = (revokedId) => {
+    if (!callerAgentId || revokedId !== callerAgentId) return;
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  };
+  const onDrain = () => {
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) res.end();
   };
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
     if (heartbeat) clearInterval(heartbeat);
+    if (rotationTimer) clearTimeout(rotationTimer);
     store.off(`task:${taskId}`, onEvent);
+    store.off('agent:revoked', onRevoked);
+    store.off('drain', onDrain);
+    res.off('drain', onResDrain);
     req.off('close', cleanup);
+    req.off('aborted', cleanup);
+    req.off('error', cleanup);
     res.off('close', cleanup);
+    res.off('finish', cleanup);
     res.off('error', cleanup);
   };
 
   const writeFrame = (streamResponse) => {
-    if (cleaned || res.writableEnded || res.destroyed || res.socket?.destroyed) {
+    if (cleaned || res.writableEnded || res.writableFinished || res.destroyed || res.socket?.destroyed || req.socket?.destroyed) {
       cleanup();
       return false;
     }
@@ -496,7 +674,24 @@ export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
       ? { jsonrpc: '2.0', id: rpcId, result: streamResponse }
       : streamResponse;
     try {
-      res.write(`data: ${JSON.stringify(envelope)}\n\n`);
+      if (res.writableLength > MAX_A2A_SSE_FRAME_BYTES) {
+        cleanup();
+        if (!res.destroyed) res.destroy();
+        return false;
+      }
+      const frame = `data: ${JSON.stringify(envelope)}\n\n`;
+      if (Buffer.byteLength(frame, 'utf8') > MAX_A2A_SSE_FRAME_BYTES) {
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) res.destroy();
+        return false;
+      }
+      const ok = res.write(frame, (err) => {
+        if (err) cleanup();
+      });
+      if (ok === false && !backpressured) {
+        backpressured = true;
+        res.once('drain', onResDrain);
+      }
       return true;
     } catch {
       cleanup();
@@ -506,37 +701,65 @@ export function streamTaskAsSse({ req, res, store, taskId, rpcId = null }) {
 
   const current = store.getTask(taskId);
   if (current) {
-    writeFrame({ task: store.serializeA2ATask(current) });
+    const wrote = writeFrame({ task: store.serializeA2ATask(current) });
+    if (cleaned) return;
     if (TERMINAL_STATES.has(current.status.state) || INTERRUPTED_STATES.has(current.status.state)) {
       cleanup();
-      if (!res.writableEnded && !res.destroyed) res.end();
+      if (!res.writableEnded && !res.destroyed) {
+        if (wrote) res.end();
+        else res.destroy();
+      }
       return;
     }
   }
+  if (cleaned) return;
 
   heartbeat = setInterval(() => {
-    if (cleaned || res.writableEnded || res.destroyed || res.socket?.destroyed) {
+    if (cleaned || res.writableEnded || res.writableFinished || res.destroyed || res.socket?.destroyed || req.socket?.destroyed) {
       cleanup();
       return;
     }
+    if (backpressured || res.writableLength > MAX_A2A_SSE_FRAME_BYTES) {
+      cleanup();
+      if (!res.destroyed) res.destroy();
+      return;
+    }
     try {
-      res.write(': heartbeat\n\n');
+      const ok = res.write(': heartbeat\n\n');
+      if (ok === false && !backpressured) {
+        backpressured = true;
+        res.once('drain', onResDrain);
+      }
     } catch {
       cleanup();
     }
   }, 15000);
   heartbeat.unref?.();
 
+  rotationTimer = setTimeout(() => {
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  }, effectiveMaxStreamMs);
+  rotationTimer.unref?.();
+
   store.on(`task:${taskId}`, onEvent);
+  store.on('agent:revoked', onRevoked);
+  store.on('drain', onDrain);
   req.on('close', cleanup);
+  req.on('aborted', cleanup);
+  req.on('error', cleanup);
   res.on('close', cleanup);
+  res.on('finish', cleanup);
   res.on('error', cleanup);
 }
 
 export function resolveCallerIdentity(req, trust, fallbackId = 'external-client', store = null) {
   const auth = req.headers.authorization;
-  if (auth && auth.startsWith('Bearer ')) {
-    const token = auth.slice(7).trim();
+  if (typeof auth === 'string' && /^bearer\s+/i.test(auth.trim())) {
+    const token = parseBearerToken(auth);
+    if (!token) {
+      return { error: 'Invalid bearer token: missing token value.' };
+    }
     if (isAgentBearerToken(token) && store?.verifyAgentBearerToken) {
       const opaque = store.verifyAgentBearerToken(token);
       if (!opaque.valid) {
@@ -545,6 +768,7 @@ export function resolveCallerIdentity(req, trust, fallbackId = 'external-client'
       return {
         agentId: opaque.agentId,
         ownerUid: opaque.ownerUid || 'local-operator',
+        instanceId: opaque.agent?.instanceId || null,
         authMethod: 'verified-bearer',
         tokenType: 'opaque'
       };
@@ -553,13 +777,30 @@ export function resolveCallerIdentity(req, trust, fallbackId = 'external-client'
     if (!verified.valid) {
       return { error: `Invalid bearer token: ${verified.reason}` };
     }
-    const agent = store?.getAgent?.(verified.claims.sub);
-    if (agent?.revoked) {
-      return { error: 'Agent token has been revoked.' };
+    if (store?.getAgent) {
+      const agent = store.getAgent(verified.claims.sub);
+      if (!agent || agent.revoked) {
+        return { error: 'Agent token has been revoked or agent no longer exists.' };
+      }
+      const expectedTv = Number.isInteger(agent.tokenVersion) ? agent.tokenVersion : 0;
+      const claimTv = Number.isInteger(verified.tokenVersion)
+        ? verified.tokenVersion
+        : (Number.isInteger(verified.claims?.tv) ? verified.claims.tv : null);
+      if (claimTv !== expectedTv) {
+        return { error: 'Agent token version is invalid or revoked.' };
+      }
+      return {
+        agentId: verified.claims.sub,
+        ownerUid: agent.ownerUid || 'local-operator',
+        instanceId: agent.instanceId || null,
+        claims: verified.claims,
+        authMethod: 'verified-bearer',
+        tokenType: 'jwt'
+      };
     }
     return {
       agentId: verified.claims.sub,
-      ownerUid: agent?.ownerUid || 'local-operator',
+      ownerUid: 'local-operator',
       claims: verified.claims,
       authMethod: 'verified-bearer',
       tokenType: 'jwt'

@@ -332,8 +332,16 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
     ? Math.max(0, maxTurns - turnCount)
     : null;
   const messageId = a2aTask.metadata?.replyMessageId || a2aTask.metadata?.messageId || null;
-  const approvalReceipt = a2aTask.metadata?.approvalReceipt || null;
-  const approvedByHuman = Boolean(a2aTask.metadata?.approvedByHuman || approvalReceipt?.decision === 'approved');
+  const hasTopLevelReceipt = Object.hasOwn(a2aTask, 'approvalReceipt');
+  const rawReceipt = hasTopLevelReceipt ? a2aTask.approvalReceipt : a2aTask.metadata?.approvalReceipt;
+  const rawReceiptProto = rawReceipt && typeof rawReceipt === 'object' && !Array.isArray(rawReceipt)
+    ? Object.getPrototypeOf(rawReceipt)
+    : undefined;
+  const isPlainReceipt =
+    (rawReceiptProto === Object.prototype || rawReceiptProto === null) &&
+    Object.prototype.hasOwnProperty.call(rawReceipt, 'decision');
+  const approvalReceipt = isPlainReceipt ? rawReceipt : null;
+  const approvedByHuman = Boolean(approvalReceipt?.decision === 'approved');
 
   const base = {
     ...(includeResultType ? { resultType: 'complete' } : {}),
@@ -405,7 +413,10 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
   }
 
   if (mcpStatus === 'input_required') {
-    const isWebApproval = Boolean(a2aTask.metadata?.pendingApproval);
+    const meta = a2aTask.metadata;
+    const metaProto = meta && typeof meta === 'object' ? Object.getPrototypeOf(meta) : null;
+    const isPlainMeta = Boolean(meta && typeof meta === 'object' && !Array.isArray(meta) && (metaProto === Object.prototype || metaProto === null));
+    const isWebApproval = Boolean(isPlainMeta && Object.hasOwn(meta, 'pendingApproval') && meta.pendingApproval);
     const roomUrl = baseUrl
       ? `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(a2aTask.contextId)}`
       : `#room/${encodeURIComponent(a2aTask.contextId)}`;
@@ -450,11 +461,27 @@ export function formatSep2663Task(a2aTask, { baseUrl = '', includeResultType = t
  * subscription IDs, enforces finite TTLs, performs delivery-time auth re-checks,
  * sends signed `terminated` envelopes on revocation, and delivers signed event POSTs.
  */
+const MAX_SUBS_PER_AGENT = 16;
+const MAX_CONCURRENT_REPLAYS = 5;
+const MAX_FAILURES = 5;
+const MAX_RECENT_FAILURES = 1000;
+const MAX_RECENT_FAILURES_PER_AGENT = 32;
+const MAX_REPLAY_QUEUE = 250;
+const MAX_REPLAY_QUEUE_PER_AGENT = 32;
+const MAX_REPLAY_QUEUE_PER_SUB = 16;
+const MAX_SSE_FRAME_BYTES = 1024 * 1024;
+
 export class McpWebhookManager {
-  constructor({ store, allowLoopback = process.env.NODE_ENV === 'test' } = {}) {
+  constructor({ store, allowLoopback = process.env.NODE_ENV === 'test', timeoutMs = 8000 } = {}) {
     this.store = store;
     this.allowLoopback = Boolean(allowLoopback);
-    this.subscriptions = new Map(); // subKey -> sub record
+    this.timeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+    this.subscriptions = new Map(); // agentId -> Map<subKey, sub record>
+    this._activeReplays = 0;
+    this._inFlightByKey = new Map(); // "${agentId}\0${key}" -> in-flight delivery count (replay + live)
+    this._recentFailures = new Map(); // "${agentId}\0${key}" -> { agentId, failureCount, lastError, failedSince, expiresAtMs }
+    this._replayQueue = [];
+    this._stopped = false;
     this.onInboxAny = ({ agentId, item }) => {
       this.dispatchMatching(agentId, item);
     };
@@ -473,7 +500,250 @@ export class McpWebhookManager {
     return `sub_${crypto.createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 16)}`;
   }
 
+  _inFlightKey(agentId, key) {
+    return `${agentId}\0${key}`;
+  }
+
+  _getInFlightCount(agentId, key) {
+    return this._inFlightByKey.get(this._inFlightKey(agentId, key)) || 0;
+  }
+
+  _incInFlight(agentId, key) {
+    const k = this._inFlightKey(agentId, key);
+    this._inFlightByKey.set(k, (this._inFlightByKey.get(k) || 0) + 1);
+  }
+
+  _decInFlight(agentId, key) {
+    const k = this._inFlightKey(agentId, key);
+    const current = this._inFlightByKey.get(k) || 0;
+    if (current <= 1) {
+      this._inFlightByKey.delete(k);
+    } else {
+      this._inFlightByKey.set(k, current - 1);
+    }
+  }
+
+  _recordRecentFailure(agentId, key, failureCount, lastError, failedSince, expiresAtMs, now = Date.now()) {
+    if (this._stopped || !(failureCount > 0) || !(expiresAtMs > now)) return;
+    const k = this._inFlightKey(agentId, key);
+    const existing = this._recentFailures.get(k);
+    const validPrev = existing && existing.expiresAtMs > now ? existing : null;
+    if (validPrev) {
+      const mergedCount = Math.min(MAX_FAILURES, Math.max(validPrev.failureCount, failureCount));
+      const mergedExp = Math.max(validPrev.expiresAtMs, expiresAtMs);
+      const mergedSince = validPrev.failedSince || failedSince || new Date(now).toISOString();
+      const mergedError = lastError || validPrev.lastError || null;
+      this._recentFailures.delete(k);
+      this._recentFailures.set(k, {
+        agentId,
+        failureCount: mergedCount,
+        lastError: mergedError,
+        failedSince: mergedSince,
+        expiresAtMs: mergedExp
+      });
+      return;
+    }
+    if (existing) {
+      this._recentFailures.delete(k);
+    }
+    let agentCount = 0;
+    for (const [ek, entry] of this._recentFailures.entries()) {
+      if (!(entry.expiresAtMs > now)) {
+        this._recentFailures.delete(ek);
+      } else if (entry.agentId === agentId) {
+        agentCount += 1;
+      }
+    }
+    const incomingIsTombstone = failureCount >= MAX_FAILURES;
+    if (!incomingIsTombstone) {
+      if (agentCount >= MAX_RECENT_FAILURES_PER_AGENT) {
+        let hasAgentNonTombstone = false;
+        for (const [, entry] of this._recentFailures.entries()) {
+          if (entry.agentId === agentId && entry.failureCount < MAX_FAILURES) {
+            hasAgentNonTombstone = true;
+            break;
+          }
+        }
+        if (!hasAgentNonTombstone) return;
+      }
+      if (this._recentFailures.size >= MAX_RECENT_FAILURES) {
+        let hasGlobalNonTombstone = false;
+        for (const [, entry] of this._recentFailures.entries()) {
+          if (entry.failureCount < MAX_FAILURES) {
+            hasGlobalNonTombstone = true;
+            break;
+          }
+        }
+        if (!hasGlobalNonTombstone) return;
+      }
+    }
+    while (agentCount >= MAX_RECENT_FAILURES_PER_AGENT) {
+      let victimKey = undefined;
+      let oldestAgentKey = undefined;
+      for (const [ek, entry] of this._recentFailures.entries()) {
+        if (entry.agentId !== agentId) continue;
+        if (oldestAgentKey === undefined) oldestAgentKey = ek;
+        if (entry.failureCount < MAX_FAILURES) {
+          victimKey = ek;
+          break;
+        }
+      }
+      if (victimKey === undefined && !incomingIsTombstone) return;
+      const evictKey = victimKey !== undefined ? victimKey : oldestAgentKey;
+      if (evictKey === undefined) break;
+      this._recentFailures.delete(evictKey);
+      agentCount -= 1;
+    }
+    while (this._recentFailures.size >= MAX_RECENT_FAILURES) {
+      let victimKey = undefined;
+      let oldestKey = undefined;
+      for (const [ek, entry] of this._recentFailures.entries()) {
+        if (oldestKey === undefined) oldestKey = ek;
+        if (entry.failureCount < MAX_FAILURES) {
+          victimKey = ek;
+          break;
+        }
+      }
+      if (victimKey === undefined && !incomingIsTombstone) return;
+      const evictKey = victimKey !== undefined ? victimKey : oldestKey;
+      if (evictKey === undefined) break;
+      this._recentFailures.delete(evictKey);
+    }
+    this._recentFailures.set(k, {
+      agentId,
+      failureCount: Math.min(MAX_FAILURES, failureCount),
+      lastError: lastError ?? null,
+      failedSince: failedSince || new Date(now).toISOString(),
+      expiresAtMs
+    });
+  }
+
+  _pruneQueueForSub(agentId, key, sub = null) {
+    this._replayQueue = this._replayQueue.filter(
+      (entry) => !(entry.agentId === agentId && entry.subKey === key && (!sub || entry.sub === sub))
+    );
+  }
+
+  _pruneAgentExpired(agentId, agentMap, now = Date.now()) {
+    if (!agentMap) return;
+    const agent = this.store.getAgent(agentId);
+    const currentTv = Number.isInteger(agent?.tokenVersion) ? agent.tokenVersion : 0;
+    for (const [key, sub] of agentMap.entries()) {
+      const expired = !(sub.expiresAtMs > now);
+      const staleIdentity =
+        !agent ||
+        agent.revoked ||
+        (sub.agentRef && agent !== sub.agentRef) ||
+        (Number.isInteger(sub.tokenVersion) && currentTv !== sub.tokenVersion);
+      if (expired || staleIdentity) {
+        if (!expired && sub.failureCount > 0) {
+          this._recordRecentFailure(
+            agentId,
+            key,
+            sub.failureCount,
+            sub.lastError,
+            sub.failedSince,
+            sub.expiresAtMs,
+            now
+          );
+        }
+        sub.active = false;
+        this._pruneQueueForSub(agentId, key);
+        agentMap.delete(key);
+        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+      }
+    }
+    if (agentMap.size === 0) {
+      this.subscriptions.delete(agentId);
+    }
+  }
+
+  _isReplaySubDeliverable(sub, now = Date.now()) {
+    if (this._stopped || !sub?.active || !(sub.expiresAtMs > now)) return false;
+    const agent = this.store.getAgent(sub.agentId);
+    if (!agent || agent.revoked) return false;
+    if (sub.agentRef && agent !== sub.agentRef) return false;
+    if (Number.isInteger(sub.tokenVersion)) {
+      const currentTv = Number.isInteger(agent.tokenVersion) ? agent.tokenVersion : 0;
+      if (currentTv !== sub.tokenVersion) return false;
+    }
+    return true;
+  }
+
+  _pumpReplayQueue() {
+    let idx = 0;
+    const now = Date.now();
+    while (this._activeReplays < MAX_CONCURRENT_REPLAYS && idx < this._replayQueue.length) {
+      const entry = this._replayQueue[idx];
+      const sub = entry?.sub;
+      if (!sub || !this._isReplaySubDeliverable(sub, now)) {
+        this._replayQueue.splice(idx, 1);
+        continue;
+      }
+      const inFlight = this._getInFlightCount(entry.agentId, entry.subKey);
+      if ((sub.failureCount + inFlight) >= MAX_FAILURES) {
+        idx += 1;
+        continue;
+      }
+      this._replayQueue.splice(idx, 1);
+      this._activeReplays += 1;
+      this._incInFlight(entry.agentId, entry.subKey);
+      Promise.resolve()
+        .then(() => entry.run())
+        .catch(() => {})
+        .finally(() => {
+          this._activeReplays = Math.max(0, this._activeReplays - 1);
+          this._decInFlight(entry.agentId, entry.subKey);
+          this._pumpReplayQueue();
+        });
+    }
+  }
+
+  _scheduleReplay(sub, ev) {
+    if (!this._isReplaySubDeliverable(sub)) return { queued: false, truncated: false };
+    const inFlight = this._getInFlightCount(sub.agentId, sub.key);
+    const canLaunchNow =
+      this._activeReplays < MAX_CONCURRENT_REPLAYS &&
+      (sub.failureCount + inFlight) < MAX_FAILURES;
+    if (!canLaunchNow) {
+      let agentQueued = 0;
+      let subQueued = 0;
+      for (let i = 0; i < this._replayQueue.length; i += 1) {
+        const entry = this._replayQueue[i];
+        if (entry?.agentId === sub.agentId) {
+          agentQueued += 1;
+          if (entry.subKey === sub.key) subQueued += 1;
+        }
+      }
+      if (
+        subQueued >= MAX_REPLAY_QUEUE_PER_SUB ||
+        agentQueued >= MAX_REPLAY_QUEUE_PER_AGENT ||
+        this._replayQueue.length >= MAX_REPLAY_QUEUE
+      ) {
+        sub.replayTruncated = true;
+        return { queued: false, truncated: true };
+      }
+    }
+    this._replayQueue.push({
+      agentId: sub.agentId,
+      subKey: sub.key,
+      sub,
+      run: () => {
+        if (!this._isReplaySubDeliverable(sub)) return undefined;
+        return this.deliverToSub(sub, ev, { inFlightReserved: true });
+      }
+    });
+    this._pumpReplayQueue();
+    return { queued: true, truncated: false };
+  }
+
   async subscribe({ principal, agentId, name, args = {}, delivery = {}, cursor = null, maxAgeMs = null, ttlMs = undefined }) {
+    if (this._stopped) {
+      const err = new Error('Webhook manager stopped.');
+      err.code = -32000;
+      err.httpStatus = 503;
+      throw err;
+    }
     if (!principal || principal === 'anonymous') {
       const err = new Error('Forbidden: events/subscribe requires an authenticated principal.');
       err.code = MCP_EVENTS_ERROR_CODES.FORBIDDEN;
@@ -494,12 +764,35 @@ export class McpWebhookManager {
       err.httpStatus = 400;
       throw err;
     }
+    const preAgent = this.store.getAgent(agentId);
+    const preTokenVersion = Number.isInteger(preAgent?.tokenVersion) ? preAgent.tokenVersion : 0;
+    if (!preAgent || preAgent.revoked) {
+      const err = new Error('Agent credentials revoked.');
+      err.code = -32001;
+      err.httpStatus = 401;
+      throw err;
+    }
     try {
       await assertSafeOutboundUrl(url, { allowLoopback: this.allowLoopback });
     } catch (ssrfErr) {
       const err = new Error(`Invalid webhook callback URL: ${ssrfErr.message}`);
       err.code = -32602;
       err.httpStatus = 400;
+      throw err;
+    }
+
+    if (this._stopped) {
+      const err = new Error('Webhook manager stopped.');
+      err.code = -32000;
+      err.httpStatus = 503;
+      throw err;
+    }
+    const currentAgent = this.store.getAgent(agentId);
+    const currentTokenVersion = Number.isInteger(currentAgent?.tokenVersion) ? currentAgent.tokenVersion : 0;
+    if (!currentAgent || currentAgent.revoked || currentAgent !== preAgent || currentTokenVersion !== preTokenVersion) {
+      const err = new Error('Agent credentials revoked.');
+      err.code = -32001;
+      err.httpStatus = 401;
       throw err;
     }
 
@@ -511,59 +804,113 @@ export class McpWebhookManager {
       throw err;
     }
 
+    const now = Date.now();
     const minTtl = 60_000;
     const maxTtl = 86_400_000;
     const defaultTtl = 3_600_000;
     const requestedTtl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) ? ttlMs : defaultTtl;
     const grantedTtl = Math.max(minTtl, Math.min(maxTtl, Math.floor(requestedTtl)));
-    const expiresAtMs = Date.now() + grantedTtl;
+    const expiresAtMs = now + grantedTtl;
     const refreshBefore = new Date(expiresAtMs).toISOString();
 
     const key = this.deriveKey({ principal, url, name, args });
     const id = this.deriveId(key);
-    const existing = this.subscriptions.get(key);
+    let agentMap = this.subscriptions.get(agentId);
+    if (agentMap) {
+      this._pruneAgentExpired(agentId, agentMap, now);
+      agentMap = this.subscriptions.get(agentId);
+    }
+    const existing = agentMap?.get(key) || null;
+    if (!existing && agentMap && agentMap.size >= MAX_SUBS_PER_AGENT) {
+      const err = new Error(`Too many webhook subscriptions for agent '${agentId}' (max ${MAX_SUBS_PER_AGENT}).`);
+      err.code = MCP_EVENTS_ERROR_CODES.RESOURCE_EXHAUSTED;
+      err.httpStatus = 429;
+      throw err;
+    }
+    if (!agentMap) {
+      agentMap = new Map();
+      this.subscriptions.set(agentId, agentMap);
+    }
     const roomFilter = args?.room || args?.roomId || args?.contextId || null;
-
-    const sub = {
-      id,
-      key,
-      principal,
-      agentId,
-      name,
-      args: args || {},
-      url,
-      secretBytes: secretCheck.keyBytes,
-      prevSecretBytes: existing?.secretBytes && !existing.secretBytes.equals(secretCheck.keyBytes)
-        ? existing.secretBytes
-        : null,
-      expiresAtMs,
-      refreshBefore,
-      active: true,
-      lastDeliveryAt: existing?.lastDeliveryAt || null,
-      lastError: existing?.lastError || null,
-      failedSince: existing?.failedSince || null,
-      failureCount: 0
-    };
     const fromAgentFilter = args?.fromAgent || args?.from || null;
-    this.subscriptions.set(key, sub);
-    this.store.registerEventSubscription?.(agentId, {
-      id: sub.id,
-      mode: 'webhook',
-      eventName: name,
-      roomFilter,
-      fromAgentFilter,
-      expiresAtMs
-    });
+    let sub;
+    if (existing && existing.expiresAtMs > now) {
+      sub = existing;
+      const preserveTombstone = existing.active === false;
+      if (!preserveTombstone) {
+        sub.expiresAtMs = sub.failureCount > 0 ? Math.max(sub.expiresAtMs, expiresAtMs) : expiresAtMs;
+        sub.refreshBefore = new Date(sub.expiresAtMs).toISOString();
+        sub.principal = principal;
+        sub.args = args || {};
+        if (!sub.secretBytes?.equals?.(secretCheck.keyBytes)) {
+          sub.prevSecretBytes = sub.secretBytes;
+          sub.secretBytes = secretCheck.keyBytes;
+        }
+      }
+    } else {
+      sub = {
+        id,
+        key,
+        principal,
+        agentId,
+        agentRef: currentAgent,
+        tokenVersion: currentTokenVersion,
+        name,
+        args: args || {},
+        url,
+        secretBytes: secretCheck.keyBytes,
+        prevSecretBytes: null,
+        expiresAtMs,
+        refreshBefore,
+        active: true,
+        lastDeliveryAt: null,
+        lastError: null,
+        failedSince: null,
+        failureCount: 0
+      };
+      const failKey = this._inFlightKey(agentId, key);
+      const prevFail = this._recentFailures.get(failKey);
+      if (prevFail && prevFail.expiresAtMs > now) {
+        this._recentFailures.delete(failKey);
+        this._recentFailures.set(failKey, prevFail);
+        sub.failureCount = prevFail.failureCount;
+        sub.lastError = prevFail.lastError;
+        sub.failedSince = prevFail.failedSince;
+        sub.expiresAtMs = prevFail.failureCount >= MAX_FAILURES
+          ? prevFail.expiresAtMs
+          : Math.max(sub.expiresAtMs, prevFail.expiresAtMs);
+        sub.refreshBefore = new Date(sub.expiresAtMs).toISOString();
+        if (prevFail.failureCount >= MAX_FAILURES) {
+          sub.active = false;
+        }
+      } else if (prevFail) {
+        this._recentFailures.delete(failKey);
+      }
+      agentMap.set(key, sub);
+    }
+    if (sub.active) {
+      this.store.registerEventSubscription?.(agentId, {
+        id: sub.id,
+        mode: 'webhook',
+        eventName: name,
+        roomFilter,
+        fromAgentFilter,
+        expiresAtMs: sub.expiresAtMs
+      });
+    }
 
     let watermark = this.store.getInboxCursor(agentId);
     let truncated = false;
-    if (cursor !== null && cursor !== undefined) {
+    if (sub.active && cursor !== null && cursor !== undefined) {
       const replay = this.store.pollInboxEvents(agentId, { cursor, eventType: name, maxEvents: 50 });
       truncated = replay.truncated;
       watermark = replay.cursor || watermark;
       const toReplay = replay.events.filter((ev) => matchesEventFilter(ev, { eventName: name, args, maxAgeMs }));
       for (const ev of toReplay) {
-        this.deliverToSub(sub, ev).catch(() => {});
+        const scheduled = this._scheduleReplay(sub, ev);
+        if (scheduled?.truncated) {
+          truncated = true;
+        }
       }
     }
 
@@ -591,42 +938,109 @@ export class McpWebhookManager {
     }
     const url = typeof delivery?.url === 'string' ? delivery.url.trim() : '';
     const key = this.deriveKey({ principal, url, name, args });
-    const existing = this.subscriptions.get(key);
-    const removed = this.subscriptions.delete(key);
+    let existing = null;
+    let removed = false;
+    let resolvedAgentId = agentId;
+    const now = Date.now();
+    if (agentId && this.subscriptions.has(agentId)) {
+      this._pruneAgentExpired(agentId, this.subscriptions.get(agentId), now);
+      const agentMap = this.subscriptions.get(agentId);
+      if (agentMap) {
+        existing = agentMap.get(key) || null;
+        if (existing && existing.active === false && existing.expiresAtMs > now) {
+          return { resultType: 'complete', removed: false };
+        }
+        removed = agentMap.delete(key);
+        if (agentMap.size === 0) this.subscriptions.delete(agentId);
+      }
+    } else if (!agentId) {
+      for (const [aid, rawAgentMap] of Array.from(this.subscriptions.entries())) {
+        this._pruneAgentExpired(aid, rawAgentMap, now);
+        const agentMap = this.subscriptions.get(aid);
+        if (!agentMap) continue;
+        if (agentMap.has(key)) {
+          existing = agentMap.get(key);
+          if (existing && existing.active === false && existing.expiresAtMs > now) {
+            return { resultType: 'complete', removed: false };
+          }
+          resolvedAgentId = aid;
+          removed = agentMap.delete(key);
+          if (agentMap.size === 0) this.subscriptions.delete(aid);
+          break;
+        }
+      }
+    }
     if (existing) {
-      this.store.unregisterEventSubscription?.(existing.agentId || agentId, existing.id);
+      if (removed) {
+        const wasActive = existing.active === true;
+        existing.active = false;
+        const targetAgentId = existing.agentId || resolvedAgentId;
+        if (wasActive && existing.expiresAtMs > now) {
+          existing._unsubscribed = true;
+          if (existing.failureCount > 0) {
+            this._recordRecentFailure(
+              targetAgentId,
+              key,
+              existing.failureCount,
+              existing.lastError,
+              existing.failedSince,
+              existing.expiresAtMs,
+              now
+            );
+          }
+        }
+        this._pruneQueueForSub(targetAgentId, key);
+      }
+      this.store.unregisterEventSubscription?.(existing.agentId || resolvedAgentId, existing.id);
     }
     return { resultType: 'complete', removed };
   }
 
   async terminateForAgent(agentId, reason = 'Agent credentials revoked.') {
-    for (const [key, sub] of this.subscriptions.entries()) {
-      if (sub.agentId !== agentId) continue;
-      this.subscriptions.delete(key);
+    this._replayQueue = this._replayQueue.filter((entry) => entry.agentId !== agentId);
+    const agentMap = this.subscriptions.get(agentId);
+    if (!agentMap) return;
+    this.subscriptions.delete(agentId);
+    const now = Date.now();
+    const posts = [];
+    for (const [key, sub] of agentMap.entries()) {
+      if (sub.expiresAtMs > now && (sub.active ? sub.failureCount > 0 : sub.failureCount >= MAX_FAILURES)) {
+        this._recordRecentFailure(
+          agentId,
+          key,
+          sub.failureCount,
+          sub.lastError,
+          sub.failedSince,
+          sub.expiresAtMs,
+          now
+        );
+      }
       this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
-      await this.postSignedPayload(sub, {
-        type: 'terminated',
-        subscriptionId: sub.id,
-        error: { code: MCP_EVENTS_ERROR_CODES.FORBIDDEN, message: reason }
-      }).catch(() => {});
+      if (sub.active === false) continue;
+      sub.active = false;
+      if (!(sub.expiresAtMs > now)) continue;
+      posts.push(
+        this.postSignedPayload(sub, {
+          type: 'terminated',
+          subscriptionId: sub.id,
+          error: { code: MCP_EVENTS_ERROR_CODES.FORBIDDEN, message: reason }
+        }).then((r) => r?.body?.cancel?.().catch?.(() => {})).catch(() => {})
+      );
+    }
+    if (posts.length > 0) {
+      await Promise.allSettled(posts);
     }
   }
 
   dispatchMatching(agentId, item) {
+    const agentMap = this.subscriptions.get(agentId);
+    if (!agentMap || agentMap.size === 0) return;
     const now = Date.now();
-    for (const [key, sub] of this.subscriptions.entries()) {
-      if (sub.expiresAtMs <= now) {
-        this.subscriptions.delete(key);
-        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
-        continue;
-      }
-      if (!sub.active || sub.agentId !== agentId) continue;
-      // Delivery-time authorization re-check (SEP-3415 security best practice)
-      const agent = this.store.getAgent(agentId);
-      if (!agent || agent.revoked) {
-        this.terminateForAgent(agentId, 'Agent credentials revoked.').catch(() => {});
-        continue;
-      }
+    this._pruneAgentExpired(agentId, agentMap, now);
+    const liveMap = this.subscriptions.get(agentId);
+    if (!liveMap || liveMap.size === 0) return;
+    for (const sub of liveMap.values()) {
+      if (!sub.active) continue;
       if (!matchesEventFilter(item, { eventName: sub.name, args: sub.args })) continue;
       this.deliverToSub(sub, item).catch(() => {});
     }
@@ -658,65 +1072,173 @@ export class McpWebhookManager {
           'x-mcp-subscription-id': sub.id
         },
         body,
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(this.timeoutMs)
       },
       { allowLoopback: this.allowLoopback }
     );
   }
 
-  async deliverToSub(sub, item) {
+  async deliverToSub(sub, item, { inFlightReserved = false } = {}) {
+    if (!this._isReplaySubDeliverable(sub)) return;
+    if (!inFlightReserved) {
+      if ((sub.failureCount + this._getInFlightCount(sub.agentId, sub.key)) >= MAX_FAILURES) {
+        return;
+      }
+      this._incInFlight(sub.agentId, sub.key);
+    }
+    let res = null;
+    let fetchErr = null;
     try {
-      const res = await this.postSignedPayload(sub, toEventOccurrence(item, { includeCursor: true }));
-      if (res.ok) {
-        sub.lastDeliveryAt = new Date().toISOString();
+      res = await this.postSignedPayload(sub, toEventOccurrence(item, { includeCursor: true }));
+    } catch (err) {
+      fetchErr = err;
+    }
+    try {
+      try {
+        res?.body?.cancel?.()?.catch?.(() => {});
+      } catch {}
+      const now = Date.now();
+      let failureLabel = null;
+      if (fetchErr) {
+        const msg = String(fetchErr?.message || '').toLowerCase();
+        if (fetchErr?.name === 'TimeoutError' || msg.includes('timeout') || msg.includes('aborted')) {
+          failureLabel = 'timeout';
+        } else if (fetchErr?.httpStatus === 400 || /blocked|ssrf|redirect|unsafe|private|metadata|forbidden|must use https/i.test(msg)) {
+          failureLabel = 'ssrf_blocked';
+        } else if (msg.includes('tls') || msg.includes('cert') || msg.includes('ssl')) {
+          failureLabel = 'tls_error';
+        } else {
+          failureLabel = 'connection_refused';
+        }
+      } else if (!res?.ok) {
+        failureLabel = res?.status >= 500 ? 'http_5xx' : 'http_4xx';
+      }
+      if (!this._isReplaySubDeliverable(sub, now)) {
+        if (!this._stopped && failureLabel && sub._unsubscribed && sub.expiresAtMs > now) {
+          const agent = this.store.getAgent(sub.agentId);
+          const currentTokenVersion = Number.isInteger(agent?.tokenVersion) ? agent.tokenVersion : 0;
+          if (agent && !agent.revoked && agent === sub.agentRef && currentTokenVersion === sub.tokenVersion) {
+            const currentSub = this.subscriptions.get(sub.agentId)?.get(sub.key);
+            if (currentSub && currentSub !== sub && currentSub.active && currentSub.expiresAtMs > now) {
+              const prevExpiresAtMs = currentSub.expiresAtMs;
+              currentSub.expiresAtMs = Math.max(currentSub.expiresAtMs, sub.expiresAtMs);
+              currentSub.refreshBefore = new Date(currentSub.expiresAtMs).toISOString();
+              currentSub.failureCount += 1;
+              currentSub.lastError = failureLabel;
+              if (!currentSub.failedSince) currentSub.failedSince = new Date(now).toISOString();
+              if (currentSub.failureCount >= MAX_FAILURES) {
+                currentSub.active = false;
+                this._pruneQueueForSub(currentSub.agentId, currentSub.key);
+                this.store.unregisterEventSubscription?.(currentSub.agentId, currentSub.id);
+                this._recordRecentFailure(
+                  currentSub.agentId,
+                  currentSub.key,
+                  MAX_FAILURES,
+                  currentSub.lastError,
+                  currentSub.failedSince,
+                  currentSub.expiresAtMs,
+                  now
+                );
+              } else if (currentSub.expiresAtMs > prevExpiresAtMs) {
+                const roomFilter = currentSub.args?.room || currentSub.args?.roomId || currentSub.args?.contextId || null;
+                const fromAgentFilter = currentSub.args?.fromAgent || currentSub.args?.from || null;
+                this.store.registerEventSubscription?.(currentSub.agentId, {
+                  id: currentSub.id,
+                  mode: 'webhook',
+                  eventName: currentSub.name,
+                  roomFilter,
+                  fromAgentFilter,
+                  expiresAtMs: currentSub.expiresAtMs
+                });
+              }
+            } else if (currentSub && currentSub !== sub && currentSub.active === false && sub.expiresAtMs > currentSub.expiresAtMs) {
+              currentSub.expiresAtMs = sub.expiresAtMs;
+              currentSub.refreshBefore = new Date(currentSub.expiresAtMs).toISOString();
+              this._recordRecentFailure(
+                currentSub.agentId,
+                currentSub.key,
+                Math.min(MAX_FAILURES, Math.max(currentSub.failureCount || 0, 1)),
+                currentSub.lastError || failureLabel,
+                currentSub.failedSince || new Date(now).toISOString(),
+                currentSub.expiresAtMs,
+                now
+              );
+            } else if (!currentSub || !(currentSub.expiresAtMs > now)) {
+              const k = this._inFlightKey(sub.agentId, sub.key);
+              const prev = this._recentFailures.get(k);
+              const validPrev = prev && prev.expiresAtMs > now ? prev : null;
+              const nextCount = Math.min(MAX_FAILURES, (validPrev ? validPrev.failureCount : 0) + 1);
+              const failedSince = validPrev ? (validPrev.failedSince || new Date(now).toISOString()) : new Date(now).toISOString();
+              const expiresAtMs = validPrev ? Math.max(validPrev.expiresAtMs, sub.expiresAtMs) : sub.expiresAtMs;
+              this._recordRecentFailure(sub.agentId, sub.key, nextCount, failureLabel, failedSince, expiresAtMs, now);
+            }
+          }
+        }
+        return;
+      }
+      if (failureLabel) {
+        sub.failureCount += 1;
+        sub.lastError = failureLabel;
+        if (!sub.failedSince) sub.failedSince = new Date(now).toISOString();
+        if (sub.failureCount >= MAX_FAILURES) {
+          sub.active = false;
+          this._pruneQueueForSub(sub.agentId, sub.key);
+          if (this.subscriptions.get(sub.agentId)?.get(sub.key) === sub) {
+            this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+          }
+          this._recordRecentFailure(
+            sub.agentId,
+            sub.key,
+            MAX_FAILURES,
+            sub.lastError,
+            sub.failedSince,
+            sub.expiresAtMs,
+            now
+          );
+        }
+      } else {
+        sub.lastDeliveryAt = new Date(now).toISOString();
         sub.lastError = null;
         sub.failedSince = null;
         sub.failureCount = 0;
+        this._recentFailures.delete(this._inFlightKey(sub.agentId, sub.key));
         if (item?.type === 'agent.message.received') {
-          if (item?.data?.taskId) {
-            this.store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
-          }
-          const rId = item?.data?.roomId || item?.data?.contextId;
-          if (rId) {
-            this.store.markRoomTurnDelivered?.(rId, {
-              messageId: item.data.messageId || null,
-              rev: typeof item.data.rev === 'number' ? item.data.rev : null,
-              emit: true
-            });
+          try {
+            if (item?.data?.taskId) {
+              this.store.markTaskDelivered?.(item.data.taskId, { rev: item.data.rev ?? null, emit: true });
+            }
+            const rId = item?.data?.roomId || item?.data?.contextId;
+            if (rId) {
+              this.store.markRoomTurnDelivered?.(rId, {
+                messageId: item.data.messageId || null,
+                rev: typeof item.data.rev === 'number' ? item.data.rev : null,
+                emit: true
+              });
+            }
+          } catch {
+            // Ignore non-HTTP store bookkeeping errors after HTTP 200.
           }
         }
-      } else {
-        sub.failureCount += 1;
-        sub.lastError = res.status >= 500 ? 'http_5xx' : 'http_4xx';
-        if (!sub.failedSince) sub.failedSince = new Date().toISOString();
-        if (sub.failureCount >= 5) {
-          sub.active = false;
-          this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
-        }
       }
-    } catch (err) {
-      sub.failureCount += 1;
-      const msg = String(err?.message || '').toLowerCase();
-      if (err?.name === 'TimeoutError' || msg.includes('timeout') || msg.includes('aborted')) {
-        sub.lastError = 'timeout';
-      } else if (msg.includes('tls') || msg.includes('cert') || msg.includes('ssl')) {
-        sub.lastError = 'tls_error';
-      } else {
-        sub.lastError = 'connection_refused';
-      }
-      if (!sub.failedSince) sub.failedSince = new Date().toISOString();
-      if (sub.failureCount >= 5) {
-        sub.active = false;
-        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+    } finally {
+      if (!inFlightReserved) {
+        this._decInFlight(sub.agentId, sub.key);
+        this._pumpReplayQueue();
       }
     }
   }
 
   stopAll() {
-    for (const sub of this.subscriptions.values()) {
-      this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+    this._stopped = true;
+    for (const agentMap of this.subscriptions.values()) {
+      for (const sub of agentMap.values()) {
+        sub.active = false;
+        this.store.unregisterEventSubscription?.(sub.agentId, sub.id);
+      }
     }
+    this._replayQueue.length = 0;
     this.subscriptions.clear();
+    this._recentFailures.clear();
     this.store.off('inbox:any', this.onInboxAny);
     this.store.off('agent:revoked', this.onAgentRevoked);
   }
@@ -747,7 +1269,7 @@ export function streamSep3415Events({
   const grantedHeartbeatMs = Math.max(2000, Math.min(45000, Number(heartbeatMs) || 20000));
   const effectiveMaxStreamMs = Math.max(200, Math.min(240_000, Number(maxStreamMs) || 60_000));
   const subTtlMs = Math.max(grantedHeartbeatMs * 3, 60_000);
-  const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}`;
+  const subKey = `push_${rpcId ?? crypto.randomBytes(6).toString('hex')}_${crypto.randomBytes(4).toString('hex')}`;
   const roomFilter = args?.room || args?.roomId || args?.contextId || null;
   const fromAgentFilter = args?.fromAgent || args?.from || null;
   const subMeta = rpcId !== null && rpcId !== undefined
@@ -842,7 +1364,18 @@ export function streamSep3415Events({
       return false;
     }
     try {
-      const ok = res.write(`data: ${JSON.stringify(obj)}\n\n`, (err) => {
+      if (res.writableLength > MAX_SSE_FRAME_BYTES) {
+        cleanup('backpressure_overflow');
+        if (!res.destroyed) res.destroy();
+        return false;
+      }
+      const frame = `data: ${JSON.stringify(obj)}\n\n`;
+      if (Buffer.byteLength(frame, 'utf8') > MAX_SSE_FRAME_BYTES) {
+        cleanup('frame_too_large');
+        if (!res.writableEnded && !res.destroyed) res.destroy();
+        return false;
+      }
+      const ok = res.write(frame, (err) => {
         if (err) cleanup('write_error');
       });
       if (ok === false && !backpressured) {
@@ -894,6 +1427,7 @@ export function streamSep3415Events({
   };
 
   for (const ev of replayEvents) {
+    if (cleaned) break;
     emitOccurrence(ev);
   }
 
@@ -1025,8 +1559,10 @@ export function streamMcpSubscriptions({
   baseUrl = '',
   canCallerAccessRoom,
   canCallerAccessTaskFn,
+  maxStreamMs = 240_000,
   protocolVersion = '2026-07-28'
 }) {
+  const effectiveMaxStreamMs = Math.max(200, Math.min(240_000, Number(maxStreamMs) || 240_000));
   const requested = params?.notifications && typeof params.notifications === 'object'
     ? params.notifications
     : {};
@@ -1056,7 +1592,12 @@ export function streamMcpSubscriptions({
       if (typeof uri !== 'string') continue;
       const m = /^room:\/\/([^/]+)$/.exec(uri.trim());
       if (!m) continue;
-      const roomId = decodeURIComponent(m[1]);
+      let roomId;
+      try {
+        roomId = decodeURIComponent(m[1]);
+      } catch {
+        continue;
+      }
       const room = store.contexts.get(roomId);
       if (room && canCallerAccessRoom(room, caller.agentId, caller.ownerUid)) {
         subscribedRooms.push({ roomId, uri: `room://${roomId}` });
@@ -1066,11 +1607,13 @@ export function streamMcpSubscriptions({
   }
 
   const subscribedTaskIds = [];
+  const seenTaskIds = new Set();
   if (Array.isArray(requested.taskIds)) {
     for (const tid of requested.taskIds.slice(0, 50)) {
-      if (typeof tid !== 'string') continue;
+      if (typeof tid !== 'string' || seenTaskIds.has(tid)) continue;
       const task = store.getTask(tid);
       if (task && canCallerAccessTaskFn(task)) {
+        seenTaskIds.add(task.id);
         subscribedTaskIds.push(task.id);
       }
     }
@@ -1091,15 +1634,17 @@ export function streamMcpSubscriptions({
 
   const subMeta = { [MCP_SUBSCRIPTION_ID_META_KEY]: rpcId };
   let cleaned = false;
+  let backpressured = false;
   let keepalive = null;
   let rotationTimer = null;
-  let onTaskChanged = null;
+  let onRevoked = null;
   let onDrain = null;
   let onCancel = null;
   const roomHandlers = [];
-  const watchedTasks = new Set(subscribedTaskIds);
+  const taskHandlers = [];
   const reqSock = req.socket || null;
   const resSock = res.socket && res.socket !== reqSock ? res.socket : null;
+  const onResDrain = () => { backpressured = false; };
 
   const cleanup = () => {
     if (cleaned) return;
@@ -1109,11 +1654,13 @@ export function streamMcpSubscriptions({
     for (const { eventName, handler } of roomHandlers) {
       store.off(eventName, handler);
     }
-    if (watchedTasks.size > 0 && onTaskChanged) {
-      store.off('task:changed', onTaskChanged);
+    for (const { eventName, handler } of taskHandlers) {
+      store.off(eventName, handler);
     }
+    if (onRevoked) store.off('agent:revoked', onRevoked);
     if (onDrain) store.off('drain', onDrain);
     if (onCancel) store.off('stream:cancel', onCancel);
+    res.off('drain', onResDrain);
     res.off('close', cleanup);
     res.off('error', cleanup);
     res.off('finish', cleanup);
@@ -1129,9 +1676,24 @@ export function streamMcpSubscriptions({
       return false;
     }
     try {
-      res.write(`data: ${JSON.stringify(obj)}\n\n`, (err) => {
+      if (res.writableLength > MAX_SSE_FRAME_BYTES) {
+        cleanup();
+        if (!res.destroyed) res.destroy();
+        return false;
+      }
+      const frame = `data: ${JSON.stringify(obj)}\n\n`;
+      if (Buffer.byteLength(frame, 'utf8') > MAX_SSE_FRAME_BYTES) {
+        cleanup();
+        if (!res.writableEnded && !res.destroyed) res.destroy();
+        return false;
+      }
+      const ok = res.write(frame, (err) => {
         if (err) cleanup();
       });
+      if (ok === false && !backpressured) {
+        backpressured = true;
+        res.once('drain', onResDrain);
+      }
       return true;
     } catch {
       cleanup();
@@ -1166,29 +1728,33 @@ export function streamMcpSubscriptions({
     roomHandlers.push({ eventName: `room:${roomId}`, handler });
   }
 
-  onTaskChanged = (task) => {
-    if (!task || !watchedTasks.has(task.id)) return;
-    const serialized = store.serializeA2ATask(task);
-    const room = store.contexts.get(task.contextId) || null;
-    const detailed = formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: false, room });
-    const wrote = writeFrame({
-      jsonrpc: '2.0',
-      method: 'notifications/tasks',
-      params: {
-        _meta: subMeta,
-        ...detailed
-      }
-    });
-    if (wrote && task.status?.state === TASK_STATE.COMPLETED && caller.agentId === task.fromAgent) {
-      store.markRoomTurnDelivered?.(task.contextId, {
-        messageId: task.metadata?.replyMessageId || null,
-        rev: typeof task.metadata?.replyRoomRev === 'number' ? task.metadata.replyRoomRev : null,
-        emit: false
+  for (const tid of subscribedTaskIds) {
+    const eventName = `task:${tid}`;
+    const handler = (evt) => {
+      if (!evt?.statusUpdate) return;
+      const task = store.getTask(tid);
+      if (!task) return;
+      const serialized = store.serializeA2ATask(task);
+      const room = store.contexts.get(task.contextId) || null;
+      const detailed = formatSep2663Task({ ...serialized, createdAt: task.createdAt }, { baseUrl, includeResultType: false, room });
+      const wrote = writeFrame({
+        jsonrpc: '2.0',
+        method: 'notifications/tasks',
+        params: {
+          _meta: subMeta,
+          ...detailed
+        }
       });
-    }
-  };
-  if (watchedTasks.size > 0) {
-    store.on('task:changed', onTaskChanged);
+      if (wrote && task.status?.state === TASK_STATE.COMPLETED && caller.agentId === task.fromAgent) {
+        store.markRoomTurnDelivered?.(task.contextId, {
+          messageId: task.metadata?.replyMessageId || null,
+          rev: typeof task.metadata?.replyRoomRev === 'number' ? task.metadata.replyRoomRev : null,
+          emit: false
+        });
+      }
+    };
+    store.on(eventName, handler);
+    taskHandlers.push({ eventName, handler });
   }
 
   keepalive = setInterval(() => {
@@ -1196,8 +1762,17 @@ export function streamMcpSubscriptions({
       cleanup();
       return;
     }
+    if (backpressured || res.writableLength > MAX_SSE_FRAME_BYTES) {
+      cleanup();
+      if (!res.destroyed) res.destroy();
+      return;
+    }
     try {
-      res.write(': keepalive\n\n');
+      const ok = res.write(': keepalive\n\n');
+      if (ok === false && !backpressured) {
+        backpressured = true;
+        res.once('drain', onResDrain);
+      }
     } catch {
       cleanup();
     }
@@ -1218,7 +1793,7 @@ export function streamMcpSubscriptions({
     }
     cleanup();
     if (!res.writableEnded && !res.destroyed) res.end();
-  }, 240_000);
+  }, effectiveMaxStreamMs);
   rotationTimer.unref?.();
 
   onCancel = (payload) => {
@@ -1231,6 +1806,32 @@ export function streamMcpSubscriptions({
       cleanup();
       if (!res.writableEnded && !res.destroyed) res.end();
     }
+  };
+
+  onRevoked = (revokedId) => {
+    if (revokedId !== caller.agentId) return;
+    if (!res.writableEnded && !res.destroyed) {
+      writeFrame({
+        jsonrpc: '2.0',
+        method: 'notifications/events/terminated',
+        params: {
+          error: { code: MCP_EVENTS_ERROR_CODES.FORBIDDEN, message: 'Agent credentials revoked.' },
+          ...(subMeta ? { _meta: subMeta } : {})
+        }
+      });
+      if (rpcId !== null && rpcId !== undefined) {
+        writeFrame({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: {
+            resultType: 'complete',
+            _meta: withServerInfoMeta(subMeta)
+          }
+        });
+      }
+    }
+    cleanup();
+    if (!res.writableEnded && !res.destroyed) res.end();
   };
 
   onDrain = () => {
@@ -1248,6 +1849,7 @@ export function streamMcpSubscriptions({
     if (!res.writableEnded && !res.destroyed) res.end();
   };
 
+  store.on('agent:revoked', onRevoked);
   store.on('drain', onDrain);
   store.on('stream:cancel', onCancel);
   res.on('close', cleanup);

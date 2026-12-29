@@ -22,6 +22,7 @@ import {
   analyzeBriefConstraints,
   appendRoomEvent,
   applyBoardOps,
+  briefForbidsExtending,
   coerceBriefText,
   ensureRoomFields,
   findMissedHumanInterventions,
@@ -35,9 +36,13 @@ import {
 } from './rooms.js';
 import {
   formatSecretBlockMessage,
-  sanitizeLabel,
-  scanTextForSecrets
+  sanitizeLabel
 } from './security.js';
+import { scanValueFailClosed } from './router.js';
+import {
+  signExtendTurnsState,
+  verifyExtendTurnsState
+} from './crypto.js';
 import {
   MCP_CLIENT_INFO_META_KEY,
   MCP_EVENTS_CATALOG,
@@ -58,7 +63,7 @@ export const MCP_PROTOCOL_VERSION = '2026-07-28';
 export const SUPPORTED_MCP_VERSIONS = ['2026-07-28'];
 
 /**
- * OpenTalkback v4.0.1 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
+ * OpenTalkback v4.1.0 Pure Event-Driven 5-Tool MCP 2026-07-28 Surface.
  * Zero pull-polling (`wait` removed — use SEP-3415 Events `events/stream` / `events/subscribe` / `events/poll`,
  * `subscriptions/listen`, SEP-2663 Tasks, and MRTR Elicitation).
  */
@@ -201,7 +206,7 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         room: { type: 'string', description: 'Room ID to read. Omit to list your enriched openRooms.' },
-        joinCode: { type: 'string', description: 'Optional 4-character Room invite code to join a cross-owner Room.' },
+        joinCode: { type: 'string', description: 'Optional 8-character Room invite code to join a cross-owner Room.' },
         fromRevision: { type: 'integer', minimum: 0, description: 'Return only events strictly newer than this revision.' },
         attachmentId: { type: 'string', description: 'Read bytes of a pinned Room attachment (requires `room`).' },
         rangeStart: { type: 'integer', minimum: 0, description: 'Optional start character offset when reading an attachment.' },
@@ -306,7 +311,7 @@ const MCP_PROMPTS = [
     title: 'Join OpenTalkback Room',
     description: 'Read and join an OpenTalkback Room (optionally with an invite code) using event-driven SEP-3415 subscriptions.',
     arguments: [
-      { name: 'code', description: 'Optional 4-character Room invite code or Room ID.', required: false }
+      { name: 'code', description: 'Optional 8-character Room invite code or Room ID.', required: false }
     ]
   },
   {
@@ -438,7 +443,9 @@ function validateStreamableHttpHeaders(req, body) {
     }
     const sourceKey = MCP_NAME_SOURCE_FIELD[body.method];
     if (sourceKey) {
-      const bodyTarget = params?.[sourceKey];
+      const bodyTarget = sourceKey === 'taskId'
+        ? (params?.taskId || params?.id)
+        : params?.[sourceKey];
       if (typeof bodyTarget === 'string' && decoded.value !== bodyTarget) {
         return headerMismatchError(
           body?.id,
@@ -607,6 +614,23 @@ function resolveMcpCaller({ req, url, params = {}, store, trust, requireMcpAuth 
   };
 }
 
+function safeDecodeUriPart(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function isMcpClientExtendEnabled() {
+  const raw = process.env.ALLOW_MCP_CLIENT_EXTEND;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  return !(process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE));
+}
+
+const MAX_MCP_BATCH_SIZE = 20;
+
 export async function handleMcpRequest({
   body,
   req,
@@ -628,25 +652,77 @@ export async function handleMcpRequest({
         error: { code: -32600, message: 'Empty JSON-RPC batch.' }
       }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
     }
-    const allNotifications = body.every((item) => item && item.id === undefined);
-    if (allNotifications) {
+    if (body.length > MAX_MCP_BATCH_SIZE) {
+      return sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: `JSON-RPC batch exceeds maximum size of ${MAX_MCP_BATCH_SIZE}.` }
+      }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
+    }
+    const isValidJsonRpcItem = (item) => Boolean(
+      item && typeof item === 'object' && !Array.isArray(item) && item.jsonrpc === '2.0' && typeof item.method === 'string'
+    );
+    const hasStreamingInBatch = body.some((item) => item && typeof item === 'object' && !Array.isArray(item) && (item.method === 'events/stream' || item.method === 'subscriptions/listen'));
+    if (!hasStreamingInBatch && body.every((item) => isValidJsonRpcItem(item) && item.id === undefined)) {
+      for (const item of body) {
+        const itemVersion = extractRequestedProtocolVersion(req, item.params);
+        const headerErr = validateStreamableHttpHeaders(req, item);
+        if (headerErr) {
+          logMcpDiagnostic({ method: item.method, requestedVersion: itemVersion, status: headerErr.status, errorCode: -32020 });
+          return sendJson(res, headerErr.status, headerErr.payload, headerErr.headers);
+        }
+        if (itemVersion && itemVersion !== MCP_PROTOCOL_VERSION) {
+          const errOut = unsupportedVersionError(null, itemVersion);
+          logMcpDiagnostic({ method: item.method, requestedVersion: itemVersion, status: errOut.status, errorCode: -32022 });
+          return sendJson(res, errOut.status, errOut.payload, errOut.headers);
+        }
+      }
       res.writeHead(202, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
       res.end();
       return;
     }
     const responses = [];
     for (const item of body) {
-      if (item && item.id === undefined) continue;
+      if (!isValidJsonRpcItem(item)) {
+        responses.push({
+          jsonrpc: '2.0',
+          id: item && typeof item === 'object' && !Array.isArray(item) && item.id !== undefined ? item.id : null,
+          error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request item.' }
+        });
+        continue;
+      }
+      if (item.method === 'events/stream' || item.method === 'subscriptions/listen') {
+        responses.push({
+          jsonrpc: '2.0',
+          id: item.id ?? null,
+          error: { code: -32600, message: `Streaming method '${item.method}' is not allowed inside a JSON-RPC batch.` }
+        });
+        continue;
+      }
+      if (item.id === undefined) continue;
+      const itemStartedAt = Date.now();
       const single = await processSingleMcpRpc({ body: item, req, store, router, trust, baseUrl, requireMcpAuth, webhookManager });
+      const sc = single.payload?.result?.structuredContent || null;
+      logMcpDiagnostic({
+        method: item.method,
+        requestedVersion: extractRequestedProtocolVersion(req, item.params),
+        status: single.status,
+        errorCode: single.payload?.error?.code ?? null,
+        agentId: single.caller?.agentId || null,
+        tool: item.method === 'tools/call' ? (item.params?.name || null) : null,
+        roomId: sc?.room || item.params?.arguments?.room || null,
+        taskId: sc?.taskId || item.params?.taskId || item.params?.arguments?.taskId || item.params?.arguments?.task_id || null,
+        durationMs: Date.now() - itemStartedAt
+      });
       if (single.payload) responses.push(single.payload);
     }
     return sendJson(res, 200, responses, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
   }
 
-  if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
     return sendJson(res, 400, {
       jsonrpc: '2.0',
-      id: body?.id ?? null,
+      id: body && typeof body === 'object' && !Array.isArray(body) ? (body.id ?? null) : null,
       error: { code: -32600, message: 'Invalid JSON-RPC 2.0 MCP request.' }
     }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
   }
@@ -672,7 +748,16 @@ export async function handleMcpRequest({
   // JSON-RPC notifications (no id) -> 202 Accepted (with immediate stream cancel eviction)
   if (body.id === undefined) {
     if (body.method === 'notifications/cancelled' && body.params?.requestId !== undefined) {
-      const url = new URL(req.url, baseUrl);
+      let url;
+      try {
+        url = new URL(req.url, baseUrl);
+      } catch {
+        return sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Malformed request URL.' }
+        }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
+      }
       const caller = resolveMcpCaller({ req, url, params: body.params || {}, store, trust, requireMcpAuth });
       if (!caller.error && caller.agentId) {
         store.emit('stream:cancel', { agentId: caller.agentId, requestId: body.params.requestId });
@@ -685,7 +770,16 @@ export async function handleMcpRequest({
 
   // Long-lived SSE streams under MCP 2026-07-28: SEP-3415 `events/stream` & Core `subscriptions/listen`
   if (body.method === 'events/stream' || body.method === 'subscriptions/listen') {
-    const url = new URL(req.url, baseUrl);
+    let url;
+    try {
+      url = new URL(req.url, baseUrl);
+    } catch {
+      return sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: body.id,
+        error: { code: -32600, message: 'Malformed request URL.' }
+      }, { 'mcp-protocol-version': MCP_PROTOCOL_VERSION });
+    }
     const params = body.params || {};
     const caller = resolveMcpCaller({ req, url, params, store, trust, requireMcpAuth });
     if (caller.error) {
@@ -770,8 +864,9 @@ export async function handleMcpRequest({
       params,
       rpcId: body.id,
       baseUrl,
-      canCallerAccessRoom: (room, agentId, ownerUid) => canCallerAccessRoom(room, agentId, ownerUid),
+      canCallerAccessRoom: (room, agentId, ownerUid) => canCallerAccessRoom(room, agentId, ownerUid, store, caller.authMethod),
       canCallerAccessTaskFn: (task) => canCallerAccessTaskForMcp(caller, task, store),
+      ...(eventStreamMaxMs !== undefined ? { maxStreamMs: eventStreamMaxMs } : {}),
       protocolVersion: MCP_PROTOCOL_VERSION
     });
   }
@@ -785,14 +880,13 @@ export async function handleMcpRequest({
   try {
     const outcome = await processSingleMcpRpc({ body, req, store, router, trust, baseUrl, signal: ac.signal, requireMcpAuth, webhookManager });
     if (res.writableEnded || ac.signal.aborted) return;
-    const callerHint = resolveCallerIdentity(req, trust, null, store);
     const sc = outcome.payload?.result?.structuredContent || null;
     logMcpDiagnostic({
       method: body.method,
       requestedVersion,
       status: outcome.status,
       errorCode: outcome.payload?.error?.code ?? null,
-      agentId: callerHint?.agentId || null,
+      agentId: outcome.caller?.agentId || null,
       tool: body.method === 'tools/call' ? (body.params?.name || null) : null,
       roomId: sc?.room || body.params?.arguments?.room || null,
       taskId: sc?.taskId || body.params?.taskId || body.params?.arguments?.taskId || body.params?.arguments?.task_id || null,
@@ -821,7 +915,16 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
     return unsupportedVersionError(id, requestedVersion);
   }
 
-  const url = new URL(req.url, baseUrl);
+  let url;
+  try {
+    url = new URL(req.url, baseUrl);
+  } catch {
+    return {
+      status: 400,
+      headers: responseHeaders,
+      payload: { jsonrpc: '2.0', id, error: { code: -32600, message: 'Malformed request URL.' } }
+    };
+  }
   const caller = resolveMcpCaller({ req, url, params, store, trust, requireMcpAuth });
   if (caller.error) {
     const status = caller.status || 401;
@@ -1016,7 +1119,15 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
 
         const roomStateMatch = typeof uri === 'string' ? /^room:\/\/([^/]+)$/.exec(uri) : null;
         if (roomStateMatch) {
-          const roomId = decodeURIComponent(roomStateMatch[1]);
+          const roomId = safeDecodeUriPart(roomStateMatch[1]);
+          if (roomId === null) {
+            return {
+              status: 400,
+              headers: responseHeaders,
+              caller,
+              payload: { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid percent-encoding in room URI.' } }
+            };
+          }
           const room = store.contexts.get(roomId);
           if (!room) {
             return {
@@ -1025,7 +1136,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               payload: { jsonrpc: '2.0', id, error: { code: -32002, message: `Room '${roomId}' not found.` } }
             };
           }
-          if (!canCallerAccessRoom(room, caller.agentId, caller.ownerUid)) {
+          if (!canCallerAccessRoom(room, caller.agentId, caller.ownerUid, store, caller.authMethod)) {
             return {
               status: 403,
               headers: responseHeaders,
@@ -1033,8 +1144,14 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             };
           }
           const prevSeenRevision = room.agentSeenRevision?.[caller.agentId] || 0;
-          markInboundRoomTasksRead(store, room, caller.agentId, { prevSeenRevision });
-          recordAgentSeenRevision(store, room, caller.agentId, room.revision);
+          markInboundRoomTasksRead(store, room, caller.agentId, {
+            prevSeenRevision,
+            callerOwnerUid: caller.ownerUid,
+            callerInstanceId: caller.instanceId || null
+          });
+          if (Array.isArray(room.participants) && room.participants.includes(caller.agentId)) {
+            recordAgentSeenRevision(store, room, caller.agentId, room.revision);
+          }
           const fullSnapshot = serializeRoomForUi(store, room);
           const compactTasks = (fullSnapshot.tasks || []).map((t) => ({
             id: t.id,
@@ -1084,8 +1201,16 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
 
         const roomAttMatch = typeof uri === 'string' ? /^room:\/\/([^/]+)\/attachments\/([^/]+)$/.exec(uri) : null;
         if (roomAttMatch) {
-          const roomId = decodeURIComponent(roomAttMatch[1]);
-          const attId = decodeURIComponent(roomAttMatch[2]);
+          const roomId = safeDecodeUriPart(roomAttMatch[1]);
+          const attId = safeDecodeUriPart(roomAttMatch[2]);
+          if (roomId === null || attId === null) {
+            return {
+              status: 400,
+              headers: responseHeaders,
+              caller,
+              payload: { jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid percent-encoding in room attachment URI.' } }
+            };
+          }
           const room = store.contexts.get(roomId);
           if (!room) {
             return {
@@ -1094,7 +1219,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
               payload: { jsonrpc: '2.0', id, error: { code: -32002, message: `Room '${roomId}' not found.` } }
             };
           }
-          if (!canCallerAccessRoom(room, caller.agentId, caller.ownerUid)) {
+          if (!canCallerAccessRoom(room, caller.agentId, caller.ownerUid, store, caller.authMethod)) {
             return {
               status: 403,
               headers: responseHeaders,
@@ -1215,11 +1340,13 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           rpcParams: params,
           callerAgentId: caller.agentId,
           callerOwnerUid: caller.ownerUid,
+          callerInstanceId: caller.instanceId || null,
           callerAuth: caller.authMethod,
           baseUrl,
           signal,
           store,
-          router
+          router,
+          trust
         });
 
         // MCP 2026-07-28 MRTR `input_required` (e.g. inline turn-limit elicitation)
@@ -1227,6 +1354,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
           return {
             status: 200,
             headers: responseHeaders,
+            caller,
             payload: { jsonrpc: '2.0', id, result: finalizeResult(result) }
           };
         }
@@ -1281,6 +1409,7 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         return {
           status: 200,
           headers: responseHeaders,
+          caller,
           payload: { jsonrpc: '2.0', id, result: finalizeResult(result) }
         };
       }
@@ -1298,7 +1427,9 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         let resolvedTask = task;
         if (task.metadata?.supersededByTaskId) {
           const followUp = store.getTask(task.metadata.supersededByTaskId);
-          if (followUp) resolvedTask = followUp;
+          if (followUp && canCallerAccessTaskForMcp(caller, followUp, store)) {
+            resolvedTask = followUp;
+          }
         }
         if (
           resolvedTask.metadata?.remoteTaskId &&
@@ -1381,10 +1512,18 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
       }
 
       case 'tasks/list': {
-        const tasks = store.listTasks({ agentId: caller.agentId, limit: params.limit || 25 });
+        const rawLimit = Number(params.limit || 25);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 25;
+        const tasks = store.listTasks({
+          agentId: caller.agentId,
+          ownerUid: caller.ownerUid,
+          canAccessTask: (t) => canCallerAccessTaskForMcp(caller, t, store),
+          limit
+        });
         return {
           status: 200,
           headers: responseHeaders,
+          caller,
           payload: {
             jsonrpc: '2.0',
             id,
@@ -1407,6 +1546,41 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
             headers: responseHeaders,
             payload: { jsonrpc: '2.0', id, error: { code: -32602, message: 'Task not found.' } }
           };
+        }
+        const isolated = Boolean(
+          store?.enforceOwnerIsolation ||
+          store?.operatorAuth?.enabled ||
+          (caller.ownerUid && caller.ownerUid !== 'local-operator')
+        );
+        const matchesSide = typeof store?.doesAgentMatchTaskSide === 'function'
+          ? (store.doesAgentMatchTaskSide(caller, existing, 'from') || store.doesAgentMatchTaskSide(caller, existing, 'to'))
+          : Boolean(caller.agentId && (existing.fromAgent === caller.agentId || existing.toAgent === caller.agentId));
+        const isVerifiedAgent = caller.authMethod === 'verified-bearer' || caller.authMethod === 'agent-token';
+        const isTaskParticipant = Boolean(
+          caller.agentId &&
+          (!isolated || caller.authMethod === 'verified-bearer') &&
+          matchesSide
+        );
+        if ((isolated || isVerifiedAgent) && !isTaskParticipant) {
+          return {
+            status: 403,
+            headers: responseHeaders,
+            payload: { jsonrpc: '2.0', id, error: { code: -32003, message: 'Forbidden: only task participants can cancel this task.' } }
+          };
+        }
+        if (params.reason !== undefined) {
+          const reasonSecretHit = checkObjectSecrets({ reason: params.reason });
+          if (reasonSecretHit) {
+            return {
+              status: 422,
+              headers: responseHeaders,
+              payload: {
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32022, message: formatSecretBlockMessage(reasonSecretHit.matches, 'the peer') }
+              }
+            };
+          }
         }
         await router.cancelTask(existing.id, params.reason);
         return {
@@ -1539,16 +1713,27 @@ async function processSingleMcpRpc({ body, req, store, router, trust, baseUrl, s
         };
     }
   } catch (err) {
+    const rawStatus = typeof err?.httpStatus === 'number' ? err.httpStatus : NaN;
+    const isClientError = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 500;
+    const isServerError = !isClientError;
+    let traceId = null;
+    if (isServerError) {
+      traceId = crypto.randomBytes(6).toString('hex');
+      if (process.env.NODE_ENV !== 'test') {
+        console.error(`[MCP] Internal error traceId=${traceId}:`, err);
+      }
+    }
     return {
-      status: err.httpStatus || 400,
+      status: isServerError ? 500 : rawStatus,
       headers: responseHeaders,
+      caller,
       payload: {
         jsonrpc: '2.0',
         id,
         error: {
-          code: err.code || -32000,
-          message: err.message,
-          ...(err.data ? { data: err.data } : {})
+          code: isServerError ? -32603 : (err.code || -32000),
+          message: isServerError ? 'Internal server error' : err.message,
+          ...(isServerError ? { data: { traceId } } : (err.data ? { data: err.data } : {}))
         }
       }
     };
@@ -1643,19 +1828,64 @@ function buildMcpPrompt(name, args, { store, caller, baseUrl }) {
   return null;
 }
 
-function canCallerAccessRoom(room, callerAgentId, callerOwnerUid) {
+function canCallerAccessRoom(room, callerAgentId, callerOwnerUid, store = null, callerAuth = null) {
   if (!room) return false;
-  if (Array.isArray(room.participants) && room.participants.includes(callerAgentId)) return true;
-  if (!room.ownerUid || room.ownerUid === 'local-operator') return true;
-  if (callerOwnerUid && room.ownerUid === callerOwnerUid) return true;
-  return false;
+  const isolated = Boolean(store?.enforceOwnerIsolation || store?.operatorAuth?.enabled);
+  if (isolated && callerAuth !== 'verified-bearer') {
+    return false;
+  }
+  if (callerAgentId && Array.isArray(room.participants) && room.participants.includes(callerAgentId)) {
+    return true;
+  }
+  if (!isolated) {
+    return true;
+  }
+  if (!room.ownerUid) {
+    return false;
+  }
+  if (room.ownerUid === 'local-operator') {
+    // Under multi-tenant operatorAuth, never expose local-operator rooms to non-participants.
+    // Under single-tenant token-auth (authEnabled: false, requireMcpAuth: true), allow verified same-account agents.
+    return Boolean(!store?.operatorAuth?.enabled && callerAuth === 'verified-bearer' && callerOwnerUid === 'local-operator');
+  }
+  return Boolean(callerOwnerUid && callerOwnerUid !== 'local-operator' && room.ownerUid === callerOwnerUid);
 }
 
 function canCallerAccessTaskForMcp(caller, task, store) {
-  if (!task) return false;
-  if (task.fromAgent === caller.agentId || task.toAgent === caller.agentId) return true;
+  if (!task || !caller) return false;
+  const isolated = Boolean(
+    store?.enforceOwnerIsolation ||
+    store?.operatorAuth?.enabled ||
+    (caller.ownerUid && caller.ownerUid !== 'local-operator')
+  );
+  if (isolated && caller.authMethod !== 'verified-bearer') {
+    return false;
+  }
+  const matchesTaskSide = typeof store?.doesAgentMatchTaskSide === 'function'
+    ? (store.doesAgentMatchTaskSide(caller, task, 'from') || store.doesAgentMatchTaskSide(caller, task, 'to'))
+    : Boolean(caller.agentId && (task.fromAgent === caller.agentId || task.toAgent === caller.agentId));
+  if (matchesTaskSide) {
+    return true;
+  }
+  if (
+    caller.authMethod === 'verified-bearer' &&
+    caller.agentId &&
+    (caller.agentId === task.fromAgent || caller.agentId === task.toAgent)
+  ) {
+    return false;
+  }
   const room = store.contexts.get(task.contextId);
-  return canCallerAccessRoom(room, caller.agentId, caller.ownerUid);
+  if (room) {
+    return canCallerAccessRoom(room, caller.agentId, caller.ownerUid, store, caller.authMethod);
+  }
+  if (!isolated) return true;
+  return Boolean(
+    task.ownerUid &&
+    task.ownerUid !== 'local-operator' &&
+    caller.ownerUid &&
+    caller.ownerUid !== 'local-operator' &&
+    task.ownerUid === caller.ownerUid
+  );
 }
 
 function toolResult(text, structuredContent = {}, { isError = false, uiMeta = null } = {}) {
@@ -1688,16 +1918,37 @@ function validateToolArguments(toolDef, args) {
       return `Missing required argument '${reqKey}' for ${toolDef.name}.`;
     }
   }
+  if (typeof args.message === 'string' && args.message.length > 262_144) {
+    return 'message exceeds maximum length of 262144 characters.';
+  }
+  if (Array.isArray(args.boardOps) && args.boardOps.length > 100) {
+    return 'boardOps exceeds maximum of 100 items.';
+  }
+  if (Array.isArray(args.attachments) && args.attachments.length > 50) {
+    return 'attachments exceeds maximum of 50 items.';
+  }
+  if (Array.isArray(args.brief?.attachments) && args.brief.attachments.length > 50) {
+    return 'brief.attachments exceeds maximum of 50 items.';
+  }
+  if (Array.isArray(args.artifact?.files) && args.artifact.files.length > 50) {
+    return 'artifact.files exceeds maximum of 50 items.';
+  }
+  if (Array.isArray(args.artifact?.checks) && args.artifact.checks.length > 100) {
+    return 'artifact.checks exceeds maximum of 100 items.';
+  }
+  if (Array.isArray(args.artifact?.actions) && args.artifact.actions.length > 100) {
+    return 'artifact.actions exceeds maximum of 100 items.';
+  }
   return null;
 }
 
-function checkTextSecrets(texts) {
-  for (const t of texts) {
-    if (typeof t !== 'string' || !t) continue;
-    const hit = scanTextForSecrets(t);
-    if (hit?.blocked) return hit;
-  }
-  return null;
+function checkObjectSecrets(value) {
+  const hit = scanValueFailClosed(value);
+  if (!hit?.blocked) return null;
+  return {
+    blocked: true,
+    matches: [{ kind: hit.label || hit.rule || 'secret credential', line: hit.line || 1 }]
+  };
 }
 
 /**
@@ -1705,18 +1956,37 @@ function checkTextSecrets(texts) {
  * the Room (via `read_room` or `resources/read`), WITHOUT prematurely marking them `working`.
  * Transitioning to `working` requires an explicit progress signal (`send({ kind: "progress" })`).
  */
-function markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision = null, minRevExclusive = 0 } = {}) {
+function markInboundRoomTasksRead(
+  store,
+  room,
+  callerAgentId,
+  { prevSeenRevision = null, minRevExclusive = 0, callerOwnerUid = undefined, callerInstanceId = undefined } = {}
+) {
   if (!room || !callerAgentId || callerAgentId === 'mcp-client') return;
-  for (const raw of store.tasks.values()) {
+  const callerRef = {
+    id: callerAgentId,
+    ...(callerOwnerUid !== undefined ? { ownerUid: callerOwnerUid } : {}),
+    ...(callerInstanceId !== undefined ? { instanceId: callerInstanceId } : {})
+  };
+  const roomTasks = typeof store.getTasksForRoom === 'function'
+    ? store.getTasksForRoom(room.id)
+    : Array.from(store.tasks.values());
+  for (const raw of roomTasks) {
     const task = store.checkTaskExpiration(raw);
     if (!task) continue;
     if (task.contextId !== room.id || task.toAgent !== callerAgentId) continue;
+    if (typeof store?.doesAgentMatchTaskSide === 'function' && !store.doesAgentMatchTaskSide(callerRef, task, 'to')) continue;
     if (task.status.state !== TASK_STATE.SUBMITTED) continue;
     if (task.pendingApproval) continue;
     if (minRevExclusive > 0 && typeof task.metadata?.roomRev === 'number' && task.metadata.roomRev <= minRevExclusive) continue;
     store.markTaskRead(task.id, { rev: room.revision, emit: true });
   }
-  store.markInboundRoomTurnsRead?.(room, callerAgentId, { prevSeenRevision, minRevExclusive });
+  store.markInboundRoomTurnsRead?.(room, callerAgentId, {
+    prevSeenRevision,
+    minRevExclusive,
+    ...(callerOwnerUid !== undefined ? { ownerUid: callerOwnerUid } : {}),
+    ...(callerInstanceId !== undefined ? { instanceId: callerInstanceId } : {})
+  });
 }
 
 function buildTurnGuidance(room, openBoardItemsCount, { baseUrl = '' } = {}) {
@@ -1727,7 +1997,7 @@ function buildTurnGuidance(room, openBoardItemsCount, { baseUrl = '' } = {}) {
     return { turnCount, maxTurns, turnsRemaining, turnWarning: null, closeHint: null };
   }
   const { forbidsClosing, forbidsExtending } = analyzeBriefConstraints(room.brief);
-  const canExtendTurns = !turnExtensionBlocker(room);
+  const canExtendTurns = isMcpClientExtendEnabled() && !forbidsExtending && !turnExtensionBlocker(room);
   const origin = String(baseUrl || '').replace(/\/$/, '');
   const studioUrl = origin ? `${origin}/#room/${encodeURIComponent(room.id)}` : `#room/${encodeURIComponent(room.id)}`;
   let turnWarning = null;
@@ -1787,9 +2057,12 @@ function buildPeerNudge(room, targetAgentId, targetSerialized, { fromAgent = nul
   };
 }
 
-function buildTurnLimitElicitation(room) {
+function buildTurnLimitElicitation(room, { callerAgentId, trust } = {}) {
   const turnCount = room.turnCount ?? 0;
   const maxTurns = room.maxTurns ?? 12;
+  const requestState = trust?.signingSecret
+    ? signExtendTurnsState({ roomId: room.id, turnCount, maxTurns, callerAgentId }, trust.signingSecret)
+    : undefined;
   return {
     resultType: 'input_required',
     inputRequests: {
@@ -1814,11 +2087,11 @@ function buildTurnLimitElicitation(room) {
         }
       }
     },
-    requestState: `ob_ext:${room.id}:${turnCount}:${maxTurns}`
+    ...(requestState ? { requestState } : {})
   };
 }
 
-async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, callerOwnerUid, callerAuth, baseUrl, store, router }) {
+async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, callerOwnerUid, callerInstanceId = null, callerAuth, baseUrl, store, router, trust }) {
   if (REMOVED_LEGACY_TOOLS[name]) {
     return toolResult(REMOVED_LEGACY_TOOLS[name], { status: 'tool_removed', tool: name }, { isError: true });
   }
@@ -1834,7 +2107,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
   }
 
   if (name === 'list_agents') {
-    const all = store.listAgents({ provider: args.provider || null });
+    const all = store.listAgents({ ownerUid: callerOwnerUid, provider: args.provider || null });
     const visible = all.filter((a) =>
       a.id === callerAgentId || store.canAgentAccessPeer(callerAgentId, a.id, { callerOwnerUid })
     );
@@ -1951,13 +2224,19 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
   if (name === 'read_room') {
     const workspaceSetup = store.getWorkspaceSetup?.() || null;
     if (args.joinCode) {
-      const joined = store.joinRoomByInviteCode(args.joinCode, callerAgentId);
+      const joined = store.joinRoomByInviteCode(args.joinCode, callerAgentId, { roomId: args.room || null });
       if (!joined) {
         return toolResult(`Invalid or expired Room invite code '${args.joinCode}'.`, { status: 'invalid_invite_code' }, { isError: true });
       }
       const prevSeenRevision = joined.agentSeenRevision?.[callerAgentId] || 0;
-      markInboundRoomTasksRead(store, joined, callerAgentId, { prevSeenRevision });
-      recordAgentSeenRevision(store, joined, callerAgentId, joined.revision);
+      markInboundRoomTasksRead(store, joined, callerAgentId, {
+        prevSeenRevision,
+        callerOwnerUid,
+        callerInstanceId
+      });
+      if (Array.isArray(joined.participants) && joined.participants.includes(callerAgentId)) {
+        recordAgentSeenRevision(store, joined, callerAgentId, joined.revision);
+      }
       const snap = serializeRoomForUi(store, joined);
       const guidance = buildTurnGuidance(joined, snap.openBoardItems.length, { baseUrl });
       return toolResult(
@@ -2003,7 +2282,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     if (!room) {
       return toolResult(`Room '${args.room}' not found.`, { status: 'not_found', room: args.room }, { isError: true });
     }
-    if (!canCallerAccessRoom(room, callerAgentId, callerOwnerUid)) {
+    if (!canCallerAccessRoom(room, callerAgentId, callerOwnerUid, store, callerAuth)) {
       return toolResult('Forbidden: you do not have access to this Room.', { status: 'forbidden', room: args.room }, { isError: true });
     }
 
@@ -2033,10 +2312,22 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     const fromRev = typeof args.fromRevision === 'number' ? args.fromRevision : 0;
     const prevSeenRevision = room.agentSeenRevision?.[callerAgentId] || 0;
     if (fromRev <= prevSeenRevision) {
-      markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision, minRevExclusive: 0 });
-      recordAgentSeenRevision(store, room, callerAgentId, room.revision);
+      markInboundRoomTasksRead(store, room, callerAgentId, {
+        prevSeenRevision,
+        minRevExclusive: 0,
+        callerOwnerUid,
+        callerInstanceId
+      });
+      if (Array.isArray(room.participants) && room.participants.includes(callerAgentId)) {
+        recordAgentSeenRevision(store, room, callerAgentId, room.revision);
+      }
     } else {
-      markInboundRoomTasksRead(store, room, callerAgentId, { prevSeenRevision, minRevExclusive: fromRev });
+      markInboundRoomTasksRead(store, room, callerAgentId, {
+        prevSeenRevision,
+        minRevExclusive: fromRev,
+        callerOwnerUid,
+        callerInstanceId
+      });
     }
     const snap = serializeRoomForUi(store, room);
     const roomSummary = store.summarizeRoomForAgent(room, callerAgentId, { baseUrl });
@@ -2093,16 +2384,15 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
   }
 
   if (name === 'send') {
-    const secretHit = checkTextSecrets([
-      args.message,
-      coerceBriefText(args.brief?.goal),
-      coerceBriefText(args.brief?.done_when),
-      coerceBriefText(args.brief?.known),
-      coerceBriefText(args.brief?.constraints),
-      ...(args.brief?.attachments || []).map((a) => `${a.summary || ''}\n${a.content || ''}`),
-      ...(args.attachments || []).map((a) => `${a.summary || ''}\n${a.content || ''}`),
-      ...(args.boardOps || []).map((o) => o.text || '')
-    ]);
+    const secretHit = checkObjectSecrets({
+      message: args.message,
+      brief: args.brief,
+      attachments: args.attachments,
+      boardOps: args.boardOps,
+      contextRequest: args.contextRequest,
+      skill: args.skill,
+      requestId: args.requestId
+    });
     if (secretHit) {
       return toolResult(
         formatSecretBlockMessage(secretHit.matches, args.to || 'the peer'),
@@ -2115,8 +2405,36 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     if (args.room && !existingRoom) {
       return toolResult(`Room '${args.room}' not found.`, { status: 'not_found', room: args.room }, { isError: true });
     }
-    if (existingRoom && !canCallerAccessRoom(existingRoom, callerAgentId, callerOwnerUid)) {
+    if (existingRoom && !canCallerAccessRoom(existingRoom, callerAgentId, callerOwnerUid, store, callerAuth)) {
       return toolResult('Forbidden: you do not have access to this Room.', { status: 'forbidden', room: args.room }, { isError: true });
+    }
+    if (
+      existingRoom &&
+      callerAgentId &&
+      (!Array.isArray(existingRoom.participants) || !existingRoom.participants.includes(callerAgentId))
+    ) {
+      const roomTasks = typeof store.getTasksForRoom === 'function'
+        ? store.getTasksForRoom(existingRoom.id)
+        : [];
+      const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+      const hasMismatchedTask = roomTasks.some((t) => {
+        if (!t || t.contextId !== existingRoom.id) return false;
+        const onFrom = t.fromAgent === callerAgentId;
+        const onTo = t.toAgent === callerAgentId;
+        if (!onFrom && !onTo) return false;
+        if (typeof store.doesAgentMatchTaskSide === 'function') {
+          if (onFrom && !store.doesAgentMatchTaskSide(callerRef, t, 'from')) return true;
+          if (onTo && !store.doesAgentMatchTaskSide(callerRef, t, 'to')) return true;
+        }
+        return false;
+      });
+      if (hasMismatchedTask) {
+        return toolResult(
+          `Forbidden: '${callerAgentId}' cannot rejoin room '${existingRoom.id}' with a different agent identity.`,
+          { status: 'forbidden', room: existingRoom.id },
+          { isError: true }
+        );
+      }
     }
 
     // Non-turn progress heartbeat (explicit signal that caller is actively working)
@@ -2228,7 +2546,9 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       message: preflightMessage,
       contextId: existingRoom?.id || null,
       skill: args.skill || null,
-      clientRequestId: args.requestId || null
+      clientRequestId: args.requestId || null,
+      boardOps: args.boardOps || null,
+      attachments: args.attachments || null
     });
 
     // Handle idempotency hit cleanly with zero duplicate turns
@@ -2265,12 +2585,67 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       }
     }
 
-    // Handle turn-limit pause-and-ask via MCP 2026-07-28 MRTR Elicitation (when supported)
+    // Handle turn-limit pause-and-ask via MCP 2026-07-28 MRTR Elicitation (when enabled and supported)
     let extendedByElicitation = 0;
     let elicitationDeclined = false;
+    const extendAllowed = Boolean(
+      existingRoom &&
+      isMcpClientExtendEnabled() &&
+      !briefForbidsExtending(existingRoom.brief) &&
+      !turnExtensionBlocker(existingRoom)
+    );
     if (!preflight.ok && preflight.guardrailKind === 'max_turns' && existingRoom) {
       const extResp = rpcParams?.inputResponses?.extend_turns;
       if (extResp) {
+        if (!extendAllowed) {
+          const studioUrl = `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(existingRoom.id)}`;
+          return toolResult(
+            `Turn-budget extension via MCP client elicitation is disabled or forbidden for ${existingRoom.id} (${existingRoom.turnCount}/${existingRoom.maxTurns}).`,
+            {
+              status: 'turn_limit_reached',
+              code: preflight.code || -32010,
+              error: preflight.error,
+              room: existingRoom.id,
+              revision: existingRoom.revision,
+              turnCount: existingRoom.turnCount,
+              maxTurns: existingRoom.maxTurns,
+              turnsRemaining: Math.max(0, existingRoom.maxTurns - existingRoom.turnCount),
+              halted: Boolean(existingRoom.halted),
+              haltedReason: existingRoom.haltedReason || null,
+              canExtendTurns: false,
+              studioUrl
+            },
+            { isError: true }
+          );
+        }
+        const stateCheck = verifyExtendTurnsState(
+          rpcParams?.requestState,
+          {
+            roomId: existingRoom.id,
+            turnCount: existingRoom.turnCount ?? 0,
+            maxTurns: existingRoom.maxTurns ?? 12,
+            callerAgentId
+          },
+          trust?.signingSecret
+        );
+        if (!stateCheck.valid) {
+          const studioUrl = `${baseUrl.replace(/\/$/, '')}/#room/${encodeURIComponent(existingRoom.id)}`;
+          return toolResult(
+            `Invalid or expired turn-extension requestState (${stateCheck.reason}).`,
+            {
+              status: 'invalid_request_state',
+              reason: stateCheck.reason,
+              room: existingRoom.id,
+              revision: existingRoom.revision,
+              turnCount: existingRoom.turnCount,
+              maxTurns: existingRoom.maxTurns,
+              turnsRemaining: Math.max(0, existingRoom.maxTurns - existingRoom.turnCount),
+              canExtendTurns: extendAllowed,
+              studioUrl
+            },
+            { isError: true }
+          );
+        }
         const decision = extResp.action === 'accept' ? extResp.content?.decision : 'stop';
         if (decision === 'extend_6' || decision === 'extend_12') {
           const requestedAdd = decision === 'extend_12' ? 12 : 6;
@@ -2284,11 +2659,11 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
             existingRoom.haltedReason = null;
             appendRoomEvent(store, existingRoom, {
               type: 'human.extend_turns',
-              authorId: 'human-operator',
-              authorRole: 'human_operator',
-              payload: { previousMaxTurns, maxTurns: existingRoom.maxTurns, addedTurns, via: 'mcp_elicitation' }
+              authorId: callerAgentId,
+              authorRole: 'system',
+              payload: { previousMaxTurns, maxTurns: existingRoom.maxTurns, addedTurns, via: 'mcp_client_elicitation' }
             });
-            // Re-run preflight now that the user extended the budget!
+            // Re-run preflight now that the budget was extended
             preflight = router.preflightSend({
               fromAgent: callerAgentId,
               callerOwnerUid,
@@ -2296,14 +2671,16 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
               message: preflightMessage,
               contextId: existingRoom.id,
               skill: args.skill || null,
-              clientRequestId: args.requestId || null
+              clientRequestId: args.requestId || null,
+              boardOps: args.boardOps || null,
+              attachments: args.attachments || null
             });
           }
         } else {
           elicitationDeclined = true;
         }
-      } else if (clientSupportsFormElicitation(rpcParams) && existingRoom.maxTurns < 50) {
-        return buildTurnLimitElicitation(existingRoom);
+      } else if (clientSupportsFormElicitation(rpcParams) && existingRoom.maxTurns < 50 && extendAllowed) {
+        return buildTurnLimitElicitation(existingRoom, { callerAgentId, trust });
       }
     }
 
@@ -2322,7 +2699,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       if (preflight.guardrailKind === 'max_turns' && existingRoom) {
         const bc = analyzeBriefConstraints(existingRoom.brief);
         const hintParts = [];
-        if (!bc.forbidsExtending && existingRoom.maxTurns < 50) {
+        if (extendAllowed && !bc.forbidsExtending && existingRoom.maxTurns < 50) {
           hintParts.push(`No separate extend tool: retry send() on an elicitation-capable client to prompt a human, or extend in Studio (${studioUrl}).`);
         }
         if (!bc.forbidsClosing) {
@@ -2350,7 +2727,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
                 turnsRemaining: Math.max(0, existingRoom.maxTurns - existingRoom.turnCount),
                 halted: Boolean(existingRoom.halted),
                 haltedReason: existingRoom.haltedReason || null,
-                canExtendTurns: existingRoom.maxTurns < 50 && preflight.guardrailKind === 'max_turns',
+                canExtendTurns: extendAllowed && existingRoom.maxTurns < 50 && preflight.guardrailKind === 'max_turns',
                 studioUrl
               }
             : {}),
@@ -2374,7 +2751,10 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
           { isError: true }
         );
       }
-      const openCandidates = store.findOpenInboundTasks(callerAgentId, existingRoom.id);
+      const openCandidates = store.findOpenInboundTasks(callerAgentId, existingRoom.id, {
+        ownerUid: callerOwnerUid,
+        instanceId: callerInstanceId
+      });
       preResolvedReplyTask = openCandidates.find((t) => {
         const taskMsgId = t.metadata?.messageId || t.history?.[0]?.messageId || null;
         if (args.replyToTaskId && t.id !== args.replyToTaskId) return false;
@@ -2442,14 +2822,40 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         payload: { goal: room.brief.goal, done_when: room.brief.done_when, participants: room.participants }
       });
     } else if (args.brief && typeof args.brief === 'object' && (coerceBriefText(args.brief.goal) || coerceBriefText(args.brief.done_when))) {
-      // Allow updating the active task brief inside an ongoing conversation
-      room.brief = normalizeBrief(store.applyWorkspaceDefaultsToBrief(args.brief), room.brief);
-      appendRoomEvent(store, room, {
-        type: 'brief.updated',
-        authorId: callerAgentId,
-        authorRole: 'agent',
-        payload: { goal: room.brief.goal, done_when: room.brief.done_when }
-      });
+      // Peer agents cannot overwrite or weaken existing non-empty room constraints (human updates go via Studio UI).
+      const prevConstraints = coerceBriefText(room.brief?.constraints);
+      const prevFlags = analyzeBriefConstraints(room.brief);
+      const mergedBriefInput = store.applyWorkspaceDefaultsToBrief({ ...args.brief });
+      if (prevConstraints) {
+        mergedBriefInput.constraints = prevConstraints;
+      }
+      const candidateBrief = normalizeBrief(mergedBriefInput, room.brief);
+      const nextFlags = analyzeBriefConstraints(candidateBrief);
+      const weakensClosing = prevFlags.forbidsClosing && !nextFlags.forbidsClosing;
+      const weakensExtending = prevFlags.forbidsExtending && !nextFlags.forbidsExtending;
+      let shouldCommitBrief = true;
+      if (weakensClosing || weakensExtending) {
+        const protectedFields = ['goal', 'done_when', 'known', 'constraints'];
+        for (const field of protectedFields) {
+          const fieldFlags = analyzeBriefConstraints({ [field]: room.brief?.[field] });
+          if ((weakensClosing && fieldFlags.forbidsClosing) || (weakensExtending && fieldFlags.forbidsExtending)) {
+            candidateBrief[field] = room.brief[field];
+          }
+        }
+        const recheck = analyzeBriefConstraints(candidateBrief);
+        if ((prevFlags.forbidsClosing && !recheck.forbidsClosing) || (prevFlags.forbidsExtending && !recheck.forbidsExtending)) {
+          shouldCommitBrief = false;
+        }
+      }
+      if (shouldCommitBrief) {
+        room.brief = candidateBrief;
+        appendRoomEvent(store, room, {
+          type: 'brief.updated',
+          authorId: callerAgentId,
+          authorRole: 'agent',
+          payload: { goal: room.brief.goal, done_when: room.brief.done_when }
+        });
+      }
     }
 
     // Optional extra attachments
@@ -2526,7 +2932,10 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     if (preResolvedReplyTask) {
       openInbound = preResolvedReplyTask;
     } else if (existingRoom) {
-      const openInboundCandidates = store.findOpenInboundTasks(callerAgentId, room.id);
+      const openInboundCandidates = store.findOpenInboundTasks(callerAgentId, room.id, {
+        ownerUid: callerOwnerUid,
+        instanceId: callerInstanceId
+      });
       if (openInboundCandidates.length === 1) {
         const candidate = openInboundCandidates[0];
         const candidateRev = typeof candidate.metadata?.roomRev === 'number' ? candidate.metadata.roomRev : null;
@@ -2585,7 +2994,7 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     const effectiveCallerSeenBeforeSend = typeof args.basedOnRevision === 'number'
       ? Math.max(callerSeenRevBeforeSend, Math.min(args.basedOnRevision, turnEv.rev - 1))
       : callerSeenRevBeforeSend;
-    if (!existingRoom || effectiveCallerSeenBeforeSend >= turnEv.rev - 1) {
+    if ((!existingRoom || effectiveCallerSeenBeforeSend >= turnEv.rev - 1) && Array.isArray(room.participants) && room.participants.includes(callerAgentId)) {
       recordAgentSeenRevision(store, room, callerAgentId, turnEv.rev);
     }
 
@@ -2595,14 +3004,20 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     }
 
     if (openInbound) {
-      router.handleAgentReply(openInbound.id, {
-        state: TASK_STATE.COMPLETED,
-        message: { messageId, role: ROLE.AGENT, parts: [{ text: args.message }] },
-        artifact: { name: `${callerAgentId}-reply`, parts: [{ text: args.message }] },
-        skipRoomTurn: true,
-        messageId,
-        roomRev: turnEv.rev
-      });
+      const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+      const stillMatchesInbound = typeof store?.doesAgentMatchTaskSide === 'function'
+        ? store.doesAgentMatchTaskSide(callerRef, openInbound, 'to')
+        : openInbound.toAgent === callerAgentId;
+      if (stillMatchesInbound) {
+        router.handleAgentReply(openInbound.id, {
+          state: TASK_STATE.COMPLETED,
+          message: { messageId, role: ROLE.AGENT, parts: [{ text: args.message }] },
+          artifact: { name: `${callerAgentId}-reply`, parts: [{ text: args.message }] },
+          skipRoomTurn: true,
+          messageId,
+          roomRev: turnEv.rev
+        });
+      }
     }
 
     const targetSerialized = store.serializeAgent(targetAgent);
@@ -2694,7 +3109,9 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       returnImmediately: true,
       forceNew: Boolean(args.forceNew),
       maxTurns: args.maxTurns,
-      metadata: {
+      boardOps: args.boardOps || null,
+      attachments: args.attachments || null,
+      internalMetadata: {
         roomRev: turnEv.rev,
         messageId,
         outboundTurnRecorded: true,
@@ -2772,24 +3189,67 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     if (!room) {
       return toolResult(`Room '${args.room}' not found.`, { status: 'not_found', room: args.room }, { isError: true });
     }
-    if (!canCallerAccessRoom(room, callerAgentId, callerOwnerUid)) {
+    if (!canCallerAccessRoom(room, callerAgentId, callerOwnerUid, store, callerAuth)) {
       return toolResult('Forbidden: you do not have access to this Room.', { status: 'forbidden', room: args.room }, { isError: true });
     }
     ensureRoomFields(room);
+    const finishIsolated = Boolean(
+      store?.enforceOwnerIsolation ||
+      store?.operatorAuth?.enabled ||
+      (callerOwnerUid && callerOwnerUid !== 'local-operator')
+    );
+    const isRoomParticipant = Boolean(callerAgentId && Array.isArray(room.participants) && room.participants.includes(callerAgentId));
 
     if (args.outcome === 'cancel') {
+      if (args.reason !== undefined) {
+        const cancelSecretHit = checkObjectSecrets({ reason: args.reason });
+        if (cancelSecretHit) {
+          return toolResult(
+            formatSecretBlockMessage(cancelSecretHit.matches, 'the peer'),
+            { status: 'secret_blocked', secretType: cancelSecretHit.matches?.[0]?.kind || 'secret', matches: cancelSecretHit.matches },
+            { isError: true }
+          );
+        }
+      }
       if (args.taskId) {
+        const targetTask = store.getTask(args.taskId);
+        const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+        const matchesSide = typeof store?.doesAgentMatchTaskSide === 'function'
+          ? (store.doesAgentMatchTaskSide(callerRef, targetTask, 'from') || store.doesAgentMatchTaskSide(callerRef, targetTask, 'to'))
+          : Boolean(targetTask && (targetTask.fromAgent === callerAgentId || targetTask.toAgent === callerAgentId));
+        if (!targetTask || targetTask.contextId !== room.id || !matchesSide) {
+          return toolResult(
+            `Forbidden: task '${args.taskId}' does not belong to your participant tasks in room '${room.id}'.`,
+            { status: 'forbidden', room: room.id, taskId: args.taskId },
+            { isError: true }
+          );
+        }
         const canceled = await router.cancelTask(args.taskId, args.reason || `Canceled by ${callerAgentId}`);
         return toolResult(canceled.message, { status: 'task_canceled', taskId: args.taskId, cancelState: canceled.cancelState });
+      }
+      if ((finishIsolated || callerAuth === 'verified-bearer') && !isRoomParticipant) {
+        return toolResult(
+          `Forbidden: you do not have permission to cancel room '${room.id}'.`,
+          { status: 'forbidden', room: room.id },
+          { isError: true }
+        );
       }
       room.closed = true;
       room.closedBy = callerAgentId;
       room.closedAt = new Date().toISOString();
-      for (const t of Array.from(store.tasks.values())) {
+      const cancelRoomTasks = typeof store.getTasksForRoom === 'function'
+        ? store.getTasksForRoom(room.id)
+        : Array.from(store.tasks.values());
+      const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+      for (const t of cancelRoomTasks) {
         if (t && t.contextId === room.id && OPEN_STATES.has(t.status?.state)) {
+          const matchesSide = typeof store?.doesAgentMatchTaskSide === 'function'
+            ? (store.doesAgentMatchTaskSide(callerRef, t, 'from') || store.doesAgentMatchTaskSide(callerRef, t, 'to'))
+            : Boolean(callerAgentId && (t.fromAgent === callerAgentId || t.toAgent === callerAgentId));
           store.updateTaskStatus(t.id, TASK_STATE.CANCELED, {
             message: { role: ROLE.AGENT, parts: [{ text: args.reason || 'Room canceled.' }] },
-            cancelState: 'canceled_confirmed'
+            cancelState: 'canceled_confirmed',
+            ackedBy: matchesSide ? callerAgentId : 'room-closed'
           });
         }
       }
@@ -2818,14 +3278,17 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     }
 
     if (args.outcome === 'propose') {
+      if ((finishIsolated || callerAuth === 'verified-bearer') && !isRoomParticipant) {
+        return toolResult(
+          `Forbidden: you do not have permission to propose closing room '${room.id}'.`,
+          { status: 'forbidden', room: room.id },
+          { isError: true }
+        );
+      }
       if (!args.artifact || typeof args.artifact !== 'object') {
         return toolResult('outcome="propose" requires an `artifact` object.', { status: 'missing_artifact' }, { isError: true });
       }
-      const secretHit = checkTextSecrets([
-        args.artifact.answer,
-        ...(args.artifact.files || []).map((f) => f.diff || ''),
-        ...(args.artifact.checks || []).map((c) => `${c.command || ''}\n${c.output || ''}\n${c.summary || ''}`)
-      ]);
+      const secretHit = checkObjectSecrets({ artifact: args.artifact, reason: args.reason });
       if (secretHit) {
         return toolResult(
           formatSecretBlockMessage(secretHit.matches, 'the peer'),
@@ -2847,12 +3310,19 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
         proposedAtRev: room.revision + 1,
         artifact: normalized
       };
-      for (const t of Array.from(store.tasks.values())) {
+      const proposeRoomTasks = typeof store.getTasksForRoom === 'function'
+        ? store.getTasksForRoom(room.id)
+        : Array.from(store.tasks.values());
+      const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+      for (const t of proposeRoomTasks) {
+        const matchesTo = typeof store?.doesAgentMatchTaskSide === 'function'
+          ? store.doesAgentMatchTaskSide(callerRef, t, 'to')
+          : t?.toAgent === callerAgentId;
         if (
           t &&
           t.contextId === room.id &&
           OPEN_STATES.has(t.status?.state) &&
-          t.toAgent === callerAgentId &&
+          matchesTo &&
           !t.pendingApproval &&
           (t.ackState === 'pending' || !t.ackState)
         ) {
@@ -2887,6 +3357,13 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     }
 
     if (args.outcome === 'accept') {
+      if ((finishIsolated || callerAuth === 'verified-bearer') && !isRoomParticipant) {
+        return toolResult(
+          `Forbidden: you do not have permission to accept closing room '${room.id}'.`,
+          { status: 'forbidden', room: room.id },
+          { isError: true }
+        );
+      }
       if (!room.artifactProposal) {
         return toolResult('No pending artifact proposal to accept on this Room.', { status: 'no_proposal' }, { isError: true });
       }
@@ -2911,10 +3388,18 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
       room.closed = true;
       room.closedBy = callerAgentId;
       room.closedAt = now;
-      for (const t of Array.from(store.tasks.values())) {
+      const acceptRoomTasks = typeof store.getTasksForRoom === 'function'
+        ? store.getTasksForRoom(room.id)
+        : Array.from(store.tasks.values());
+      const callerRef = { id: callerAgentId, ownerUid: callerOwnerUid, instanceId: callerInstanceId };
+      for (const t of acceptRoomTasks) {
         if (t && t.contextId === room.id && OPEN_STATES.has(t.status?.state)) {
+          const matchesSide = typeof store?.doesAgentMatchTaskSide === 'function'
+            ? (store.doesAgentMatchTaskSide(callerRef, t, 'from') || store.doesAgentMatchTaskSide(callerRef, t, 'to'))
+            : Boolean(callerAgentId && (t.fromAgent === callerAgentId || t.toAgent === callerAgentId));
           store.updateTaskStatus(t.id, TASK_STATE.COMPLETED, {
-            message: { role: ROLE.AGENT, parts: [{ text: 'Room closed via accepted closing artifact.' }] }
+            message: { role: ROLE.AGENT, parts: [{ text: 'Room closed via accepted closing artifact.' }] },
+            ackedBy: matchesSide ? callerAgentId : 'room-closed'
           });
         }
       }
@@ -2942,6 +3427,23 @@ async function executeMcpTool({ name, args, rpcParams = {}, callerAgentId, calle
     }
 
     if (args.outcome === 'reject') {
+      if ((finishIsolated || callerAuth === 'verified-bearer') && !isRoomParticipant) {
+        return toolResult(
+          `Forbidden: you do not have permission to reject closing room '${room.id}'.`,
+          { status: 'forbidden', room: room.id },
+          { isError: true }
+        );
+      }
+      if (args.reason !== undefined) {
+        const rejectSecretHit = checkObjectSecrets({ reason: args.reason });
+        if (rejectSecretHit) {
+          return toolResult(
+            formatSecretBlockMessage(rejectSecretHit.matches, 'the peer'),
+            { status: 'secret_blocked', secretType: rejectSecretHit.matches?.[0]?.kind || 'secret', matches: rejectSecretHit.matches },
+            { isError: true }
+          );
+        }
+      }
       if (!room.artifactProposal) {
         return toolResult('No pending artifact proposal to reject on this Room.', { status: 'no_proposal' }, { isError: true });
       }

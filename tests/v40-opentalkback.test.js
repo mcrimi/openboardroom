@@ -79,8 +79,18 @@ function createStdioHarness(adapterOpts) {
 
 function makeTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentalkback-test-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
+  const cleanups = [];
+  t.after(async () => {
+    for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+      try {
+        await cleanups[i]();
+      } catch {
+        /* continue cleanup so temp dir is always removed */
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, defer: (fn) => cleanups.push(fn) };
 }
 
 const EXPECTED_ADAPTER_TOOLS = [
@@ -95,13 +105,13 @@ const EXPECTED_ADAPTER_TOOLS = [
   'channel_status'
 ];
 
-test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Channel Adapter', async (t) => {
+test('OpenTalkback v4.1.0 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Channel Adapter', async (t) => {
   await t.test('1. Two independent sessions: stdio 2025-11-25 cap, discovery/send/ack/reply, two-way task_completed push, and real CLI child handshake', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regA = await registerAgent(baseUrl, { id: 'session-a', provider: 'anthropic' });
     const regB = await registerAgent(baseUrl, { id: 'session-b', provider: 'anthropic' });
@@ -119,7 +129,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       bearerToken: regB.bearerToken,
       stateFile: path.join(dir, 'b.json')
     });
-    st.after(async () => {
+    defer(async () => {
       await hA.close();
       await hB.close();
     });
@@ -149,7 +159,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     const cardB = disc.structuredContent.cards.find((c) => c.url.endsWith('/a2a/agents/session-b'));
     assert.ok(cardB);
     assert.equal(cardB.capabilities.streaming, true);
-    assert.equal(cardB.version, '4.0.1');
+    assert.equal(cardB.version, '4.1.0');
     assert.equal(hub.trust.verifyAgentCard(cardB).valid, true);
 
     // Session A sends via A2A SendMessage -> pushed to Session B via notifications/claude/channel
@@ -214,7 +224,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       [path.join(REPO_ROOT, 'bin/opentalkback.mjs'), 'channel', '--broker', baseUrl, '--agent', 'cli-probe', '--token', regA.bearerToken],
       { stdio: ['pipe', 'pipe', 'pipe'] }
     );
-    st.after(() => {
+    defer(() => {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
     });
     const childOut = [];
@@ -250,25 +260,26 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
   });
 
   await t.test('2. Offline message recovery via cursor + ListTasks without re-pushing replied items after restart', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const stateB = path.join(dir, 'b-offline.json');
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regA = await registerAgent(baseUrl, { id: 'sender-off' });
     const regB = await registerAgent(baseUrl, { id: 'receiver-off' });
 
     // Send while receiver-off is completely offline
     const hA = createStdioHarness({ brokerUrl: baseUrl, agentId: 'sender-off', bearerToken: regA.bearerToken });
-    st.after(() => hA.close());
+    defer(() => hA.close());
     await hA.adapter.start();
     const sent = await hA.callTool('send_message', { to: 'receiver-off', message: 'Offline queued payload' });
     const taskId = sent.structuredContent.task.id;
 
     // Start Session B -> reconciles via ListTasks and pushes once
     const hB1 = createStdioHarness({ brokerUrl: baseUrl, agentId: 'receiver-off', bearerToken: regB.bearerToken, stateFile: stateB });
+    defer(() => hB1.close());
     await hB1.adapter.start();
     await waitUntil(() => hB1.channelNotifications().length === 1, { timeoutMs: 3000 });
     assert.equal(hB1.channelNotifications()[0].params.meta.task_id, taskId);
@@ -280,7 +291,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
 
     // Restart Session B with same state file -> must NOT re-push replied item
     const hB2 = createStdioHarness({ brokerUrl: baseUrl, agentId: 'receiver-off', bearerToken: regB.bearerToken, stateFile: stateB });
-    st.after(() => hB2.close());
+    defer(() => hB2.close());
     await hB2.adapter.start();
     await waitUntil(() => hB2.adapter.connected, { timeoutMs: 3000 });
     await new Promise((r) => setTimeout(r, 150));
@@ -288,11 +299,11 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
   });
 
   await t.test('3. Duplicate suppression, bounded retries -> unacknowledged, ack_status halting retries, and idempotent reply', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regA = await registerAgent(baseUrl, { id: 'retry-sender' });
     const regB = await registerAgent(baseUrl, { id: 'retry-receiver' });
@@ -306,7 +317,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       retryIntervalMs: 60,
       maxRetries: 2
     });
-    st.after(async () => {
+    defer(async () => {
       await hA.close();
       await hB.close();
     });
@@ -399,14 +410,14 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
   });
 
   await t.test('5. Auth 401, cross-owner 403, wrong-agent ack/reply 403, and sender allowlist gating (with live file reload)', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const allowFile = path.join(dir, 'allow.json');
     fs.writeFileSync(allowFile, JSON.stringify(['trusted-sender']), 'utf8');
 
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, enforceOwnerIsolation: true });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regTrusted = await registerAgent(baseUrl, { id: 'trusted-sender', ownerUid: 'owner-1' });
     const regUntrusted = await registerAgent(baseUrl, { id: 'untrusted-sender', ownerUid: 'owner-1' });
@@ -419,7 +430,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       bearerToken: regReceiver.bearerToken,
       allowlistFile: allowFile
     });
-    st.after(() => hR.close());
+    defer(() => hR.close());
     await hR.adapter.start();
     await waitUntil(() => hR.adapter.connected, { timeoutMs: 3000 });
 
@@ -490,8 +501,54 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     await waitUntil(() => hR.adapter.state.blockedCount >= 1, { timeoutMs: 3000 });
     assert.equal(hR.channelNotifications().length, 1, 'blocked sender must never push notifications/claude/channel');
     assert.equal(hR.channelNotifications().filter((n) => n.params.meta.from_agent === 'untrusted-sender').length, 0);
+
+    // Live grant via atomic renameSync (no adapter restart)
+    const allowGrantTmp = path.join(dir, 'allow.grant.tmp');
+    fs.writeFileSync(allowGrantTmp, JSON.stringify(['trusted-sender', 'untrusted-sender']), 'utf8');
+    fs.renameSync(allowGrantTmp, allowFile);
+
+    const grantedSend = await fetch(`${baseUrl}/a2a/agents/guarded-receiver`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${regUntrusted.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'SendMessage',
+        params: {
+          configuration: { returnImmediately: true },
+          message: { role: 'ROLE_USER', parts: [{ text: 'Granted after live reload' }] }
+        }
+      })
+    });
+    assert.equal(grantedSend.status, 200);
+    await waitUntil(() => hR.channelNotifications().length === 2, { timeoutMs: 3000 });
+    assert.equal(hR.channelNotifications().filter((n) => n.params.meta.from_agent === 'untrusted-sender').length, 1);
+
+    // Live revoke via atomic renameSync (no adapter restart)
+    const allowRevokeTmp = path.join(dir, 'allow.revoke.tmp');
+    fs.writeFileSync(allowRevokeTmp, JSON.stringify(['trusted-sender']), 'utf8');
+    fs.renameSync(allowRevokeTmp, allowFile);
+
+    const revokedSend = await fetch(`${baseUrl}/a2a/agents/guarded-receiver`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${regUntrusted.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'SendMessage',
+        params: {
+          configuration: { returnImmediately: true },
+          message: { role: 'ROLE_USER', parts: [{ text: 'Blocked again after live revoke' }] }
+        }
+      })
+    });
+    assert.equal(revokedSend.status, 200);
+    await waitUntil(() => hR.adapter.state.blockedCount >= 2, { timeoutMs: 3000 });
+    assert.equal(hR.channelNotifications().length, 2, 're-revoked sender must not push notifications/claude/channel');
+    assert.equal(hR.channelNotifications().filter((n) => n.params.meta.from_agent === 'untrusted-sender').length, 1);
+
     const chStatus = await hR.callTool('channel_status', {});
-    assert.equal(chStatus.structuredContent.blockedCount, 1);
+    assert.equal(chStatus.structuredContent.blockedCount, 2);
   });
 
   await t.test('6. Backward compatibility: oc_tok_/ob_tok_/as_tok_, legacy JWT audience, legacy UI URI, and openboardroom CLI exports', async (st) => {
@@ -514,6 +571,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
         status: 'online',
         tokenHash: hashBearerToken(rawTok),
         tokenPrefix: rawTok.slice(0, 14),
+        tokenVersion: 0,
         revoked: false,
         policy: {},
         card: { name: id, description: 'legacy', skills: [] }
@@ -524,14 +582,19 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
 
     // Legacy JWT minted with aud:'openboardroom' and aud:'open-channels' authenticate cleanly
     for (const legacyAud of ['openboardroom', 'open-channels']) {
-      const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: legacyAud });
+      const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: legacyAud, tokenVersion: 0 });
       const jwtCheck = hub.trust.verifyToken(legacyJwt);
       assert.equal(jwtCheck.valid, true, `JWT aud '${legacyAud}' must remain accepted`);
       const jwtRes = await fetch(`${baseUrl}/a2a/agents`, { headers: { authorization: `Bearer ${legacyJwt}` } });
       assert.equal(jwtRes.status, 200);
     }
 
-    const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: 'openboardroom' });
+    // JWT missing tv claim must be rejected with 401 (SEC-13 / NEW-02)
+    const missingTvJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: 'openboardroom' });
+    const missingTvRes = await fetch(`${baseUrl}/a2a/agents`, { headers: { authorization: `Bearer ${missingTvJwt}` } });
+    assert.equal(missingTvRes.status, 401, 'JWT missing tv claim must be rejected');
+
+    const legacyJwt = hub.trust.mintToken({ sub: 'legacy-ob', aud: 'openboardroom', tokenVersion: 0 });
     // Legacy MCP App URI ui://openboardroom/room-card.html still resolves
     const mcpRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -557,15 +620,15 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
     assert.equal(typeof legacyCli.runDemoMode, 'function');
     assert.equal(typeof legacyCli.runAgentMode, 'function');
     assert.equal(typeof legacyCli.runChannelMode, 'function');
-    assert.match(legacyCli.formatHelpText(), /OpenTalkback v4\.0\.1/);
+    assert.match(legacyCli.formatHelpText(), /OpenTalkback v4\.1\.0/);
   });
 
   await t.test('7. Unified Boardroom tools on Channel adapter (inbox, read_room, send_message brief/board_ops, finish) + human steer bypass', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regA = await registerAgent(baseUrl, { id: 'room-a', provider: 'anthropic' });
     const regB = await registerAgent(baseUrl, { id: 'room-b', provider: 'anthropic' });
@@ -586,7 +649,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       allowedSenders: ['room-a'],
       strictAllowlist: true
     });
-    st.after(async () => {
+    defer(async () => {
       await hA.close();
       await hB.close();
     });
@@ -673,11 +736,11 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
   });
 
   await t.test('8. Cross-protocol E2E: Claude Channel Adapter <-> Remote MCP 2026-07-28 <-> Standalone A2A v1.0 Agent', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     // 1. Standalone A2A v1.0 agent server
     const a2aServer = new StandardA2AAgentServer({
@@ -688,7 +751,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       responder: async ({ text }) => `A2A reply to: ${text}`
     });
     const a2aInfo = await a2aServer.start({ port: 0, host: '127.0.0.1' });
-    st.after(() => a2aServer.stop());
+    defer(() => a2aServer.stop());
 
     // Discover card through broker and register external A2A peer
     const discRes = await fetch(`${baseUrl}/api/agents/discover-card`, {
@@ -715,7 +778,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       bearerToken: regChan.bearerToken,
       stateFile: path.join(dir, 'chan-peer.json')
     });
-    st.after(() => hChan.close());
+    defer(() => hChan.close());
     await hChan.adapter.start();
     await waitUntil(() => hChan.adapter.connected, { timeoutMs: 3000 });
 
@@ -783,10 +846,10 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
         assert.ok(srv.args.includes(allowPath));
         assert.ok(srv.args.includes('--log-file'), `${label} .mcp.json must configure --log-file`);
         assert.ok(srv.args.includes(logPath), `${label} .mcp.json must point to ${logPath}`);
-        const tokIdx = srv.args.indexOf('--token');
-        assert.ok(tokIdx !== -1 && srv.args[tokIdx + 1].startsWith('ot_tok_'), `${label} token must use ot_tok_`);
+        assert.equal(srv.args.includes('--token'), false, `${label} .mcp.json must not pass --token in args`);
+        assert.ok(srv.env?.OPENTALKBACK_TOKEN?.startsWith('ot_tok_'), `${label} token must use ot_tok_ via OPENTALKBACK_TOKEN env`);
         // Never leak raw bearer tokens in printed instructions
-        assert.equal(logged.join('\n').includes(srv.args[tokIdx + 1]), false, 'logger must not print raw tokens');
+        assert.equal(logged.join('\n').includes(srv.env.OPENTALKBACK_TOKEN), false, 'logger must not print raw tokens');
         const allowList = JSON.parse(fs.readFileSync(allowPath, 'utf8'));
         assert.equal(allowList.includes('test-outsider'), false, `${label} allowlist must exclude test-outsider`);
       }
@@ -803,11 +866,11 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
   });
 
   await t.test('10. v4.0.1 regressions: brief schema/coercion, ackState & deliveryAttempts sync, finish settlement, closed nextAction, seenEvents, JSONL tracing, and same-room concurrent tasks', async (st) => {
-    const dir = makeTempDir(st);
+    const { dir, defer } = makeTempDir(st);
     const hub = createSwitchboardServer({ connectDemoAgents: false, allowLoopbackWebhooks: true, requireMcpAuth: true, authEnabled: false });
     const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
     const baseUrl = `http://127.0.0.1:${port}`;
-    st.after(() => hub.stop());
+    defer(() => hub.stop());
 
     const regA = await registerAgent(baseUrl, { id: 'v401-a', provider: 'anthropic' });
     const regB = await registerAgent(baseUrl, { id: 'v401-b', provider: 'anthropic' });
@@ -832,7 +895,7 @@ test('OpenTalkback v4.0.1 — Unified A2A v1.0 + MCP 2026-07-28 + Claude Code Ch
       allowedSenders: ['v401-a'],
       strictAllowlist: true
     });
-    st.after(async () => {
+    defer(async () => {
       await hA.close();
       await hB.close();
     });

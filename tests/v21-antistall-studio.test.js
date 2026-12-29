@@ -36,8 +36,10 @@ function studio() {
     getElementById: element
   };
   class Socket {
-    constructor(url) { this.url = url; sockets.push(this); }
+    constructor(url) { this.url = url; this.sent = []; sockets.push(this); }
     addEventListener(name, fn) { this[`on${name}`] = fn; }
+    send(payload) { this.sent.push(payload); }
+    open() { this.onopen?.(); }
     emit(event, data) { this.onmessage({ data: JSON.stringify({ event, data }) }); }
     close() { this.onclose(); }
   }
@@ -81,6 +83,9 @@ test('observer reconciles before reopening, refreshes once on 401 and ignores re
   const ui = studio();
   await ui.connectObserverSocket();
   const [ws] = ui.sockets;
+  assert.doesNotMatch(ws.url, /idToken=/);
+  ws.open();
+  assert.deepEqual(ws.sent.map((m) => JSON.parse(m)), [{ type: 'auth', idToken: 'cached' }]);
   ws.emit('snapshot', { rooms: [] });
   ws.close();
   const rooms = [{ id: 'from-snapshot', revision: 4 }];
@@ -89,7 +94,9 @@ test('observer reconciles before reopening, refreshes once on 401 and ignores re
   assert.deepEqual(ui.requests.map((r) => r.url), ['/api/snapshot', '/api/snapshot']);
   assert.equal(ui.refreshes.filter(Boolean).length, 1);
   assert.equal(ui.requests[1].options.headers.get('authorization'), 'Bearer fresh');
-  assert.match(ui.sockets[1].url, /idToken=fresh/);
+  assert.doesNotMatch(ui.sockets[1].url, /idToken=/);
+  ui.sockets[1].open();
+  assert.deepEqual(ui.sockets[1].sent.map((m) => JSON.parse(m)), [{ type: 'auth', idToken: 'fresh' }]);
   assert.equal(ui.state.rooms[0].revision, 4);
   assert.equal(ui.$('liveText').textContent, 'Reconnecting…');
   ui.sockets[1].emit('snapshot', { rooms: [{ ...rooms[0], revision: 5 }] });
@@ -171,7 +178,7 @@ test('Studio separates queued, picked up, progress and replied; check-ins never 
   assert.equal(snapshot().tasks[0].handoffPhase, 'replied');
 });
 
-test('resuming a Room only asks offline pull peers to call wait', () => {
+test('resuming a Room flags only mcp-pull peers in needsNudge (excludes a2a-http)', () => {
   const store = new SwitchboardStore();
   const room = store.getOrCreateContext('resume');
   room.participants = ['remote', 'pull'];
@@ -359,7 +366,9 @@ test('v3.0 MCP 2026-07-28 handoffs: event-driven send, read_room pickup, tasks/g
       const text = prompt.messages[0].content.text;
       assert.match(text, expected);
     }
-    hub.store.contexts.get(invitation.room).inviteCode = 'K7F2';
+    const inviteRoom = hub.store.contexts.get(invitation.room);
+    inviteRoom.inviteCode = 'K7F2';
+    inviteRoom.inviteExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const joined = await call('m1-bob', 'read_room', { joinCode: 'K7F2' });
     assert.equal(joined.status, 'joined');
     assert.equal(joined.room, invitation.room);
@@ -410,15 +419,16 @@ test('v3.0 MCP 2026-07-28 handoffs: event-driven send, read_room pickup, tasks/g
     };
     let deliver;
     const copied = [], posted = [];
+    const parent = { postMessage(msg) { posted.push(msg); } };
     runInNewContext(card.contents[0].text.match(/<script>([\s\S]*?)<\/script>/)[1], {
       document: { getElementById: get, createElement: element, createTextNode: String },
-      window: { addEventListener(name, fn) { deliver = fn; }, parent: { postMessage(msg) { posted.push(msg); } } },
+      window: { addEventListener(name, fn) { deliver = fn; }, parent },
       navigator: { clipboard: { async writeText(text) { copied.push(text); } } },
       setTimeout() {},
       clearTimeout() {}
     });
     const show = (data) => {
-      deliver({ data: { method: 'ui/notifications/tool-result', params: { structuredContent: { room: invitation.room, ...data } } } });
+      deliver({ source: parent, data: { method: 'ui/notifications/tool-result', params: { structuredContent: { room: invitation.room, ...data } } } });
       return get('room-state-pill').textContent;
     };
     const button = (name) => get('actions').children.find((b) => b.textContent === name);

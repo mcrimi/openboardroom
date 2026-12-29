@@ -26,6 +26,41 @@ export function loadFirebaseWebConfig() {
   }
 }
 
+export function parseBearerToken(authHeader) {
+  if (typeof authHeader !== 'string') return null;
+  const m = /^bearer\s+(\S+)$/i.exec(authHeader.trim());
+  return m ? m[1] : null;
+}
+
+export function canOperatorAccessOwner(operatorOrAuth, targetOwnerUid, opts = {}) {
+  const isEnabled = opts.enabled !== undefined
+    ? Boolean(opts.enabled)
+    : !(operatorOrAuth?.enabled === false || operatorOrAuth?.authEnabled === false);
+  if (!isEnabled) {
+    return true;
+  }
+  if (!operatorOrAuth || typeof operatorOrAuth !== 'object' || ('ok' in operatorOrAuth && operatorOrAuth.ok !== true)) {
+    return false;
+  }
+  const user = 'user' in operatorOrAuth ? operatorOrAuth.user : operatorOrAuth;
+  const uid = user?.uid;
+  const email = typeof user?.email === 'string' ? user.email.trim().toLowerCase() : null;
+  if (typeof uid !== 'string' || !uid.trim()) {
+    return false;
+  }
+  const target = targetOwnerUid || 'local-operator';
+  if (target === 'local-operator') {
+    const list = Array.isArray(opts.allowedEmails)
+      ? opts.allowedEmails
+      : (process.env.ALLOWED_OPERATOR_EMAILS || '').split(',');
+    const primaryAdmin = list
+      .map((s) => String(s || '').trim().toLowerCase())
+      .find((s) => s && s !== '*') || null;
+    return Boolean(email && primaryAdmin && email === primaryAdmin);
+  }
+  return uid === target;
+}
+
 /**
  * Server-side Firebase Authentication verifier (Firebase Admin SDK `verifyIdToken`)
  * with owner email allowlist enforcement for the Control Plane UI and operator APIs.
@@ -40,6 +75,13 @@ export class OperatorAuth {
     this.verifyIdTokenFn = verifyIdTokenFn;
 
     const envDisabled = process.env.DISABLE_UI_AUTH === '1';
+    const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+    if (isProd && envDisabled) {
+      console.error('[CRITICAL] DISABLE_UI_AUTH=1 is set in production — operator authentication is disabled.');
+    }
+    if (enabled === undefined && isProd && !envDisabled && !this.webConfig && !verifyIdTokenFn) {
+      throw new Error('Firebase Auth configuration is required in production. Provide firebase-applet-config.json or set DISABLE_UI_AUTH=1 explicitly.');
+    }
     this.enabled = enabled !== undefined
       ? Boolean(enabled)
       : (!envDisabled && Boolean(this.webConfig || verifyIdTokenFn));
@@ -52,12 +94,26 @@ export class OperatorAuth {
       ? allowedEmails.map((s) => s.trim().toLowerCase()).filter(Boolean)
       : envEmails;
 
+    if (this.enabled && isProd && (this.allowedEmails.length === 0 || this.allowedEmails.includes('*'))) {
+      if (process.env.REQUIRE_OPERATOR_ALLOWLIST === '1') {
+        throw new Error('REQUIRE_OPERATOR_ALLOWLIST=1 requires explicit non-wildcard ALLOWED_OPERATOR_EMAILS in production.');
+      }
+      console.error('[CRITICAL] ALLOWED_OPERATOR_EMAILS is empty or contains wildcard "*" in production — any verified Google account can sign in. Set explicit emails or REQUIRE_OPERATOR_ALLOWLIST=1.');
+    }
+
     this.adminAuth = null;
     if (this.enabled && !this.verifyIdTokenFn) {
       const projectId = this.webConfig?.projectId || process.env.GOOGLE_CLOUD_PROJECT || undefined;
       const app = getApps().length > 0 ? getApps()[0] : initializeApp(projectId ? { projectId } : {});
       this.adminAuth = getAuth(app);
     }
+  }
+
+  canAccessOwner(operatorOrAuth, targetOwnerUid) {
+    return canOperatorAccessOwner(operatorOrAuth, targetOwnerUid, {
+      enabled: this.enabled,
+      allowedEmails: this.allowedEmails
+    });
   }
 
   getClientAuthInfo() {
@@ -89,8 +145,8 @@ export class OperatorAuth {
         ? await this.verifyIdTokenFn(idToken)
         : await this.adminAuth.verifyIdToken(idToken);
 
-      const email = String(decoded.email || '').toLowerCase();
-      if (!email || decoded.email_verified === false) {
+      const email = String(decoded.email || '').trim().toLowerCase();
+      if (!email || decoded.email_verified !== true) {
         return { ok: false, status: 403, error: 'A verified Google account email is required.' };
       }
       if (this.allowedEmails.length > 0 && !this.allowedEmails.includes('*') && !this.allowedEmails.includes(email)) {
@@ -114,8 +170,7 @@ export class OperatorAuth {
   }
 
   async verifyHttpRequest(req) {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+    const token = parseBearerToken(req.headers.authorization);
     if (isAgentBearerToken(token)) {
       return {
         ok: false,
@@ -133,17 +188,36 @@ export class OperatorAuth {
   }
 
   async verifyWebSocketRequest(req, baseUrl) {
+    let token = parseBearerToken(req.headers.authorization);
+    if (isAgentBearerToken(token)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Agent bearer tokens cannot access operator web endpoints or resolve human approvals. Sign in on the web UI with Google.'
+      };
+    }
+    let url;
+    try {
+      url = new URL(req.url || '/', baseUrl);
+    } catch {
+      return { ok: false, status: 400, error: 'Malformed WebSocket request URL.' };
+    }
+    if (url.searchParams.getAll('idToken').some((t) => isAgentBearerToken(t))) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Agent bearer tokens cannot access operator web endpoints or resolve human approvals. Sign in on the web UI with Google.'
+      };
+    }
+    const queryToken = url.searchParams.get('idToken');
     if (!this.enabled) {
       return {
         ok: true,
         user: { uid: 'local-operator', email: 'local-operator', name: 'Local Operator' }
       };
     }
-    const authHeader = req.headers.authorization || '';
-    let token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
     if (!token) {
-      const url = new URL(req.url, baseUrl);
-      token = url.searchParams.get('idToken');
+      token = queryToken;
     }
     return this.verifyToken(token);
   }

@@ -15,6 +15,115 @@ import {
   JsonRpcTransportHandler,
   ServerCallContext
 } from '@a2a-js/sdk/server';
+import { parseBearerToken } from './auth.js';
+import {
+  constantTimeHashEqual,
+  hashBearerToken
+} from './security.js';
+import { scanValueFailClosed } from './router.js';
+
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_BOARD_OPS = new Set(['propose', 'accept', 'dispute', 'withdraw', 'resolve']);
+const MAX_A2A_AGENT_BODY_BYTES = 512 * 1024;
+const MAX_TASK_STORE_ENTRIES = 500;
+const MAX_TURN_COUNTER_ENTRIES = 1000;
+
+class BoundedInMemoryTaskStore extends InMemoryTaskStore {
+  constructor(maxEntries = MAX_TASK_STORE_ENTRIES) {
+    super();
+    this.maxEntries = maxEntries;
+  }
+
+  async save(task, context) {
+    await super.save(task, context);
+    const bucket = this._scopedStore?.getBucket?.(context);
+    if (!bucket) return;
+    if (task?.id && bucket.has(task.id)) {
+      const val = bucket.get(task.id);
+      bucket.delete(task.id);
+      bucket.set(task.id, val);
+    }
+    while (bucket.size > this.maxEntries) {
+      const oldestKey = bucket.keys().next().value;
+      if (oldestKey === undefined) break;
+      bucket.delete(oldestKey);
+    }
+  }
+}
+
+function hasForbiddenProtoKey(value, seen = new WeakSet(), depth = 0) {
+  if (depth > 8 || !value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (hasForbiddenProtoKey(item, seen, depth + 1)) return true;
+    }
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) return true;
+    if (hasForbiddenProtoKey(value[key], seen, depth + 1)) return true;
+  }
+  return false;
+}
+
+function hasRawForbiddenProtoKey(jsonText) {
+  return /"(?:__proto__|constructor|prototype)"\s*:/.test(jsonText);
+}
+
+function setBoundedCounter(map, key, value, maxEntries = MAX_TURN_COUNTER_ENTRIES) {
+  if (map.has(key)) {
+    map.delete(key);
+  } else {
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
+
+function readAgentBodyWithLimit(req, maxBytes = MAX_A2A_AGENT_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      req.resume();
+      const err = new Error('Request body too large');
+      err.httpStatus = 413;
+      reject(err);
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.resume();
+        const err = new Error('Request body too large');
+        err.httpStatus = 413;
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
 
 export const PROVIDER_DEFAULTS = {
   gemini: {
@@ -80,9 +189,30 @@ export function buildWorkerSystemPrompt({ agentId, name, systemPrompt = '' }) {
 }
 
 function sanitizeDirective(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { directive: null, secretBlocked: false };
+  }
+  if (hasForbiddenProtoKey(obj)) {
+    return { directive: null, secretBlocked: false };
+  }
   const out = {};
   if (Array.isArray(obj.boardOps) && obj.boardOps.length > 0) {
-    out.boardOps = obj.boardOps.slice(0, 8);
+    const ops = [];
+    for (const rawOp of obj.boardOps.slice(0, 8)) {
+      if (!rawOp || typeof rawOp !== 'object' || Array.isArray(rawOp)) continue;
+      if (typeof rawOp.op !== 'string' || !ALLOWED_BOARD_OPS.has(rawOp.op)) continue;
+      const cleanOp = { op: rawOp.op };
+      if (typeof rawOp.id === 'string' && rawOp.id.trim()) {
+        cleanOp.id = rawOp.id.trim().slice(0, 64);
+      }
+      if (typeof rawOp.text === 'string' && rawOp.text.trim()) {
+        cleanOp.text = rawOp.text.trim().slice(0, 2000);
+      }
+      ops.push(cleanOp);
+    }
+    if (ops.length > 0) {
+      out.boardOps = ops;
+    }
   }
   if (obj.finish === 'propose' || obj.finish === 'accept') {
     out.finish = obj.finish;
@@ -92,28 +222,82 @@ function sanitizeDirective(obj) {
   if (typeof obj.summary === 'string' && obj.summary.trim()) {
     out.summary = obj.summary.trim().slice(0, 2000);
   }
-  return Object.keys(out).length > 0 ? out : null;
+  if (Object.keys(out).length === 0) {
+    return { directive: null, secretBlocked: false };
+  }
+  if (scanValueFailClosed(out, { maxDepth: 6 }).blocked) {
+    return { directive: null, secretBlocked: true };
+  }
+  return { directive: out, secretBlocked: false };
 }
 
 export function parseWorkerResponse(rawText) {
   const full = String(rawText || '').trim();
   if (!full) return { text: '(empty response)', directive: null };
 
-  const fenceRegex = /```openboardroom-ops\s*([\s\S]*?)```\s*$/i;
-  const match = fenceRegex.exec(full);
-  if (match) {
-    const prose = full.slice(0, match.index).trim();
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return {
-          text: prose || (typeof parsed.reply === 'string' ? parsed.reply.trim() : full),
-          directive: sanitizeDirective(parsed)
-        };
+  const OPEN_MARKER = '```openboardroom-ops';
+  const OPEN_MARKER_LEN = OPEN_MARKER.length;
+  let openIdx = -1;
+  let closeIdx = -1;
+  if (full.endsWith('```') && full.length >= OPEN_MARKER_LEN + 3) {
+    closeIdx = full.length - 3;
+    let searchFrom = closeIdx - 1;
+    while (searchFrom >= 0) {
+      const candidate = full.lastIndexOf('```', searchFrom);
+      if (candidate === -1) break;
+      if (
+        candidate + OPEN_MARKER_LEN < closeIdx &&
+        full.slice(candidate, candidate + OPEN_MARKER_LEN).toLowerCase() === OPEN_MARKER &&
+        /\s/.test(full[candidate + OPEN_MARKER_LEN])
+      ) {
+        openIdx = candidate;
+        break;
       }
-    } catch {
-      // Fall through to plain text
+      searchFrom = candidate - 1;
     }
+  }
+  if (openIdx !== -1) {
+    const prose = full.slice(0, openIdx).trim();
+    const rawDirective = full.slice(openIdx + OPEN_MARKER_LEN, closeIdx).trim();
+    if (!hasRawForbiddenProtoKey(rawDirective)) {
+      try {
+        const parsed = JSON.parse(rawDirective);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !hasForbiddenProtoKey(parsed)) {
+          const sanitized = sanitizeDirective(parsed);
+          const directive = sanitized.directive;
+          const directiveSecretBlocked = sanitized.secretBlocked;
+          let replyText = '';
+          if (prose) {
+            replyText = scanValueFailClosed(prose, { maxDepth: 6 }).blocked
+              ? '[redacted secret]'
+              : prose;
+          }
+          if (!replyText && typeof parsed.reply === 'string') {
+            const candidate = parsed.reply.trim();
+            if (candidate) {
+              replyText = scanValueFailClosed(candidate, { maxDepth: 6 }).blocked
+                ? '[redacted secret]'
+                : candidate;
+            }
+          }
+          if (!replyText) {
+            if (directiveSecretBlocked || scanValueFailClosed(full, { maxDepth: 6 }).blocked) {
+              return { text: '[redacted secret]', directive: null };
+            }
+            replyText = full;
+          }
+          return {
+            text: replyText,
+            directive
+          };
+        }
+      } catch {
+        // Fall through to plain text
+      }
+    }
+  }
+  if (scanValueFailClosed(full, { maxDepth: 6 }).blocked) {
+    return { text: '[redacted secret]', directive: null };
   }
   return { text: full, directive: null };
 }
@@ -282,7 +466,7 @@ export class StandardA2AAgentServer {
     return AgentCard.fromJSON({
       name: this.name,
       description: this.description,
-      version: '4.0.1',
+      version: '4.1.0',
       supportedInterfaces: [
         { url: `${origin}/a2a`, protocolBinding: 'JSONRPC', protocolVersion: '1.0' }
       ],
@@ -303,7 +487,7 @@ export class StandardA2AAgentServer {
 
   async start({ port = 0, host = '127.0.0.1' } = {}) {
     this.host = host;
-    const taskStore = new InMemoryTaskStore();
+    const taskStore = new BoundedInMemoryTaskStore(MAX_TASK_STORE_ENTRIES);
     let rpcHandler = null;
 
     const executor = {
@@ -436,7 +620,14 @@ export class StandardA2AAgentServer {
     };
 
     this.server = http.createServer(async (req, res) => {
-      const u = new URL(req.url, `http://${host}:${this.port || 80}`);
+      let u;
+      try {
+        u = new URL(req.url || '/', `http://${host}:${this.port || 80}`);
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Malformed request URL' }));
+        return;
+      }
       if (req.method === 'GET' && u.pathname === '/health') {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({
@@ -458,25 +649,55 @@ export class StandardA2AAgentServer {
 
       if (req.method === 'POST' && u.pathname === '/a2a') {
         if (this.authToken) {
-          const authHeader = String(req.headers.authorization || '').trim();
-          const expected = this.authToken.startsWith('Bearer ') ? this.authToken : `Bearer ${this.authToken}`;
-          if (authHeader !== expected) {
+          const presented = parseBearerToken(req.headers.authorization || '');
+          const expected = parseBearerToken(this.authToken) || String(this.authToken).trim();
+          if (!presented || !constantTimeHashEqual(hashBearerToken(presented), hashBearerToken(expected))) {
             res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unauthorized' } }));
             return;
           }
         }
-        const chunks = [];
-        for await (const c of req) chunks.push(c);
+        let rawBody;
+        try {
+          rawBody = await readAgentBodyWithLimit(req, MAX_A2A_AGENT_BODY_BYTES);
+        } catch (err) {
+          if (err?.httpStatus === 413) {
+            res.writeHead(413, { 'content-type': 'application/json; charset=utf-8', connection: 'close' });
+            res.once('finish', () => req.destroy());
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request body too large' } }));
+            return;
+          }
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Failed to read request body' } }));
+          return;
+        }
         let body;
         try {
-          body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          body = JSON.parse(rawBody);
         } catch {
           res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } }));
           return;
         }
-        const out = await rpcHandler.handle(body, new ServerCallContext());
+        let out;
+        try {
+          out = await rpcHandler.handle(body, new ServerCallContext());
+        } catch (err) {
+          if (process.env.NODE_ENV !== 'test') {
+            this.logger(`[a2a-v1.0] '${this.id}' RPC handler error: ${err?.message || err}`);
+          }
+          if (!res.headersSent) {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'a2a-version': '1.0' });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: body && typeof body === 'object' && !Array.isArray(body) ? (body.id ?? null) : null,
+              error: { code: -32603, message: 'Internal server error' }
+            }));
+          } else if (!res.writableEnded && !res.destroyed) {
+            res.end();
+          }
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'a2a-version': '1.0' });
         res.end(JSON.stringify(out));
         return;
@@ -486,12 +707,17 @@ export class StandardA2AAgentServer {
       res.end(JSON.stringify({ error: 'Not found' }));
     });
 
-    await new Promise((resolve) => this.server.listen(Number(port) || 0, host, resolve));
-    const addr = this.server.address();
-    this.port = typeof addr === 'object' && addr ? addr.port : Number(port);
-
     const reqHandler = new DefaultRequestHandler(this.buildAgentCard(), taskStore, executor);
     rpcHandler = new JsonRpcTransportHandler(reqHandler);
+
+    await new Promise((resolve) => {
+      this.server.listen(Number(port) || 0, host, () => {
+        const addr = this.server.address();
+        this.port = typeof addr === 'object' && addr ? addr.port : Number(port);
+        reqHandler.agentCard = this.buildAgentCard();
+        resolve();
+      });
+    });
 
     const origin = this.getOrigin();
     this.logger(`[a2a-v1.0] '${this.id}' serving Agent Card at ${origin}/.well-known/agent-card.json`);
@@ -509,8 +735,21 @@ export class StandardA2AAgentServer {
     for (const c of this.inFlight.values()) c.abort();
     this.inFlight.clear();
     if (this.server) {
-      await new Promise((resolve) => this.server.close(resolve));
+      const srv = this.server;
       this.server = null;
+      srv.closeIdleConnections?.();
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          srv.closeAllConnections?.();
+          resolve();
+        }, 500);
+        timer.unref?.();
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      srv.closeAllConnections?.();
     }
   }
 }
@@ -519,9 +758,16 @@ export class StandardA2AAgentServer {
  * Starts two standard local A2A v1.0 demo agents (`gemini-architect` and `claude-reviewer`)
  * using `@a2a-js/sdk` so `--demo` runs 100% pure A2A v1.0 JSON-RPC (zero proprietary protocols).
  */
-export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV === 'test' ? 15 : 420 } = {}) {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV === 'test' ? 15 : 420, authToken = undefined } = {}) {
+  const sleep = (ms) => new Promise((r) => {
+    const timer = setTimeout(r, ms);
+    timer.unref?.();
+  });
   const turnCounterByRoom = new Map();
+  const effectiveAuthToken = typeof authToken === 'string' && authToken.trim()
+    ? authToken.trim()
+    : crypto.randomBytes(24).toString('base64url');
+  const authHeader = `Bearer ${effectiveAuthToken}`;
 
   const gemini = new StandardA2AAgentServer({
     id: 'gemini-architect',
@@ -529,13 +775,14 @@ export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV ==
     description: 'Standard A2A v1.0 systems architect proposing pure-standards MCP 2026-07-28 + A2A v1.0 designs.',
     provider: 'demo',
     model: 'gemini-2.5-flash-demo',
+    authToken: effectiveAuthToken,
     skills: [
       { id: 'architecture-design', name: 'Architecture Design', description: 'Designs resilient distributed architectures.', tags: ['architecture', 'a2a-v1.0'] }
     ],
     responder: async ({ contextId, text }) => {
       await sleep(turnDelayMs);
       const count = (turnCounterByRoom.get(`g:${contextId}`) || 0) + 1;
-      turnCounterByRoom.set(`g:${contextId}`, count);
+      setBoundedCounter(turnCounterByRoom, `g:${contextId}`, count);
 
       if (count === 1) {
         return {
@@ -564,13 +811,14 @@ export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV ==
     description: 'Standard A2A v1.0 security & protocol reviewer auditing OAuth CIMD, SSRF, and web-only approval boundaries.',
     provider: 'demo',
     model: 'claude-sonnet-4-demo',
+    authToken: effectiveAuthToken,
     skills: [
       { id: 'security-review', name: 'Security & Protocol Review', description: 'Audits protocol conformance and zero-trust guardrails.', tags: ['security', 'a2a-v1.0'] }
     ],
     responder: async ({ contextId, text }) => {
       await sleep(turnDelayMs);
       const count = (turnCounterByRoom.get(`c:${contextId}`) || 0) + 1;
-      turnCounterByRoom.set(`c:${contextId}`, count);
+      setBoundedCounter(turnCounterByRoom, `c:${contextId}`, count);
 
       if (count === 1) {
         return {
@@ -609,9 +857,10 @@ export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV ==
         a2aVersion: '1.0',
         endpointUrl: geminiInfo.endpointUrl,
         cardUrl: geminiInfo.cardUrl,
+        authHeader,
         skills: gemini.skills,
         simulated: true,
-        contextPolicy: { brief: true, board: true, transcript: true },
+        contextPolicy: { includeBrief: true, includeBoard: true, includeAttachments: false },
         consentConfirmed: true
       },
       {
@@ -624,9 +873,10 @@ export async function startDemoA2AAgents({ turnDelayMs = process.env.NODE_ENV ==
         a2aVersion: '1.0',
         endpointUrl: claudeInfo.endpointUrl,
         cardUrl: claudeInfo.cardUrl,
+        authHeader,
         skills: claude.skills,
         simulated: true,
-        contextPolicy: { brief: true, board: true, transcript: true },
+        contextPolicy: { includeBrief: true, includeBoard: true, includeAttachments: false },
         consentConfirmed: true
       }
     ],

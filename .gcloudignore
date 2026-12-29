@@ -17,3 +17,7 @@ upload/
 .npm/
 .config/
 tests/
+.agents/
+*.log
+data/
+*state*.json

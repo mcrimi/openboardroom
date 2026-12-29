@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   assertSafeOutboundUrl,
+  readTextWithLimit,
   safeOutboundFetch
 } from './security.js';
 import {
@@ -271,11 +272,15 @@ export async function discoverRemoteAgentCard({ url, allowLoopback = false, time
         lastErr = Object.assign(new Error(`Agent Card fetch failed with HTTP ${res.status} at ${candidateUrl}.`), { httpStatus: 502 });
         continue;
       }
-      const rawText = await res.text();
-      if (Buffer.byteLength(rawText, 'utf8') > MAX_CARD_BYTES) {
-        const err = new Error(`Remote Agent Card exceeds maximum allowed size (${MAX_CARD_BYTES} bytes).`);
-        err.httpStatus = 502;
-        throw err;
+      let rawText;
+      try {
+        rawText = await readTextWithLimit(res, MAX_CARD_BYTES);
+      } catch (err) {
+        const wrapped = err?.code === 'RESPONSE_TOO_LARGE'
+          ? new Error(`Remote Agent Card exceeds maximum allowed size (${MAX_CARD_BYTES} bytes).`)
+          : new Error(`Failed reading remote Agent Card at ${candidateUrl}: ${err?.message || err}`);
+        wrapped.httpStatus = 502;
+        throw wrapped;
       }
       try {
         fetchedCard = JSON.parse(rawText);

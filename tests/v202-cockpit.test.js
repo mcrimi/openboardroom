@@ -11,7 +11,7 @@ test('extend-turns requires the owning operator and an empty body', async (t) =>
     authEnabled: true,
     useFirestore: false,
     allowedEmails: ['*'],
-    verifyIdTokenFn: async (uid) => ({ uid, email: `${uid}@example.invalid` })
+    verifyIdTokenFn: async (uid) => ({ uid, email: `${uid}@example.invalid`, email_verified: true })
   });
   const { port } = await hub.start({ port: 0, host: '127.0.0.1' });
   t.after(() => hub.stop());

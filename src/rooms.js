@@ -1,10 +1,201 @@
 import crypto from 'node:crypto';
+import { canOperatorAccessOwner } from './auth.js';
+import { sanitizeLabel, scanValueForSecrets } from './security.js';
 import { TASK_STATE } from './store.js';
 
 export const ROOMS_EXTENSION_URI = 'https://openboardroom.dev/extensions/rooms/v1';
 export const MAX_CONTEXT_REQUESTS_PER_ROOM = 3;
 const TURN_EXTENSION = 5;
 const MAX_ROOM_TURNS = 50;
+
+function scanStringChunked(str, { maxBytes = 131072 } = {}) {
+  if (typeof str !== 'string' || str.length === 0) return { blocked: false };
+  const chunkChars = 32768; // 32768 * 4 <= 131072 UTF-8 bytes even for 4-byte chars
+  const overlapChars = 2048;
+  const stepChars = chunkChars - overlapChars;
+  if (str.length <= chunkChars) {
+    return scanValueForSecrets(str, { maxBytes, maxDepth: 1 });
+  }
+  for (let offset = 0; offset < str.length; offset += stepChars) {
+    const slice = str.slice(offset, offset + chunkChars);
+    const hit = scanValueForSecrets(slice, { maxBytes, maxDepth: 1 });
+    if (hit?.blocked) return hit;
+    if (offset + chunkChars >= str.length) break;
+  }
+  return { blocked: false };
+}
+
+const INVISIBLE_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+const LEADING_TAG_PUNCT_RE = /[\s/\\]/;
+
+function wrapUntrustedPeerText(source, text) {
+  const safeSource = sanitizeLabel(source, 'peer');
+  const raw = String(text ?? '');
+  const escaped = raw.replace(/<([^<]*)/g, (match, rest) => {
+    let prefix = '';
+    for (let i = 0; i < rest.length && prefix.length < 22; i += 1) {
+      const ch = rest[i];
+      if (INVISIBLE_CHAR_RE.test(ch)) continue;
+      if (LEADING_TAG_PUNCT_RE.test(ch)) {
+        if (prefix.length === 0) continue;
+        break;
+      }
+      prefix += ch.toLowerCase();
+    }
+    return prefix === 'untrusted_peer_content' ? `&lt;${rest}` : match;
+  });
+  return `<untrusted_peer_content source="${safeSource}">\n${escaped}\n</untrusted_peer_content>`;
+}
+
+function scanValueChunked(value, { maxDepth = 64, maxBytes = 131072 } = {}) {
+  const seen = new WeakMap();
+  const visit = (node, depth) => {
+    if (depth > maxDepth) {
+      return { blocked: true, rule: 'max_depth_exceeded', label: 'nested payload depth limit exceeded' };
+    }
+    if (node === null || node === undefined) return { blocked: false };
+    if (typeof node === 'string') return scanStringChunked(node, { maxBytes });
+    if (typeof node !== 'object') return { blocked: false };
+    if (
+      node instanceof Date ||
+      node instanceof RegExp ||
+      Buffer.isBuffer(node) ||
+      ArrayBuffer.isView(node) ||
+      node instanceof ArrayBuffer
+    ) {
+      return { blocked: false };
+    }
+    if (seen.has(node) && seen.get(node) <= depth) return { blocked: false };
+    seen.set(node, depth);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        const hit = visit(node[i], depth + 1);
+        if (hit?.blocked) return hit;
+      }
+      return { blocked: false };
+    }
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const keyHit = scanStringChunked(key, { maxBytes });
+      if (keyHit?.blocked) return keyHit;
+      const valHit = visit(node[key], depth + 1);
+      if (valHit?.blocked) return valHit;
+    }
+    return { blocked: false };
+  };
+  return visit(value, 0);
+}
+
+function assertNoSecretsChunked(value, label = 'content') {
+  const hit = scanValueChunked(value);
+  if (hit?.blocked) {
+    const err = new Error(`Blocked ${label} (${hit.label || 'secret credential'} detected). It was not stored. Consider rotating the key.`);
+    err.httpStatus = 422;
+    err.code = 'secret_blocked';
+    throw err;
+  }
+}
+
+function assertHumanRoomAccess(room, { operator = null, authEnabled = undefined, allowedEmails = undefined, actionLabel = 'modify room', store = null } = {}) {
+  if (
+    operator !== null &&
+    operator !== undefined &&
+    (typeof operator !== 'object' || ('ok' in operator && operator.ok !== true))
+  ) {
+    const err = new Error(`Only the Room owner can ${actionLabel}.`);
+    err.httpStatus = 403;
+    throw err;
+  }
+  const targetOwner = room.ownerUid || 'local-operator';
+  const effectiveAuthEnabled = authEnabled !== undefined
+    ? authEnabled
+    : (store?.operatorAuth?.enabled === true ? true : undefined);
+  const effectiveAllowedEmails = authEnabled !== undefined
+    ? allowedEmails
+    : (store?.operatorAuth?.enabled === true ? store.operatorAuth.allowedEmails : allowedEmails);
+  if (effectiveAuthEnabled !== undefined) {
+    if (!canOperatorAccessOwner(operator, targetOwner, { enabled: effectiveAuthEnabled, allowedEmails: effectiveAllowedEmails })) {
+      const err = new Error(`Only the Room owner can ${actionLabel}.`);
+      err.httpStatus = 403;
+      throw err;
+    }
+    return;
+  }
+  const rawUid = operator?.user?.uid || operator?.uid || null;
+  const uid = typeof rawUid === 'string' ? rawUid.trim() : '';
+  if (store?.enforceOwnerIsolation === true) {
+    if (!uid || uid !== targetOwner) {
+      const err = new Error(`Only the Room owner can ${actionLabel}.`);
+      err.httpStatus = 403;
+      throw err;
+    }
+    return;
+  }
+  if (uid) {
+    if (uid !== targetOwner) {
+      const err = new Error(`Only the Room owner can ${actionLabel}.`);
+      err.httpStatus = 403;
+      throw err;
+    }
+    return;
+  }
+  if (targetOwner !== 'local-operator') {
+    const err = new Error(`Only the Room owner can ${actionLabel}.`);
+    err.httpStatus = 403;
+    throw err;
+  }
+}
+
+function assertRoomOpen(room, actionLabel = 'modify room') {
+  if (room.closed) {
+    const err = new Error(`Cannot ${actionLabel} on a closed Room.`);
+    err.httpStatus = 409;
+    throw err;
+  }
+}
+
+function redactEmail(value) {
+  return typeof value === 'string' && value.includes('@') ? 'human-operator' : value;
+}
+
+function redactApprovalReceipt(receipt) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return receipt;
+  const { approverUid: _omitUid, ...rest } = receipt;
+  if ('approver' in rest) {
+    rest.approver = redactEmail(rest.approver);
+  }
+  return rest;
+}
+
+const MAX_BRIEF_ATTACHMENTS = 20;
+const MAX_BRIEF_ATTACHMENTS_BYTES = 131072;
+const MAX_BRIEF_KNOWN_CHARS = 4000;
+const MAX_ARTIFACT_LIST_ITEMS = 100;
+
+const HUMAN_OVERRIDE_EVENT_TYPES = new Set([
+  'human.steer',
+  'human.decide',
+  'human.undo_decide',
+  'human.drop_direction',
+  'human.question_answered',
+  'brief.updated'
+]);
+
+function truncateUtf8(str, maxBytes) {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return str;
+  const candidate = str.slice(0, maxBytes + 1);
+  let out = '';
+  let bytes = 0;
+  for (const ch of candidate) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out;
+}
 
 export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = null } = {}) {
   if (!ctx) return null;
@@ -29,6 +220,15 @@ export function ensureRoomFields(ctx, { ownerUid = 'local-operator', brief = nul
     };
   }
   if (!Array.isArray(ctx.events)) ctx.events = [];
+  if (typeof ctx.lastHumanOverrideRev !== 'number') {
+    let maxOverrideRev = 0;
+    for (const ev of ctx.events) {
+      if (ev && typeof ev.rev === 'number' && HUMAN_OVERRIDE_EVENT_TYPES.has(ev.type) && ev.rev > maxOverrideRev) {
+        maxOverrideRev = ev.rev;
+      }
+    }
+    ctx.lastHumanOverrideRev = maxOverrideRev;
+  }
   if (!Array.isArray(ctx.heldDrafts)) ctx.heldDrafts = [];
   if (typeof ctx.paused !== 'boolean') ctx.paused = false;
   if (typeof ctx.pausing !== 'boolean') ctx.pausing = false;
@@ -62,15 +262,34 @@ export function coerceBriefText(val) {
 export function normalizeBrief(input = {}, existing = null) {
   const base = existing || { goal: '', done_when: '', known: '', constraints: '', attachments: [] };
   const rawAtts = Array.isArray(input.attachments) ? input.attachments : base.attachments;
-  const attachments = (rawAtts || []).map((att, idx) => {
-    const content = typeof att.content === 'string' ? att.content : (typeof att.text === 'string' ? att.text : null);
-    const size = typeof att.size === 'number'
-      ? att.size
-      : (content !== null ? Buffer.byteLength(content, 'utf8') : 0);
-    const hash = att.hash || (content !== null
+  const attachments = [];
+  let usedAttBytes = 0;
+  for (const att of (rawAtts || [])) {
+    if (attachments.length >= MAX_BRIEF_ATTACHMENTS) break;
+    if (!att || typeof att !== 'object' || Array.isArray(att)) continue;
+    const rawContent = typeof att.content === 'string' ? att.content : (typeof att.text === 'string' ? att.text : null);
+    let content = rawContent;
+    let truncated = Boolean(att.truncated);
+    if (rawContent !== null) {
+      const remainingBytes = MAX_BRIEF_ATTACHMENTS_BYTES - usedAttBytes;
+      if (remainingBytes <= 0) break;
+      const contentBytes = Buffer.byteLength(rawContent, 'utf8');
+      if (contentBytes > remainingBytes) {
+        content = truncateUtf8(rawContent, remainingBytes);
+        truncated = true;
+        usedAttBytes += Buffer.byteLength(content, 'utf8');
+      } else {
+        usedAttBytes += contentBytes;
+      }
+    }
+    const size = content !== null
+      ? Buffer.byteLength(content, 'utf8')
+      : (typeof att.size === 'number' && Number.isFinite(att.size) && att.size >= 0 ? att.size : 0);
+    const hash = content !== null
       ? `sha256:${crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16)}`
-      : null);
-    return {
+      : (att.hash || null);
+    const idx = attachments.length;
+    attachments.push({
       id: att.id || `att_${idx + 1}_${crypto.randomBytes(3).toString('hex')}`,
       name: String(att.name || `attachment-${idx + 1}`).slice(0, 120),
       mediaType: String(att.mediaType || att.type || 'text/plain').slice(0, 80),
@@ -78,15 +297,16 @@ export function normalizeBrief(input = {}, existing = null) {
       summary: String(att.summary || '').slice(0, 240),
       hash,
       content,
+      ...(truncated ? { truncated: true } : {}),
       addedBy: att.addedBy || null,
       addedAt: att.addedAt || new Date().toISOString()
-    };
-  });
+    });
+  }
 
   return {
     goal: input.goal !== undefined ? coerceBriefText(input.goal).slice(0, 500) : base.goal,
     done_when: input.done_when !== undefined ? coerceBriefText(input.done_when).slice(0, 500) : base.done_when,
-    known: input.known !== undefined ? coerceBriefText(input.known).slice(0, 4000) : base.known,
+    known: input.known !== undefined ? coerceBriefText(input.known).slice(0, MAX_BRIEF_KNOWN_CHARS) : base.known,
     constraints: input.constraints !== undefined ? coerceBriefText(input.constraints).slice(0, 2000) : base.constraints,
     attachments
   };
@@ -129,6 +349,9 @@ export function appendRoomEvent(store, room, { type, authorId, authorRole = 'age
     payload,
     createdAt: now
   };
+  if (HUMAN_OVERRIDE_EVENT_TYPES.has(type)) {
+    room.lastHumanOverrideRev = event.rev;
+  }
   room.events.push(event);
   if (room.events.length > 300) {
     room.events.shift();
@@ -176,15 +399,6 @@ export function recordAgentSeenRevision(store, room, agentId, rev) {
   }
 }
 
-const HUMAN_OVERRIDE_EVENT_TYPES = new Set([
-  'human.steer',
-  'human.decide',
-  'human.undo_decide',
-  'human.drop_direction',
-  'human.question_answered',
-  'brief.updated'
-]);
-
 /**
  * Checks whether any human intervention committed strictly after `basedOnRevision`.
  */
@@ -192,7 +406,22 @@ export function findMissedHumanInterventions(room, basedOnRevision) {
   if (!room || typeof basedOnRevision !== 'number') return [];
   ensureRoomFields(room);
   if (basedOnRevision >= room.revision) return [];
-  return room.events.filter((ev) => ev.rev > basedOnRevision && HUMAN_OVERRIDE_EVENT_TYPES.has(ev.type));
+  const inBuffer = room.events.filter((ev) => ev.rev > basedOnRevision && HUMAN_OVERRIDE_EVENT_TYPES.has(ev.type));
+  if (inBuffer.length > 0) return inBuffer;
+  if (room.lastHumanOverrideRev > basedOnRevision) {
+    return [{
+      rev: room.lastHumanOverrideRev,
+      type: 'human.override_evicted',
+      authorId: 'human-operator',
+      authorRole: 'human_operator',
+      evicted: true,
+      payload: {
+        evicted: true,
+        note: `Human intervention at rev ${room.lastHumanOverrideRev} was evicted from the in-memory event ring buffer.`
+      }
+    }];
+  }
+  return [];
 }
 
 export function holdStaleDraft(store, room, { taskId = null, authorId, basedOnRevision, message, boardOps = null, reason = 'human_intervention' }) {
@@ -210,6 +439,9 @@ export function holdStaleDraft(store, room, { taskId = null, authorId, basedOnRe
     createdAt: new Date().toISOString()
   };
   room.heldDrafts.push(draft);
+  if (room.heldDrafts.length > 50) {
+    room.heldDrafts.splice(0, room.heldDrafts.length - 50);
+  }
   appendRoomEvent(store, room, {
     type: 'draft.held',
     authorId,
@@ -421,14 +653,10 @@ export function turnExtensionBlocker(room) {
   return null;
 }
 
-export function humanExtendRoomTurns(store, roomId, { operator } = {}) {
+export function humanExtendRoomTurns(store, roomId, { operator, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
-  if (operator?.uid !== (room.ownerUid || 'local-operator')) {
-    const err = new Error('Only the Room owner can extend its turn budget.');
-    err.httpStatus = 403;
-    throw err;
-  }
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'extend its turn budget', store });
   const blocker = turnExtensionBlocker(room);
   if (blocker) {
     const err = new Error(blocker);
@@ -450,10 +678,13 @@ export function humanExtendRoomTurns(store, roomId, { operator } = {}) {
   return { room: serializeRoomForUi(store, room), event };
 }
 
-export function humanSteerRoom(store, roomId, { operator, text }) {
+export function humanSteerRoom(store, roomId, { operator, text, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'steer this Room', store });
+  assertRoomOpen(room, 'steer');
+  assertNoSecretsChunked(text, 'steer note');
   const cleanText = String(text || '').trim().slice(0, 4000);
   if (!cleanText) {
     const err = new Error('Steer note text is required.');
@@ -462,11 +693,10 @@ export function humanSteerRoom(store, roomId, { operator, text }) {
   }
   const ev = appendRoomEvent(store, room, {
     type: 'human.steer',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: {
-      text: cleanText,
-      approverUid: operator.uid || null
+      text: cleanText
     }
   });
   for (const agentId of room.participants || []) {
@@ -481,40 +711,47 @@ export function humanSteerRoom(store, roomId, { operator, text }) {
   return { room: serializeRoomForUi(store, room), event: ev };
 }
 
-export function humanPauseRoom(store, roomId, { operator, reason = 'Paused by human operator' }) {
+export function humanPauseRoom(store, roomId, { operator, reason = 'Paused by human operator', authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'pause this Room', store });
+  assertRoomOpen(room, 'pause');
+  assertNoSecretsChunked(reason, 'pause reason');
+  const cleanReason = String(reason || '').slice(0, 300);
   room.paused = true;
   room.pausing = false;
-  room.pausedBy = operator.email || operator.uid || 'human-operator';
+  room.pausedBy = 'human-operator';
   room.pausedAt = new Date().toISOString();
   const ev = appendRoomEvent(store, room, {
     type: 'human.pause',
-    authorId: room.pausedBy,
+    authorId: 'human-operator',
     authorRole: 'human_operator',
-    payload: { reason: String(reason || '').slice(0, 300) }
+    payload: { reason: cleanReason }
   });
   for (const agentId of room.participants || []) {
     store.publishInboxEvent(agentId, 'room.paused', {
       contextId: room.id,
       roomId: room.id,
       rev: ev.rev,
-      pausedBy: room.pausedBy,
-      reason
+      authorRole: 'human_operator',
+      pausedBy: 'human-operator',
+      reason: cleanReason
     });
   }
   return { room: serializeRoomForUi(store, room), event: ev };
 }
 
-export function humanResumeRoom(store, roomId, { operator, steerNote = '' }) {
+export function humanResumeRoom(store, roomId, { operator, steerNote = '', authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
-  const actor = operator.email || operator.uid || 'human-operator';
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'resume this Room', store });
+  assertRoomOpen(room, 'resume');
+  const actor = 'human-operator';
   let steerEv = null;
   if (steerNote && String(steerNote).trim()) {
-    const steered = humanSteerRoom(store, roomId, { operator, text: steerNote });
+    const steered = humanSteerRoom(store, roomId, { operator, text: steerNote, authEnabled, allowedEmails });
     steerEv = steered.event;
   }
   room.paused = false;
@@ -537,6 +774,7 @@ export function humanResumeRoom(store, roomId, { operator, steerNote = '' }) {
       contextId: room.id,
       roomId: room.id,
       rev: ev.rev,
+      authorRole: 'human_operator',
       resumedBy: actor
     });
   }
@@ -548,13 +786,18 @@ export function humanResumeRoom(store, roomId, { operator, steerNote = '' }) {
   };
 }
 
-export function humanDecideBoardItem(store, roomId, { operator, itemId = null, text = '', reason = '' }) {
+export function humanDecideBoardItem(store, roomId, { operator, itemId = null, text = '', reason = '', authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
-  const actor = operator.email || operator.uid || 'human-operator';
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'decide Board items in this Room', store });
+  assertRoomOpen(room, 'decide Board items');
+  assertNoSecretsChunked(text, 'decision');
+  assertNoSecretsChunked(reason, 'decision');
+  const actor = 'human-operator';
 
   let item = null;
+  let textOverridden = false;
   const upperId = itemId ? String(itemId).trim().toUpperCase() : null;
   if (upperId) {
     item = room.board.decisions.find((d) => d.id === upperId);
@@ -568,15 +811,18 @@ export function humanDecideBoardItem(store, roomId, { operator, itemId = null, t
       if (q) {
         q.status = 'you_decided';
         q.decidedBy = actor;
-        q.decisionText = String(text || reason || q.text).trim().slice(0, 400);
+        const rawText = String(text || '').trim();
+        const rawReason = String(reason || '').trim();
+        q.decisionText = (rawText || rawReason || String(q.text || '')).trim().slice(0, 400);
+        textOverridden = Boolean(rawText);
         const dId = `D${room.board.decisions.length + 1}`;
         item = {
           id: dId,
           text: q.decisionText,
-          proposedBy: actor,
+          proposedBy: rawText ? actor : (q.raisedBy || 'peer'),
           acceptedBy: actor,
           decidedBy: actor,
-          reason: String(reason || '').trim().slice(0, 300),
+          reason: rawReason.slice(0, 300),
           status: 'you_decided',
           sourceRev: room.revision + 1,
           prevStatus: 'open',
@@ -589,10 +835,14 @@ export function humanDecideBoardItem(store, roomId, { operator, itemId = null, t
       item.prevStatus = item.status;
       item.status = 'you_decided';
       item.decidedBy = actor;
-      if (text && String(text).trim()) item.text = String(text).trim().slice(0, 400);
+      if (text && String(text).trim()) {
+        item.text = String(text).trim().slice(0, 400);
+        textOverridden = true;
+      }
       if (reason && String(reason).trim()) item.reason = String(reason).trim().slice(0, 300);
     }
   } else if (text && String(text).trim()) {
+    textOverridden = true;
     const dId = `D${room.board.decisions.length + 1}`;
     item = {
       id: dId,
@@ -622,25 +872,48 @@ export function humanDecideBoardItem(store, roomId, { operator, itemId = null, t
     payload: {
       itemId: item.id,
       text: item.text,
-      reason: item.reason || ''
+      reason: item.reason || '',
+      proposedBy: item.proposedBy || 'peer',
+      ...(textOverridden ? { textOverridden: true } : {})
     }
   });
+  const rawReason = String(reason || '').trim();
+  const rawProposedBy = item.proposedBy || 'peer';
+  const proposedBy = redactEmail(rawProposedBy);
+  const safeSrc = sanitizeLabel(proposedBy, 'peer');
+  const isVerbatimPeer = !textOverridden && rawProposedBy !== 'human-operator';
+  const peerBodyText = isVerbatimPeer && item.reason && !rawReason
+    ? `${item.text}\n${item.reason}`
+    : item.text;
+  const reasonSuffix = item.reason && !(isVerbatimPeer && !rawReason) ? ` — ${item.reason}` : '';
   for (const agentId of room.participants || []) {
     store.publishInboxEvent(agentId, 'human.steer', {
       contextId: room.id,
       roomId: room.id,
       rev: ev.rev,
-      authorRole: 'human_operator',
-      text: `You decided (${item.id}): ${item.text}${item.reason ? ` — ${item.reason}` : ''}`
+      proposedBy,
+      textOverridden,
+      ...(isVerbatimPeer
+        ? {
+            authorRole: 'system',
+            decisionLockedBy: actor,
+            text: `Decision ${item.id} locked (proposed by ${safeSrc}): ${wrapUntrustedPeerText(safeSrc, peerBodyText)}${reasonSuffix}`
+          }
+        : {
+            authorRole: 'human_operator',
+            text: `You decided (${item.id}): ${item.text}${item.reason ? ` — ${item.reason}` : ''}`
+          })
     });
   }
   return { room: serializeRoomForUi(store, room), item, event: ev };
 }
 
-export function humanUndoDecideBoardItem(store, roomId, { operator, itemId }) {
+export function humanUndoDecideBoardItem(store, roomId, { operator, itemId, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'undo Board decisions in this Room', store });
+  assertRoomOpen(room, 'undo Board decisions');
   const upperId = String(itemId || '').trim().toUpperCase();
   const item = room.board.decisions.find((d) => d.id === upperId && d.status === 'you_decided');
   if (!item) {
@@ -656,23 +929,42 @@ export function humanUndoDecideBoardItem(store, roomId, { operator, itemId }) {
   }
   const ev = appendRoomEvent(store, room, {
     type: 'human.undo_decide',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: { itemId: item.id, restoredStatus: item.status }
   });
   return { room: serializeRoomForUi(store, room), item, event: ev };
 }
 
-export function humanDropDirection(store, roomId, { operator, fromRev = null, reason = 'Drop this direction and pivot.' }) {
+export function humanDropDirection(store, roomId, { operator, fromRev = null, reason = 'Drop this direction and pivot.', authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
-  const startRev = typeof fromRev === 'number' ? fromRev : Math.max(1, room.revision - 2);
-  const range = { fromRev: startRev, toRev: room.revision, reason: String(reason).slice(0, 400), at: new Date().toISOString() };
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'drop direction in this Room', store });
+  assertRoomOpen(room, 'drop direction');
+  assertNoSecretsChunked(reason, 'drop reason');
+  const cleanReason = String(reason).slice(0, 400);
+  if (!room.revision || room.revision < 1) {
+    const err = new Error('No turns exist on this Room to drop.');
+    err.httpStatus = 409;
+    throw err;
+  }
+  let startRev;
+  if (fromRev === null || fromRev === undefined) {
+    startRev = Math.max(1, room.revision - 2);
+  } else {
+    if (typeof fromRev !== 'number' || !Number.isFinite(fromRev) || !Number.isInteger(fromRev)) {
+      const err = new Error('fromRev must be a finite integer.');
+      err.httpStatus = 400;
+      throw err;
+    }
+    startRev = Math.max(1, Math.min(room.revision, fromRev));
+  }
+  const range = { fromRev: startRev, toRev: room.revision, reason: cleanReason, at: new Date().toISOString() };
   room.board.abandonedRanges.push(range);
   const ev = appendRoomEvent(store, room, {
     type: 'human.drop_direction',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: range
   });
@@ -688,10 +980,13 @@ export function humanDropDirection(store, roomId, { operator, fromRev = null, re
   return { room: serializeRoomForUi(store, room), event: ev };
 }
 
-export function humanAnswerQuestion(store, roomId, { operator, answer }) {
+export function humanAnswerQuestion(store, roomId, { operator, answer, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'answer questions in this Room', store });
+  assertRoomOpen(room, 'answer questions');
+  assertNoSecretsChunked(answer, 'answer');
   const clean = String(answer || '').trim().slice(0, 2000);
   if (!clean) {
     const err = new Error('Answer text is required.');
@@ -700,12 +995,22 @@ export function humanAnswerQuestion(store, roomId, { operator, answer }) {
   }
   const q = room.pendingHumanQuestion;
   room.pendingHumanQuestion = null;
-  room.brief.known = room.brief.known
-    ? `${room.brief.known}\n[Human answer]: ${clean}`
-    : `[Human answer]: ${clean}`;
+  const entryLine = `[Human answer]: ${clean}`;
+  const nextKnown = room.brief.known
+    ? `${room.brief.known}\n${entryLine}`
+    : entryLine;
+  if (nextKnown.length > MAX_BRIEF_KNOWN_CHARS) {
+    const cut = nextKnown.length - MAX_BRIEF_KNOWN_CHARS;
+    const nl = nextKnown.indexOf('\n', cut);
+    room.brief.known = nl !== -1 && nl + 1 <= nextKnown.length - entryLine.length
+      ? nextKnown.slice(nl + 1)
+      : nextKnown.slice(-MAX_BRIEF_KNOWN_CHARS);
+  } else {
+    room.brief.known = nextKnown;
+  }
   const ev = appendRoomEvent(store, room, {
     type: 'human.question_answered',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: { questionId: q?.id || null, question: q?.question || null, answer: clean }
   });
@@ -721,10 +1026,15 @@ export function humanAnswerQuestion(store, roomId, { operator, answer }) {
   return { room: serializeRoomForUi(store, room), event: ev };
 }
 
-export function humanUpdateBrief(store, roomId, { operator, briefPatch = {}, removeAttachmentId = null }) {
+export function humanUpdateBrief(store, roomId, { operator, briefPatch = {}, removeAttachmentId = null, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'update the brief for this Room', store });
+  assertRoomOpen(room, 'update the brief');
+  if (briefPatch && typeof briefPatch === 'object') {
+    assertNoSecretsChunked(briefPatch, 'brief update');
+  }
   if (removeAttachmentId) {
     room.brief.attachments = (room.brief.attachments || []).filter((a) => a.id !== removeAttachmentId);
   }
@@ -733,17 +1043,25 @@ export function humanUpdateBrief(store, roomId, { operator, briefPatch = {}, rem
   }
   const ev = appendRoomEvent(store, room, {
     type: 'brief.updated',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: { removeAttachmentId, goal: room.brief.goal }
   });
   return { room: serializeRoomForUi(store, room), event: ev };
 }
 
-export function humanUpdateArtifact(store, roomId, { operator, patch = {} }) {
+export function humanUpdateArtifact(store, roomId, { operator, patch = {}, authEnabled = undefined, allowedEmails = undefined } = {}) {
   const room = store.contexts.get(roomId);
   if (!room) return null;
   ensureRoomFields(room);
+  assertHumanRoomAccess(room, { operator, authEnabled, allowedEmails, actionLabel: 'edit the artifact for this Room', store });
+  assertRoomOpen(room, 'edit the artifact');
+  assertNoSecretsChunked(patch, 'artifact update');
+  if (Array.isArray(patch?.actions) && patch.actions.length > 100) {
+    const err = new Error('Artifact actions cannot exceed 100 items.');
+    err.httpStatus = 400;
+    throw err;
+  }
   const current = room.artifact || room.artifactProposal?.artifact;
   if (!current) {
     const err = new Error('No artifact exists on this room yet.');
@@ -753,16 +1071,16 @@ export function humanUpdateArtifact(store, roomId, { operator, patch = {} }) {
   const updated = {
     ...current,
     ...(typeof patch.answer === 'string' ? { answer: patch.answer.trim().slice(0, 4000) } : {}),
-    ...(Array.isArray(patch.actions) ? { actions: patch.actions } : {}),
+    ...(Array.isArray(patch.actions) ? { actions: normalizeStructuredArtifact({ actions: patch.actions }, room).actions } : {}),
     humanEdited: true,
-    humanEditedBy: operator.email || operator.uid || 'human-operator',
+    humanEditedBy: 'human-operator',
     humanEditedAt: new Date().toISOString()
   };
   if (room.artifact) room.artifact = updated;
   if (room.artifactProposal) room.artifactProposal.artifact = updated;
   const ev = appendRoomEvent(store, room, {
     type: 'artifact.human_edited',
-    authorId: operator.email || operator.uid || 'human-operator',
+    authorId: 'human-operator',
     authorRole: 'human_operator',
     payload: { humanEdited: true }
   });
@@ -770,56 +1088,69 @@ export function humanUpdateArtifact(store, roomId, { operator, patch = {} }) {
 }
 
 export function normalizeStructuredArtifact(raw = {}, room = null) {
-  const status = ['done', 'partial', 'blocked'].includes(raw.status) ? raw.status : 'done';
-  const checks = Array.isArray(raw.checks)
-    ? raw.checks.map((c) => ({
-        kind: c.kind === 'says_it_ran' || c.ran === true ? 'says_it_ran' : 'reasoned',
-        label: c.kind === 'says_it_ran' || c.ran === true ? 'Says it ran' : 'Reasoned',
-        summary: String(c.summary || c.claim || '').slice(0, 400),
-        command: c.command ? String(c.command).slice(0, 300) : null,
-        output: c.output ? String(c.output).slice(0, 4000) : null
-      }))
+  const safeRaw = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const status = ['done', 'partial', 'blocked'].includes(safeRaw.status) ? safeRaw.status : 'done';
+  const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+  const checks = Array.isArray(safeRaw.checks)
+    ? safeRaw.checks
+        .filter(isPlainObj)
+        .slice(0, MAX_ARTIFACT_LIST_ITEMS)
+        .map((c) => ({
+          kind: c.kind === 'says_it_ran' || c.ran === true ? 'says_it_ran' : 'reasoned',
+          label: c.kind === 'says_it_ran' || c.ran === true ? 'Says it ran' : 'Reasoned',
+          summary: String(c.summary || c.claim || '').slice(0, 400),
+          command: c.command ? String(c.command).slice(0, 300) : null,
+          output: c.output ? String(c.output).slice(0, 4000) : null
+        }))
     : [];
-  const files = Array.isArray(raw.files)
-    ? raw.files.map((f, idx) => {
-        const name = String(f.name || f.path || `change-${idx + 1}.patch`).slice(0, 200);
-        const baseHash = f.baseHash || null;
-        // Detect drift against any pinned attachment with the same name
-        const matchingAtt = room?.brief?.attachments?.find((a) => a.name === name && a.hash);
-        const drifted = Boolean(matchingAtt && baseHash && matchingAtt.hash !== baseHash);
-        return {
-          name,
-          mediaType: f.mediaType || 'text/x-diff',
-          baseHash,
-          currentAttachmentHash: matchingAtt?.hash || null,
-          drifted,
-          diff: String(f.diff || f.content || '').slice(0, 32000)
-        };
-      })
+  const files = Array.isArray(safeRaw.files)
+    ? safeRaw.files
+        .filter(isPlainObj)
+        .slice(0, MAX_ARTIFACT_LIST_ITEMS)
+        .map((f, idx) => {
+          const name = String(f.name || f.path || `change-${idx + 1}.patch`).slice(0, 200);
+          const baseHash = f.baseHash || null;
+          // Detect drift against any pinned attachment with the same name
+          const matchingAtt = room?.brief?.attachments?.find((a) => a.name === name && a.hash);
+          const drifted = Boolean(matchingAtt && baseHash && matchingAtt.hash !== baseHash);
+          return {
+            name,
+            mediaType: f.mediaType || 'text/x-diff',
+            baseHash,
+            currentAttachmentHash: matchingAtt?.hash || null,
+            drifted,
+            diff: String(f.diff || f.content || '').slice(0, 32000)
+          };
+        })
     : [];
 
   return {
-    answer: String(raw.answer || '').trim().slice(0, 4000),
+    answer: String(safeRaw.answer || '').trim().slice(0, 4000),
     status,
-    decisions: Array.isArray(raw.decisions)
-      ? raw.decisions.map((d) => ({
-          text: String(d.text || d).slice(0, 400),
-          who: String(d.who || 'agreed').slice(0, 80),
-          sourceTurn: d.sourceTurn ?? null
-        }))
+    decisions: Array.isArray(safeRaw.decisions)
+      ? safeRaw.decisions
+          .filter(isPlainObj)
+          .map((d) => ({
+            text: String(d.text || '').slice(0, 400),
+            who: String(d.who || 'agreed').slice(0, 80),
+            sourceTurn: d.sourceTurn ?? null
+          }))
       : (room?.board?.decisions || [])
           .filter((d) => d.status === 'agreed' || d.status === 'you_decided')
           .map((d) => ({ text: d.text, who: d.status === 'you_decided' ? 'You decided' : 'Agreed', sourceTurn: d.sourceRev })),
-    disputed: Array.isArray(raw.disputed)
-      ? raw.disputed
+    disputed: Array.isArray(safeRaw.disputed)
+      ? safeRaw.disputed.filter(isPlainObj).slice(0, 100)
       : (room?.board?.disputes || []).filter((q) => q.status === 'open').map((q) => ({ id: q.id, text: q.text, positions: q.positions })),
-    actions: Array.isArray(raw.actions)
-      ? raw.actions.map((a) => ({
-          what: String(a.what || '').slice(0, 300),
-          where: String(a.where || '').slice(0, 200),
-          who: String(a.who || 'human').slice(0, 80),
-          reversible: a.reversible !== false
-        }))
+    actions: Array.isArray(safeRaw.actions)
+      ? safeRaw.actions
+          .filter(isPlainObj)
+          .slice(0, 100)
+          .map((a) => ({
+            what: String(a.what || '').slice(0, 300),
+            where: String(a.where || '').slice(0, 200),
+            who: String(a.who || 'human').slice(0, 80),
+            reversible: a.reversible !== false
+          }))
       : [],
     checks,
     files,
@@ -862,8 +1193,17 @@ function serializeRoomTasks(store, tasks, agentProgress) {
       : state === TASK_STATE.COMPLETED ? 'replied' : state.replace(/^TASK_STATE_/, '').toLowerCase();
     const silenceSeconds = active && (handoffPhase === 'picked_up' || handoffPhase === 'progress') && Number.isFinite(latest)
       ? Math.max(0, Math.floor((Date.now() - latest) / 1000)) : null;
+    const baseTask = store.serializeTaskForUi(task);
+    const safeApprovalReceipt = baseTask.approvalReceipt
+      ? redactApprovalReceipt(baseTask.approvalReceipt)
+      : baseTask.approvalReceipt;
+    const safeMetadata = baseTask.metadata && baseTask.metadata.approvalReceipt
+      ? { ...baseTask.metadata, approvalReceipt: redactApprovalReceipt(baseTask.metadata.approvalReceipt) }
+      : baseTask.metadata;
     const view = {
-      ...store.serializeTaskForUi(task),
+      ...baseTask,
+      ...(safeApprovalReceipt !== undefined ? { approvalReceipt: safeApprovalReceipt } : {}),
+      ...(safeMetadata !== undefined ? { metadata: safeMetadata } : {}),
       state,
       push,
       ...(task.metadata?.supersededByTaskId ? { continuedBy: task.metadata.supersededByTaskId } : {}),
@@ -894,7 +1234,7 @@ function serializeDraftForUi(draft) {
   return {
     id: draft.id,
     taskId: draft.taskId,
-    authorId: draft.authorId,
+    authorId: redactEmail(draft.authorId),
     basedOnRevision: draft.basedOnRevision,
     currentRevisionAtHold: draft.currentRevisionAtHold,
     message: draft.message,
@@ -915,22 +1255,41 @@ function serializeRoomEventForUi(event) {
     const { message: _dup, ...cleanPayload } = out.payload;
     out = { ...out, payload: cleanPayload };
   }
+  if (out.payload && typeof out.payload === 'object') {
+    let cleanPayload = null;
+    for (const field of ['authorId', 'pausedBy', 'resumedBy', 'approvedBy', 'approver', 'decidedBy', 'proposedBy', 'acceptedBy', 'closedBy', 'by']) {
+      if (typeof out.payload[field] === 'string' && out.payload[field].includes('@')) {
+        if (!cleanPayload) cleanPayload = { ...out.payload };
+        cleanPayload[field] = 'human-operator';
+      }
+    }
+    if ('approverUid' in out.payload) {
+      if (!cleanPayload) cleanPayload = { ...out.payload };
+      delete cleanPayload.approverUid;
+    }
+    if (cleanPayload) {
+      out = { ...out, payload: cleanPayload };
+    }
+  }
   // Older Rooms used the operator's email as the event author or draft releaser.
-  if (out.authorRole === 'human_operator') return { ...out, authorId: 'human-operator' };
+  if (out.authorRole === 'human_operator' || (typeof out.authorId === 'string' && out.authorId.includes('@'))) {
+    out = { ...out, authorId: 'human-operator' };
+  }
   if (out.type === 'draft.released') {
     return { ...out, payload: { ...out.payload, releasedBy: 'human-operator' } };
   }
   return out;
 }
 
-export function serializeRoomForUi(store, room) {
+export function serializeRoomForUi(store, room, { includeInviteCode = false } = {}) {
   ensureRoomFields(room);
   const agentProgress = Object.fromEntries(Object.entries(room.agentProgress)
     .filter(([, progress]) => typeof progress?.text === 'string' && typeof progress.updatedAt === 'string')
     .map(([id, { text, updatedAt }]) => [id, { text, updatedAt }]));
-  const tasks = Array.from(store.tasks.values())
-    .filter((t) => t.contextId === room.id)
-    .sort((a, b) => a.createdAtMs - b.createdAtMs);
+  const tasks = (typeof store.getTasksForRoom === 'function'
+    ? store.getTasksForRoom(room.id)
+    : Array.from(store.tasks.values()).filter((t) => t.contextId === room.id)
+  ).slice().sort((a, b) => a.createdAtMs - b.createdAtMs);
   const uiTasks = serializeRoomTasks(store, tasks, agentProgress);
   // Legacy local approval tasks may lack a receipt. A remote interruption is
   // not a request to approve a dispatch that has already happened.
@@ -990,6 +1349,15 @@ export function serializeRoomForUi(store, room) {
   const effectiveHalted = Boolean(room.halted || (!room.closed && turnsRemaining === 0));
   const effectiveHaltedReason = room.haltedReason || (effectiveHalted && turnsRemaining === 0 ? `Max turn budget reached (${turnCount}/${maxTurns})` : null);
 
+  const safePendingHumanQuestion = room.pendingHumanQuestion && typeof room.pendingHumanQuestion === 'object'
+    ? {
+        ...room.pendingHumanQuestion,
+        ...('fromAgent' in room.pendingHumanQuestion
+          ? { fromAgent: redactEmail(room.pendingHumanQuestion.fromAgent) }
+          : {})
+      }
+    : room.pendingHumanQuestion;
+
   // Honest liveness line (server-observed only!)
   let liveness = null;
   if (room.closed) {
@@ -998,8 +1366,8 @@ export function serializeRoomForUi(store, room) {
     liveness = { kind: 'paused', text: 'Paused by you' };
   } else if (pendingApprovalTask) {
     liveness = { kind: 'approval', text: `Approval needed for ${pendingApprovalTask.toAgent}` };
-  } else if (room.pendingHumanQuestion) {
-    liveness = { kind: 'question', text: `${room.pendingHumanQuestion.fromAgent} asked a question` };
+  } else if (safePendingHumanQuestion) {
+    liveness = { kind: 'question', text: `${safePendingHumanQuestion.fromAgent} asked a question` };
   } else if (interruption) {
     const need = interruption.state === TASK_STATE.AUTH_REQUIRED ? 'authorization' : 'input';
     liveness = { kind: interruption.handoffPhase, agentId: interruption.toAgent, text: `${interruption.toAgent} needs ${need}` };
@@ -1052,6 +1420,93 @@ export function serializeRoomForUi(store, room) {
       steeringNote: t.approvalReceipt.steeringNote || null
     }));
 
+  const safeBoard = room.board
+    ? {
+        ...room.board,
+        decisions: Array.isArray(room.board.decisions)
+          ? room.board.decisions.map((d) => {
+              if (!d || typeof d !== 'object') return d;
+              const next = {
+                ...d,
+                proposedBy: redactEmail(d.proposedBy),
+                acceptedBy: redactEmail(d.acceptedBy),
+                decidedBy: redactEmail(d.decidedBy)
+              };
+              if (d.flaggedNote && typeof d.flaggedNote === 'object' && typeof d.flaggedNote.by === 'string' && d.flaggedNote.by.includes('@')) {
+                next.flaggedNote = { ...d.flaggedNote, by: 'human-operator' };
+              }
+              return next;
+            })
+          : [],
+        disputes: Array.isArray(room.board.disputes)
+          ? room.board.disputes.map((q) => {
+              if (!q || typeof q !== 'object') return q;
+              const next = {
+                ...q,
+                raisedBy: redactEmail(q.raisedBy),
+                resolvedBy: redactEmail(q.resolvedBy),
+                decidedBy: redactEmail(q.decidedBy)
+              };
+              if (q.positions && typeof q.positions === 'object' && !Array.isArray(q.positions)) {
+                next.positions = Object.fromEntries(
+                  Object.entries(q.positions).map(([k, v]) => [redactEmail(k), v])
+                );
+              }
+              return next;
+            })
+          : []
+      }
+    : room.board;
+  const redactDisputedList = (list) => (
+    Array.isArray(list)
+      ? list.map((q) => {
+          if (!q || typeof q !== 'object' || Array.isArray(q)) return q;
+          const next = {
+            ...q,
+            ...('raisedBy' in q ? { raisedBy: redactEmail(q.raisedBy) } : {}),
+            ...('resolvedBy' in q ? { resolvedBy: redactEmail(q.resolvedBy) } : {}),
+            ...('decidedBy' in q ? { decidedBy: redactEmail(q.decidedBy) } : {})
+          };
+          if (q.positions && typeof q.positions === 'object' && !Array.isArray(q.positions)) {
+            next.positions = Object.fromEntries(
+              Object.entries(q.positions).map(([k, v]) => [redactEmail(k), v])
+            );
+          }
+          return next;
+        })
+      : list
+  );
+  const safeArtifact = room.artifact && typeof room.artifact === 'object'
+    ? {
+        ...room.artifact,
+        ...('acceptedBy' in room.artifact ? { acceptedBy: redactEmail(room.artifact.acceptedBy) } : {}),
+        ...('humanEditedBy' in room.artifact ? { humanEditedBy: room.artifact.humanEditedBy ? 'human-operator' : room.artifact.humanEditedBy } : {}),
+        ...('disputed' in room.artifact ? { disputed: redactDisputedList(room.artifact.disputed) } : {})
+      }
+    : room.artifact;
+  const safeArtifactProposal = room.artifactProposal && typeof room.artifactProposal === 'object'
+    ? {
+        ...room.artifactProposal,
+        ...('proposedBy' in room.artifactProposal ? { proposedBy: redactEmail(room.artifactProposal.proposedBy) } : {}),
+        ...(room.artifactProposal.artifact && typeof room.artifactProposal.artifact === 'object'
+          ? {
+              artifact: {
+                ...room.artifactProposal.artifact,
+                ...('acceptedBy' in room.artifactProposal.artifact
+                  ? { acceptedBy: redactEmail(room.artifactProposal.artifact.acceptedBy) }
+                  : {}),
+                ...('humanEditedBy' in room.artifactProposal.artifact
+                  ? { humanEditedBy: room.artifactProposal.artifact.humanEditedBy ? 'human-operator' : room.artifactProposal.artifact.humanEditedBy }
+                  : {}),
+                ...('disputed' in room.artifactProposal.artifact
+                  ? { disputed: redactDisputedList(room.artifactProposal.artifact.disputed) }
+                  : {})
+              }
+            }
+          : {})
+      }
+    : room.artifactProposal;
+
   return {
     id: room.id,
     ownerUid: room.ownerUid,
@@ -1066,7 +1521,7 @@ export function serializeRoomForUi(store, room) {
     pausedBy: room.pausedBy ? 'you' : null,
     pausedAt: room.pausedAt,
     closed: Boolean(room.closed),
-    closedBy: room.closedBy || null,
+    closedBy: redactEmail(room.closedBy || null),
     closedAt: room.closedAt || null,
     liveRelay: Boolean(room.liveRelay),
     pushParticipantsReady: participants.filter((p) => p.a2aPushReady).map((p) => p.id),
@@ -1077,33 +1532,51 @@ export function serializeRoomForUi(store, room) {
       ...room.brief,
       attachments: (room.brief.attachments || []).map(({ content, ...meta }) => ({
         ...meta,
+        ...('addedBy' in meta ? { addedBy: redactEmail(meta.addedBy) } : {}),
         hasInlineContent: Boolean(content)
       }))
     },
-    board: room.board,
-    openBoardItems: getOpenBoardItems(room),
-    artifact: room.artifact,
-    artifactProposal: room.artifactProposal,
+    board: safeBoard,
+    openBoardItems: getOpenBoardItems(room).map((item) => ({
+      ...item,
+      ...('proposedBy' in item ? { proposedBy: redactEmail(item.proposedBy) } : {}),
+      ...('raisedBy' in item ? { raisedBy: redactEmail(item.raisedBy) } : {})
+    })),
+    artifact: safeArtifact,
+    artifactProposal: safeArtifactProposal,
     heldDrafts: room.heldDrafts.map(serializeDraftForUi),
     pendingApproval: pendingApprovalTask,
     humanApprovals,
-    pendingHumanQuestion: room.pendingHumanQuestion,
+    pendingHumanQuestion: safePendingHumanQuestion,
     agentSeenRevision: room.agentSeenRevision,
     agentProgress,
     events: room.events.slice(-120).map(serializeRoomEventForUi),
     tasks: uiTasks,
-    inviteCode: room.inviteCode,
+    ...(includeInviteCode ? { inviteCode: room.inviteCode } : {}),
     retentionDays: room.retentionDays,
     createdAt: room.createdAt,
     updatedAt: room.updatedAt
   };
 }
 
-export function buildHomeSummary(store, { ownerUid = null } = {}) {
-  const allRooms = Array.from(store.contexts.values())
-    .filter((r) => !ownerUid || !r.ownerUid || r.ownerUid === ownerUid || r.ownerUid === 'local-operator')
-    .map((r) => serializeRoomForUi(store, r))
-    .sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
+export function buildHomeSummary(store, { ownerUid = null, operator = null, rooms = null } = {}) {
+  const canView = (r) => {
+    if (typeof store.canViewOwner === 'function') {
+      return store.canViewOwner(r?.ownerUid, { ownerUid, operator });
+    }
+    const target = r?.ownerUid || 'local-operator';
+    if (operator?.user?.uid || operator?.uid) {
+      return target === (operator.user?.uid || operator.uid);
+    }
+    if (!ownerUid) return true;
+    return target === ownerUid;
+  };
+  const allRooms = (Array.isArray(rooms)
+    ? rooms.slice()
+    : Array.from(store.contexts.values())
+        .filter(canView)
+        .map((r) => serializeRoomForUi(store, r))
+  ).sort((a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime());
 
   const needsYou = allRooms.filter((r) => r.bucket === 'needs_you');
   const halted = allRooms.filter((r) => r.bucket === 'halted');

@@ -273,6 +273,7 @@ test('OpenBoardroom v3.1.2 Dogfooding Regressions (Retest Fixes + Unverified Sce
 
     // Legacy room simulation: turn lacks payload.delivery, agentSeenRevision already covers it
     const legacyRoom = hub.store.getOrCreateContext('room_legacy_test', {
+      ownerUid: 'local-operator',
       participants: ['team', 'personal'],
       maxTurns: 6,
       brief: { goal: 'Legacy room', done_when: 'Unmutated' }
@@ -360,7 +361,7 @@ test('OpenBoardroom v3.1.2 Dogfooding Regressions (Retest Fixes + Unverified Sce
     assert.equal(idleRead.structuredContent.bucket, 'idle');
     assert.equal(idleRead.structuredContent.liveness.kind, 'idle');
 
-    const home = buildHomeSummary(hub.store);
+    const home = buildHomeSummary(hub.store, { ownerUid: 'local-operator' });
     assert.equal(home.working.length, 0);
     assert.ok(home.halted.some((r) => r.id === haltedRoomId));
     assert.ok(home.idle.some((r) => r.id === idleRoomId));
@@ -676,13 +677,17 @@ test('OpenBoardroom v3.1.2 Dogfooding Regressions (Retest Fixes + Unverified Sce
     );
     assert.equal(askExt.resultType, 'input_required');
     assert.ok(askExt.inputRequests?.extend_turns);
+    assert.ok(askExt.requestState);
 
     const accepted = await callTool(
       baseUrl,
       { token: team.bearerToken },
       'send',
       { room: roomId, replyToTaskId: task2, message: 'Reply after elicitation extend' },
-      { inputResponses: { extend_turns: { action: 'accept', content: { decision: 'extend_6' } } } }
+      {
+        requestState: askExt.requestState,
+        inputResponses: { extend_turns: { action: 'accept', content: { decision: 'extend_6' } } }
+      }
     );
     assert.equal(accepted.structuredContent.extendedByElicitation, 6);
     assert.equal(accepted.structuredContent.halted, false);
